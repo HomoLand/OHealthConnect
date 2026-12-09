@@ -11,10 +11,9 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
-        maven("https://api.xposed.info/")
         maven("https://jitpack.io")
     }
 }
 
-rootProject.name = "OHealthDeviceBridge"
+rootProject.name = "OHealthScaleBridge"
 include(":app")

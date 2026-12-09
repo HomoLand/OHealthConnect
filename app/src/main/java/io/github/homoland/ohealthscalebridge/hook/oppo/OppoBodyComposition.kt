@@ -1,0 +1,168 @@
+package io.github.homoland.ohealthscalebridge.hook.oppo
+
+import io.github.homoland.ohealthscalebridge.BridgeConstants
+import io.github.homoland.ohealthscalebridge.device.*
+
+class OppoBodyComposition(private val classLoader: ClassLoader, private val factory: OppoObjectFactory) {
+    fun prepare(manager: Any, userTag: String?) {
+        val ok = OppoReflect.callStatic(manager.javaClass, "e", manager) == true
+        check(ok) { "Boohee SDK initialization failed" }
+        OppoReflect.callStatic(manager.javaClass, "n", userTag)
+        checkNotNull(findUserModel(manager)) { "Boohee user profile unavailable" }
+    }
+
+    fun currentUserProfile(manager: Any): UserProfile {
+        val user = checkNotNull(findUserModel(manager)) { "Boohee user profile unavailable" }
+        val sex = OppoReflect.read(user, "getSex", "sex") as? Enum<*> ?: error("Unknown Boohee gender type")
+        val male = when (sex.name) {
+            "BHUserGenderMale" -> true
+            "BHUserGenderFemale" -> false
+            else -> error("Unknown Boohee gender")
+        }
+        val age = (OppoReflect.read(user, "getAge", "age") as Number).toInt()
+        val target = (OppoReflect.read(user, "getWeight", "weight") as Number).toDouble()
+        val heightCm = runCatching {
+            (OppoReflect.read(user, "getUserHeight", "userHeight") as? Number)?.toDouble()
+        }.getOrNull()?.takeIf { it in 50.0..250.0 } ?: 170.0
+        require(age in 5..120 && target > 0) { "Invalid Boohee user profile" }
+        return UserProfile(age, male, target, heightCm = heightCm)
+    }
+
+    fun buildScaleModel(
+        manager: Any,
+        mac: String,
+        record: MeasurementRecord,
+        history: Boolean = false,
+        deviceModel: String = BridgeConstants.AFU_MODEL,
+    ): Any {
+        val clazz = classLoader.loadClass(OppoObjectFactory.BH_SCALE_MODEL)
+        val model = clazz.getConstructor().newInstance()
+        OppoReflect.call(model, "setWeight", record.weightKg.toFloat())
+        OppoReflect.call(model, "setBodyResistance", (record.resistanceOhm ?: 0).toFloat())
+        OppoReflect.call(model, "setSecond", record.timestampEpochSeconds)
+        OppoReflect.call(model, "setHistory", history)
+        OppoReflect.call(model, "setLockData", true)
+        OppoReflect.call(model, "setDeviceModel", factory.createBhDevice(mac, deviceModel))
+        record.heartRateBpm?.let { OppoReflect.call(model, "setHeartRate", it) }
+
+        record.eightElectrode?.let { eight ->
+            applyPrecomputedEightElectrode(model, eight, deviceModel)
+            return model
+        }
+
+        record.eightImpedance?.let { imp ->
+            val electrodeClass = classLoader.loadClass(OppoHostContract.BH_EIGHT_ELECTRODE_DATA)
+            val data = electrodeClass.getConstructor(
+                Double::class.javaPrimitiveType,
+                Double::class.javaPrimitiveType,
+                Double::class.javaPrimitiveType,
+                Double::class.javaPrimitiveType,
+                Double::class.javaPrimitiveType,
+                Double::class.javaPrimitiveType,
+                Double::class.javaPrimitiveType,
+                Double::class.javaPrimitiveType,
+                Double::class.javaPrimitiveType,
+                Double::class.javaPrimitiveType,
+            ).newInstance(
+                imp.body20k, imp.handL20k, imp.handR20k, imp.footL20k, imp.footR20k,
+                imp.body100k, imp.handL100k, imp.handR100k, imp.footL100k, imp.footR100k,
+            )
+            OppoReflect.call(model, "setElectrodeData", data)
+            return recalculateViaSdk(manager, clazz, model, record.heartRateBpm, deviceModel)
+        }
+
+        if (record.resistanceOhm == null || record.resistanceOhm <= 0) {
+            setWeightSourceName(model, deviceModel)
+            return model
+        }
+        return recalculateViaSdk(manager, clazz, model, record.heartRateBpm, deviceModel)
+    }
+
+    private fun recalculateViaSdk(
+        manager: Any,
+        modelClass: Class<*>,
+        model: Any,
+        heartRateBpm: Int?,
+        deviceModel: String,
+    ): Any {
+        val scaleManager = checkNotNull(findScaleManager(manager)) { "Boohee SDK unavailable" }
+        val calculated = OppoReflect.call(scaleManager, "handleTheHistoryScaleModelDetailByScaleModel", model)
+        check(modelClass.isInstance(calculated)) { "ICOMON returned no result" }
+        val target = requireNotNull(calculated)
+        heartRateBpm?.let { OppoReflect.call(target, "setHeartRate", it) }
+        setWeightSourceName(target, deviceModel)
+        return target
+    }
+
+    private fun setWeightSourceName(model: Any, deviceModel: String) {
+        val displayName = io.github.homoland.ohealthscalebridge.device.xiaomi.XiaomiModels.names[deviceModel]
+            ?: BridgeConstants.AFU_DISPLAY_NAME
+        runCatching { OppoReflect.call(model, "setWeight_source_name", displayName) }
+    }
+
+    private fun applyPrecomputedEightElectrode(
+        model: Any,
+        eight: EightElectrodeMetrics,
+        deviceModel: String,
+    ) {
+        eight.bmi?.let { OppoReflect.call(model, "setBmi", it.toFloat()) }
+        eight.bodyFatPercent?.let { OppoReflect.call(model, "setBodyfat", it.toFloat()) }
+        eight.fatMassKg?.let { OppoReflect.call(model, "setFat_mass", it.toFloat()) }
+        eight.muscleMassKg?.let { OppoReflect.call(model, "setMuscle", it) }
+        eight.muscleRate?.let { OppoReflect.call(model, "setMuscle_rate", it) }
+        eight.skeletalMuscleMassKg?.let { OppoReflect.call(model, "setSkeletal_muscle_mass", it) }
+        eight.waterPercent?.let { OppoReflect.call(model, "setWater", it) }
+        eight.waterMassKg?.let { OppoReflect.call(model, "setWater_content", it) }
+        eight.proteinPercent?.let { OppoReflect.call(model, "setProtein", it) }
+        eight.boneMassKg?.let { OppoReflect.call(model, "setBone", it) }
+        eight.boneRate?.let { OppoReflect.call(model, "setBone_rate", it) }
+        eight.visceralFat?.let { OppoReflect.call(model, "setVisfat", it) }
+        eight.bmr?.let { OppoReflect.call(model, "setBmr", it) }
+        eight.metabolicAge?.let { OppoReflect.call(model, "setBodyage", it) }
+        eight.bodyScore?.let { OppoReflect.call(model, "setHealth_score", it) }
+        eight.waistHipRatio?.let { OppoReflect.call(model, "setWaist_hip_ratio", it) }
+        eight.fatFreeMassKg?.let { OppoReflect.call(model, "setFat_free_weight", it) }
+        eight.bodyType?.let { OppoReflect.call(model, "setStature", it) }
+        runCatching { OppoReflect.call(model, "setWeight_source", "eight_electrode") }
+        setWeightSourceName(model, deviceModel)
+
+        val extInfo = classLoader.loadClass(OppoHostContract.BH_WEIGHT_EXT_INFO).getConstructor().newInstance()
+        eight.smi?.let { OppoReflect.call(extInfo, "setSmi", it) }
+        applySegment(extInfo, "left_arm", eight.leftArm)
+        applySegment(extInfo, "right_arm", eight.rightArm)
+        applySegment(extInfo, "trunk", eight.trunk)
+        applySegment(extInfo, "left_leg", eight.leftLeg)
+        applySegment(extInfo, "right_leg", eight.rightLeg)
+        OppoReflect.call(model, "setExt_info", extInfo)
+    }
+
+    private fun applySegment(extInfo: Any, prefix: String, segment: SegmentMetrics) {
+        val cap = prefix.replaceFirstChar { it.uppercase() }
+        segment.muscleMassKg?.let { OppoReflect.call(extInfo, "set${cap}_muscle_mass", it) }
+        segment.muscleRate?.let { OppoReflect.call(extInfo, "set${cap}_muscle", it) }
+        segment.fatMassKg?.let { OppoReflect.call(extInfo, "set${cap}_bodyfat_mass", it) }
+        segment.fatRate?.let { OppoReflect.call(extInfo, "set${cap}_bodyfat_percentage", it) }
+    }
+
+    fun importHistory(manager: Any, mac: String, record: MeasurementRecord, deviceModel: String = BridgeConstants.AFU_MODEL) {
+        val model = buildScaleModel(manager, mac, record, true, deviceModel)
+        val bhDevice = OppoReflect.read(model, "getDeviceModel", "deviceModel")
+        val capability = classLoader.loadClass(CAPABILITY).getField("INSTANCE").get(null)!!
+        runCatching { OppoReflect.call(capability, "c", mac) }
+        OppoReflect.call(capability, "a", mac)
+        val importer = classLoader.loadClass(OppoHostContract.BOOHEE_UNCLAIMED_IMPORTER)
+            .getField("INSTANCE").get(null)!!
+        OppoReflect.call(importer, "a", false, bhDevice, model)
+    }
+
+    private fun findScaleManager(manager: Any) = OppoReflect.fieldByType(manager, OppoObjectFactory.BH_SCALE_MANAGER)
+    private fun findUserModel(manager: Any): Any? {
+        val scale = findScaleManager(manager) ?: return null
+        val builder = OppoReflect.call(scale, "getBuilder") ?: return null
+        return OppoReflect.fieldByType(builder, OppoObjectFactory.BH_USER_MODEL)
+    }
+
+    companion object {
+        const val CAPABILITY = OppoHostContract.BOOHEE_CAPABILITY
+    }
+}

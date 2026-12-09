@@ -3,6 +3,7 @@ name: Android CI
 on:
   push:
     branches:
+      - main
       - master
   pull_request:
   workflow_call:
@@ -24,91 +25,156 @@ jobs:
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Resolve app version
         env:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          git fetch origin master
+          DEFAULT_BRANCH="${DEFAULT_BRANCH:-main}"
+          git fetch origin "$DEFAULT_BRANCH"
           if [ "$REF_TYPE" = tag ]; then
             VERSION_NAME="${REF_NAME#v}"
             if ! [[ "$VERSION_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
               echo 'Release tag must be [v]MAJOR.MINOR.PATCH[-prerelease]'
               exit 1
             fi
-            git merge-base --is-ancestor HEAD origin/master
+            git merge-base --is-ancestor HEAD "origin/$DEFAULT_BRANCH"
             VERSION_CODE=$(git rev-list --count HEAD)
           else
-            VERSION_NAME="0.1.0-ci.$(git rev-parse --short HEAD)"
-            VERSION_CODE=$(git rev-list --count origin/master)
+            VERSION_NAME="1.0.0-ci.$(git rev-parse --short HEAD)"
+            VERSION_CODE=$(git rev-list --count "origin/$DEFAULT_BRANCH")
           fi
           echo "ORG_GRADLE_PROJECT_versionName=$VERSION_NAME" >> "$GITHUB_ENV"
           echo "ORG_GRADLE_PROJECT_versionCode=$VERSION_CODE" >> "$GITHUB_ENV"
-          echo "APK_NAME=OHealthDeviceBridge-$VERSION_NAME.apk" >> "$GITHUB_ENV"
-      - uses: actions/setup-java@v5
+          echo "APK_NAME=OHealthScaleBridge-$VERSION_NAME.apk" >> "$GITHUB_ENV"
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: '9.2.1'
       - name: Unit tests and release APK
         run: gradle --no-daemon :app:testReleaseUnitTest :app:assembleRelease
+      - name: Setup JDK 25 for ML-DSA signing
+        if: github.event_name != 'pull_request'
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
       - name: Sign and verify release APK
+        id: sign
         if: github.event_name != 'pull_request'
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_HYBRID_CLASSICAL_ALIAS: ${{ secrets.ANDROID_HYBRID_CLASSICAL_ALIAS }}
+          ANDROID_HYBRID_PQC_ALIAS: ${{ secrets.ANDROID_HYBRID_PQC_ALIAS }}
         run: |
           for NAME in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
             if [ -z "${!NAME}" ]; then
-              echo "Missing required Actions secret: $NAME"
-              exit 1
+              if [ "$EVENT_NAME" = workflow_call ] || [ "$REF_TYPE" = tag ]; then
+                echo "Missing required Actions secret: $NAME"
+                exit 1
+              fi
+              echo "::notice::Release signing secrets not configured; skipping APK signing on branch push"
+              echo "signed=false" >> "$GITHUB_OUTPUT"
+              exit 0
             fi
           done
           KEYSTORE="$RUNNER_TEMP/release.keystore"
-          trap 'rm -f "$KEYSTORE"' EXIT
+          LINEAGE_CLASSICAL="$RUNNER_TEMP/lineage-classical.bin"
+          LINEAGE_PQC="$RUNNER_TEMP/lineage-pqc.bin"
+          VERIFY_LOG="$RUNNER_TEMP/verify.txt"
+          trap 'rm -f "$KEYSTORE" "$LINEAGE_CLASSICAL" "$LINEAGE_PQC" "$VERIFY_LOG"' EXIT
           umask 077
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
-          BUILD_TOOLS="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE"
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/37.0.0"
+          if [ ! -x "$BUILD_TOOLS/apksigner" ]; then
+            printf 'y\ny\ny\ny\ny\n' | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;37.0.0" >/dev/null
+          fi
+          test -x "$BUILD_TOOLS/apksigner"
           mkdir -p dist
           "$BUILD_TOOLS/zipalign" -c -P 16 4 app/build/outputs/apk/release/app-release-unsigned.apk
-          "$BUILD_TOOLS/apksigner" sign \
-            --ks "$KEYSTORE" \
-            --ks-key-alias "$ANDROID_KEY_ALIAS" \
-            --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
-            --key-pass env:ANDROID_KEY_PASSWORD \
-            --out "dist/$APK_NAME" \
-            app/build/outputs/apk/release/app-release-unsigned.apk
-          "$BUILD_TOOLS/apksigner" verify --verbose "dist/$APK_NAME"
+          HYBRID_CLASSICAL_ALIAS="${ANDROID_HYBRID_CLASSICAL_ALIAS:-hybrid-classical}"
+          HYBRID_PQC_ALIAS="${ANDROID_HYBRID_PQC_ALIAS:-hybrid-pqc}"
+          HAS_HYBRID_CLASSICAL=false
+          HAS_HYBRID_PQC=false
+          if keytool -list -keystore "$KEYSTORE" -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$HYBRID_CLASSICAL_ALIAS" >/dev/null 2>&1; then
+            HAS_HYBRID_CLASSICAL=true
+          fi
+          if keytool -list -keystore "$KEYSTORE" -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$HYBRID_PQC_ALIAS" >/dev/null 2>&1; then
+            HAS_HYBRID_PQC=true
+          fi
+          if [ "$HAS_HYBRID_CLASSICAL" = true ] && [ "$HAS_HYBRID_PQC" = true ]; then
+            echo "Using APK Signature Scheme v3.2 Hybrid PQC signing (classical + ML-DSA)"
+            "$BUILD_TOOLS/apksigner" rotate \
+              --out "$LINEAGE_CLASSICAL" \
+              --old-signer --ks "$KEYSTORE" --ks-key-alias "$ANDROID_KEY_ALIAS" --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
+              --new-signer --ks "$KEYSTORE" --ks-key-alias "$HYBRID_CLASSICAL_ALIAS" --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD
+            "$BUILD_TOOLS/apksigner" rotate \
+              --out "$LINEAGE_PQC" \
+              --old-signer --ks "$KEYSTORE" --ks-key-alias "$ANDROID_KEY_ALIAS" --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
+              --new-signer --ks "$KEYSTORE" --ks-key-alias "$HYBRID_PQC_ALIAS" --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD
+            "$BUILD_TOOLS/apksigner" sign \
+              --min-sdk-version 33 \
+              --ks "$KEYSTORE" --ks-key-alias "$ANDROID_KEY_ALIAS" --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
+              --next-signer \
+              --hybrid-signer-role classical --signer-lineage "$LINEAGE_CLASSICAL" \
+              --ks "$KEYSTORE" --ks-key-alias "$HYBRID_CLASSICAL_ALIAS" --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
+              --next-signer \
+              --hybrid-signer-role pqc --signer-lineage "$LINEAGE_PQC" \
+              --ks "$KEYSTORE" --ks-key-alias "$HYBRID_PQC_ALIAS" --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
+              --out "dist/$APK_NAME" \
+              app/build/outputs/apk/release/app-release-unsigned.apk
+            "$BUILD_TOOLS/apksigner" verify --min-sdk-version 33 --verbose --print-certs "dist/$APK_NAME" | tee "$VERIFY_LOG"
+            grep -Fq 'Verified using v3.2 scheme (APK Signature Scheme v3.2): true' "$VERIFY_LOG"
+          elif [ "$HAS_HYBRID_CLASSICAL" = true ] || [ "$HAS_HYBRID_PQC" = true ]; then
+            echo "Incomplete hybrid keystore: both '$HYBRID_CLASSICAL_ALIAS' and '$HYBRID_PQC_ALIAS' must exist when configuring v3.2 hybrid signing"
+            exit 1
+          else
+            "$BUILD_TOOLS/apksigner" sign \
+              --min-sdk-version 33 \
+              --ks "$KEYSTORE" \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+              --key-pass env:ANDROID_KEY_PASSWORD \
+              --out "dist/$APK_NAME" \
+              app/build/outputs/apk/release/app-release-unsigned.apk
+            "$BUILD_TOOLS/apksigner" verify --min-sdk-version 33 --verbose --print-certs "dist/$APK_NAME"
+          fi
+          echo "signed=true" >> "$GITHUB_OUTPUT"
       - name: Verify modern Xposed metadata
         env:
-          EVENT_NAME: ${{ github.event_name }}
+          SIGNED: ${{ steps.sign.outputs.signed }}
         run: |
           APK=app/build/outputs/apk/release/app-release-unsigned.apk
-          if [ "$EVENT_NAME" != pull_request ]; then
+          if [ "$SIGNED" = true ]; then
             APK="dist/$APK_NAME"
           fi
           unzip -l "$APK" | grep -F 'META-INF/xposed/java_init.list'
           unzip -l "$APK" | grep -F 'META-INF/xposed/module.prop'
           unzip -l "$APK" | grep -F 'META-INF/xposed/scope.list'
-          test "$(unzip -p "$APK" META-INF/xposed/java_init.list | tr -d '\r\n')" = 'io.github.brucezhang1993.ohealthdevicebridge.HookEntry'
-          unzip -p "$APK" META-INF/xposed/module.prop | grep -Fx 'minApiVersion=101'
-          unzip -p "$APK" META-INF/xposed/module.prop | grep -Fx 'targetApiVersion=101'
-          unzip -p "$APK" META-INF/xposed/module.prop | grep -Fx 'staticScope=true'
+          test "$(unzip -p "$APK" META-INF/xposed/java_init.list | tr -d '\r\n')" = 'io.github.homoland.ohealthscalebridge.HookEntry'
+          unzip -p "$APK" META-INF/xposed/module.prop | tr -d '\r' | grep -Fx 'minApiVersion=102'
+          unzip -p "$APK" META-INF/xposed/module.prop | tr -d '\r' | grep -Fx 'targetApiVersion=102'
+          unzip -p "$APK" META-INF/xposed/module.prop | tr -d '\r' | grep -Fx 'staticScope=true'
           test "$(unzip -p "$APK" META-INF/xposed/scope.list | tr -d '\r\n')" = 'com.heytap.health'
-          if unzip -l "$APK" | grep -q 'assets/xposed_init'; then
-            echo 'Legacy assets/xposed_init must not be packaged'
+          if unzip -l "$APK" | grep -q '\.so$'; then
+            echo 'Unexpected native .so packaged'
             exit 1
           fi
       - uses: actions/upload-artifact@v7
         id: upload
-        if: github.event_name != 'pull_request'
+        if: steps.sign.outputs.signed == 'true'
         with:
           path: dist/${{ env.APK_NAME }}
           if-no-files-found: error

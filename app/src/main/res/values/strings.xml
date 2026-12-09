@@ -1,4 +1,4 @@
 <resources>
-    <string name="app_name">OHealth Device Bridge</string>
-    <string name="xposed_description">Bridge third-party health devices into OPPO Health. Supports AFU-BH-TZ-B1 and Xiaomi scales. Xiaomi Home credentials are read by this module with root.</string>
+    <string name="app_name">OHealth Scale Bridge</string>
+    <string name="xposed_description">将薄荷 B1 及小米 / 米家全系体重秤与体脂秤接入 OPPO 健康（支持一代/二代、S200、S400、S400 Pro、八电极一代与 S800）。</string>
 </resources>
