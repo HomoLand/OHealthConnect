@@ -285,6 +285,115 @@ REQUIRED = {
         'setDeviceMarketName(Ljava/lang/String;)V',
         'setManufacturer(Ljava/lang/String;)V',
     },
+    'com.heytap.health.devicemanager.devicetype.constants.b': {
+        '<clinit>()V',
+    },
+    'com.heytap.health.devicemanager.processor.bean.TreadmillBleLimitBean': {
+        '<init>(Ljava/lang/String;Ljava/lang/String;)V',
+        'getModel()Ljava/lang/String;',
+        'getDeviceType()Ljava/lang/String;',
+    },
+    'com.heytap.health.devicemanager.bluetooth.b': {
+        '<init>(Ljava/lang/String;Ljava/lang/String;)V',
+    },
+    'com.heytap.health.devicemanager.bluetooth.l': {
+        'j()V',
+    },
+    'com.heytap.health.watchpair.watchconnect.pair.pair.DeviceListViewModel': {
+        'p()Lcom/heytap/health/devicemanager/bluetooth/l;',
+        'q()V',
+        'r(Lcom/heytap/health/devicemanager/bluetooth/b;)V',
+    },
+    'com.heytap.health.watchpair.watchconnect.pair.pair.DeviceListActivity': {
+        'onCreateOptionsMenu(Landroid/view/Menu;)Z',
+        'onOptionsItemSelected(Landroid/view/MenuItem;)Z',
+    },
+    'com.heytap.health.watchpair.watchconnect.pair.pair.DeviceListAdapter': {
+        'onBindViewHolder(Landroidx/recyclerview/widget/RecyclerView$ViewHolder;I)V',
+    },
+    'lx.c': {
+        '<init>(Ljava/lang/Object;I)V',
+        'onClick(Landroid/view/View;)V',
+    },
+    'com.heytap.health.zxinglite.CaptureActivity': {
+        'B3(Lxn0/f;)Z',
+    },
+    'com.heytap.sports.move.treadmill.ui.treadmill.TreadmillGuideActivity': {
+        'onCreate(Landroid/os/Bundle;)V',
+    },
+    'com.heytap.sports.move.treadmill.ui.treadmill.SportDeviceConnectionActivity': {
+        'onCreate(Landroid/os/Bundle;)V',
+    },
+    'com.heytap.sports.move.treadmill.manager.l': {
+        'e()Landroidx/lifecycle/MutableLiveData;',
+        'f()Landroidx/lifecycle/MutableLiveData;',
+        'h()V',
+        'i()V',
+    },
+    'com.heytap.sports.move.treadmill.manager.i': {
+        'onCharacteristicChanged([B)V',
+    },
+    'com.heytap.sports.move.treadmill.manager.f': {
+        'b(Lcom/heytap/sports/move/treadmill/manager/RunData;)V',
+    },
+    'com.heytap.sports.move.treadmill.manager.RunData': {
+        '<init>(IIIIIIZJ)V',
+    },
+    'com.heytap.sports.move.treadmill.manager.e': {
+        'a(Lcom/heytap/sports/move/treadmill/manager/g;Ljava/lang/Long;Ljava/lang/Integer;Ljava/lang/Integer;Ljava/lang/Integer;Ljava/lang/String;)Lcom/heytap/databaseengine/model/SportDataDetail;',
+        'b(Lcom/heytap/sports/move/treadmill/manager/g;)Lcom/heytap/databaseengine/model/OneTimeSport;',
+    },
+    'com.heytap.databaseengine.model.OneTimeSport': {
+        'getData()Ljava/lang/String;',
+        'setData(Ljava/lang/String;)V',
+        'getMetaData()Ljava/lang/String;',
+        'setMetaData(Ljava/lang/String;)V',
+        'setSportMode(I)V',
+    },
+    'kl.b': {
+        'a(Lnl/a;)V',
+        'c(Ljava/util/UUID;Ljava/util/UUID;)Lll/f;',
+        'k(Ljava/util/UUID;Ljava/util/UUID;)Lnl/a;',
+    },
+    'll.a': {
+        'b(Lll/b;)V',
+    },
+    'll.d': {
+        'onCharacteristicChanged([B)V',
+    },
+    'com.heytap.sports.cast.watch.protocol.c': {
+        'q(Lcom/heytap/sportwatch/proto/ScreenMirrorSportProto$ExerciseSampleData;)Ljava/util/Map;',
+    },
+    'com.heytap.databaseengineservice.store.business.HeartRateStore': {
+        'b(Ljava/util/List;)I',
+    },
+    'com.heytap.device.ui.weight.utils.j0': {
+        'f()Lcom/heytap/device/ui/weight/utils/i0;',
+    },
+    'com.heytap.sporthealth.blib.basic.ui.BasicPreferenceFragment': {
+        'Y()Lcom/heytap/sporthealth/blib/basic/BasicStateViewModel;',
+    },
+    'com.heytap.sporthealth.blib.basic.BasicStateViewModel': {
+        'B()Ljava/lang/Object;',
+    },
+    'com.heytap.health.devicemanager.processor.cloudaccess.response.ProductCategoryRsp$ProductCategory': {
+        '<init>()V',
+    },
+    'androidx.preference.Preference': {
+        'getTitle()Ljava/lang/CharSequence;',
+        'setIcon(I)V',
+        'setOnPreferenceClickListener(Landroidx/preference/Preference$OnPreferenceClickListener;)V',
+    },
+    'androidx.preference.PreferenceGroup': {
+        'getPreferenceCount()I',
+        'getPreference(I)Landroidx/preference/Preference;',
+    },
+    'androidx.preference.Preference$OnPreferenceClickListener': {
+        'onPreferenceClick(Landroidx/preference/Preference;)Z',
+    },
+    'com.heytap.sports.move.treadmill.ui.treadmill.TreadmillRunningActivity': {
+        'j6(Lcom/heytap/sports/move/treadmill/manager/RunData;)V',
+    },
 }
 
 REQUIRED_FIELDS = {
@@ -319,6 +428,77 @@ REQUIRED_FIELDS = {
     },
     'zt.a': {
         'm:Z',
+    },
+    'com.heytap.health.devicemanager.devicetype.constants.b': {
+        'TREADMILL_BLE_LIMIT_BEANS:Ljava/util/List;',
+        'TREADMILL_TYPES:Ljava/util/List;',
+        'TREADMILL_MODELIDS:Ljava/util/List;',
+    },
+    'com.heytap.health.devicemanager.bluetooth.b': {
+        'a:Ljava/lang/String;',
+        'b:Ljava/lang/String;',
+        'c:Landroid/bluetooth/le/ScanRecord;',
+        'e:I',
+    },
+    'com.heytap.health.watchpair.watchconnect.pair.pair.DeviceListViewModel': {
+        'k:Ljava/util/List;',
+        'l:Ljava/lang/String;',
+        'n:Lcom/heytap/health/devicemanager/lock/LocKDMHashSet;',
+        'q:Landroidx/lifecycle/MutableLiveData;',
+    },
+    'com.heytap.health.watchpair.watchconnect.pair.pair.DeviceListActivity': {
+        'v:I',
+        'y:Lcom/heytap/health/watchpair/watchconnect/pair/pair/DeviceListViewModel;',
+    },
+    'com.heytap.health.watchpair.watchconnect.pair.pair.DeviceListAdapter': {
+        'i:Ljava/util/LinkedList;',
+    },
+    'on0.f': {
+        'a:Ljava/lang/String;',
+        'b:Ljava/lang/String;',
+        'c:I',
+    },
+    'xn0.f': {
+        'a:Ljava/lang/String;',
+    },
+    'com.heytap.health.base.base.BaseActivity': {
+        'mToolbar:Lcom/coui/appcompat/toolbar/COUIToolbar;',
+    },
+    'com.heytap.sports.move.treadmill.manager.l': {
+        'a:Lkl/b;',
+        'd:I',
+        'e:Ljava/lang/String;',
+        'i:Lcom/heytap/sports/move/treadmill/manager/f;',
+        'j:Lgv/d;',
+        'k:Lcom/heytap/sports/move/treadmill/manager/RunData;',
+    },
+    'com.heytap.sports.move.treadmill.manager.i': {
+        'i:I',
+        'j:Lcom/heytap/sports/move/treadmill/manager/l;',
+    },
+    'com.heytap.sports.move.treadmill.manager.g': {
+        'c:Ljava/lang/String;',
+    },
+    'kl.b': {
+        'l:Lkl/d;',
+    },
+    'kl.d': {
+        'b:Landroid/bluetooth/BluetoothGatt;',
+    },
+    'll.f': {
+        'c:Lll/d;',
+    },
+    'nl.a': {
+        'c:Lll/a;',
+    },
+    'com.heytap.device.ui.weight.utils.i0': {
+        'd:Ljava/lang/Boolean;',
+        'e:I',
+        'f:F',
+        'g:F',
+    },
+    'com.heytap.sports.move.treadmill.ui.treadmill.TreadmillRunningActivity': {
+        'B:Landroid/widget/TextView;',
     },
 }
 

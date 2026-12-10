@@ -6,11 +6,11 @@ plugins {
 }
 
 android {
-    namespace = "io.github.homoland.ohealthbridge"
+    namespace = "io.github.homoland.ohealthconnect"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "io.github.homoland.ohealthbridge"
+        applicationId = "io.github.homoland.ohealthconnect"
         minSdk = 33
         targetSdk = 36
         versionCode = providers.gradleProperty("versionCode").orElse("1").get().toInt()

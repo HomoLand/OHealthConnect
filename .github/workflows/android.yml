@@ -50,7 +50,7 @@ jobs:
           fi
           echo "ORG_GRADLE_PROJECT_versionName=$VERSION_NAME" >> "$GITHUB_ENV"
           echo "ORG_GRADLE_PROJECT_versionCode=$VERSION_CODE" >> "$GITHUB_ENV"
-          echo "APK_NAME=OHealthBridge-$VERSION_NAME.apk" >> "$GITHUB_ENV"
+          echo "APK_NAME=OHealthConnect-$VERSION_NAME.apk" >> "$GITHUB_ENV"
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -165,7 +165,7 @@ jobs:
           unzip -l "$APK" | grep -F 'META-INF/xposed/java_init.list'
           unzip -l "$APK" | grep -F 'META-INF/xposed/module.prop'
           unzip -l "$APK" | grep -F 'META-INF/xposed/scope.list'
-          test "$(unzip -p "$APK" META-INF/xposed/java_init.list | tr -d '\r\n')" = 'io.github.homoland.ohealthbridge.HookEntry'
+          test "$(unzip -p "$APK" META-INF/xposed/java_init.list | tr -d '\r\n')" = 'io.github.homoland.ohealthconnect.HookEntry'
           unzip -p "$APK" META-INF/xposed/module.prop | tr -d '\r' | grep -Fx 'minApiVersion=102'
           unzip -p "$APK" META-INF/xposed/module.prop | tr -d '\r' | grep -Fx 'targetApiVersion=102'
           unzip -p "$APK" META-INF/xposed/module.prop | tr -d '\r' | grep -Fx 'staticScope=true'

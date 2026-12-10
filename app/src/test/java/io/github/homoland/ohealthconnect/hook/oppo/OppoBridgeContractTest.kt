@@ -1,0 +1,427 @@
+package io.github.homoland.ohealthconnect.hook.oppo
+
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.SharedPreferences
+import com.boohee.scale_sdk.BHScaleManager
+import com.boohee.scale_sdk.data.BHScaleModel
+import com.boohee.scale_sdk.device.BHDeviceModel
+import com.boohee.scale_sdk.device.BHScaleType
+import com.boohee.scale_sdk.user.BHUserGender
+import com.heytap.device.ui.weight.scale.BindableScaleDevice
+import com.heytap.device.ui.weight.scale.boohee.a0
+import com.heytap.device.ui.weight.scale.boohee.h0
+import com.heytap.health.devicemanager.processor.bean.UserDeviceInfo
+import com.heytap.health.wallet.utils.j
+import io.github.homoland.ohealthconnect.device.DeviceRegistry
+import io.github.homoland.ohealthconnect.device.EightElectrodeImpedance
+import io.github.homoland.ohealthconnect.device.EightElectrodeMetrics
+import io.github.homoland.ohealthconnect.device.HistoryDeviceDriver
+import io.github.homoland.ohealthconnect.device.MeasurementRecord
+import io.github.homoland.ohealthconnect.device.SegmentMetrics
+import io.github.homoland.ohealthconnect.device.xiaomi.AuthSource
+import io.github.homoland.ohealthconnect.device.xiaomi.XiaomiModels
+import io.github.homoland.ohealthconnect.store.BridgeBindingStore
+import io.github.homoland.ohealthconnect.xiaomi.MiHomeBridgeClient
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Test
+import java.lang.reflect.Proxy
+
+/** Fixtures reflect the inspected 6.11.11 signatures; this does not execute the proprietary algorithm. */
+class OppoBridgeContractTest {
+    class Manager {
+        var manager: BHScaleManager? = null
+        var initializedWith: Manager? = null
+        var allowInit = true
+
+        companion object {
+            @JvmStatic fun e(m: Manager): Boolean {
+                m.initializedWith = m
+                if (m.allowInit && m.manager == null) m.manager = BHScaleManager()
+                return m.allowInit
+            }
+
+            @JvmStatic fun n(tag: String?) {
+                lastRefreshedTag = tag
+            }
+
+            var lastRefreshedTag: String? = null
+        }
+    }
+
+    private val loader = javaClass.classLoader!!
+    private val factory = OppoObjectFactory(loader)
+    private val body = OppoBodyComposition(loader, factory)
+    private val context = ContextWrapper(null)
+    private val mac = "AA:BB:CC:DD:EE:FF"
+    private val record = MeasurementRecord(1000, 61.05, 551)
+
+    @Before fun reset() {
+        j.o().ssoid = "fixture-account-A"
+        a0.skip = true
+        h0.received = null
+    }
+
+    @After fun cleanup() {
+        j.o().ssoid = "fixture-account-A"
+    }
+
+    @Test fun firstUseInitializesWithContextAndRefreshesNullUserTag() {
+        Manager.lastRefreshedTag = "unset"
+        val manager = Manager(); body.prepare(manager, null)
+        assertSame(manager, manager.initializedWith); assertNull(Manager.lastRefreshedTag)
+        val initialProfile = body.currentUserProfile(manager)
+        assertFalse(initialProfile.male)
+        assertEquals(165.0, initialProfile.heightCm, 0.001)
+        manager.manager!!.builder.userModel.sex = BHUserGender.BHUserGenderMale
+        manager.manager!!.builder.userModel.userHeight = 178.5f
+        val updatedProfile = body.currentUserProfile(manager)
+        assertTrue(updatedProfile.male)
+        assertEquals(178.5, updatedProfile.heightCm, 0.001)
+    }
+
+    @Test fun initializationFailureStopsBeforeProfileRefresh() {
+        Manager.lastRefreshedTag = "unset"
+        val manager = Manager(); manager.allowInit = false
+        try { body.prepare(manager, null); fail("Expected failure") } catch (_: IllegalStateException) { }
+        assertEquals("unset", Manager.lastRefreshedTag)
+    }
+
+    @Test fun calculationCannotWriteToBooheeTransport() {
+        val manager = Manager(); body.prepare(manager, null)
+        val model = body.buildScaleModel(manager, mac, record) as BHScaleModel
+        assertEquals(61.05f, model.weight, 0.001f); assertEquals(551f, model.bodyResistance, 0f)
+        assertEquals(1000L, model.second); assertTrue(model.isLockData); assertFalse(model.isHistory)
+        assertFalse(model.deviceModel.isConnectScale); assertEquals(0, manager.manager!!.transportWrites)
+        val bindable = factory.createBindable(mac) as BindableScaleDevice
+        assertTrue(bindable.isConnectScale); assertFalse((bindable.rawRef as BHDeviceModel).isConnectScale)
+    }
+
+    @Test fun algorithmFailureIsReportedInsteadOfSilentRawResult() {
+        val manager = Manager(); body.prepare(manager, null); manager.manager!!.failCalculation = true
+        try { body.buildScaleModel(manager, mac, record); fail("Expected failure") }
+        catch (error: IllegalStateException) { assertEquals("algorithm failed", error.message) }
+    }
+
+    @Test fun overlayDoesNotNeedExistingDeviceTemplate() {
+        val item = factory.createWeightDevice(mac, true) as zt.a
+        assertEquals(mac, item.id); assertEquals(mac, item.mac); assertEquals(100, item.deviceType)
+        assertTrue(item.connectScale); assertTrue(item.m)
+    }
+
+    class MethodFieldCollisionFixture {
+        @JvmField var u: String? = "AA:BB:CC:DD:EE:FF"
+        fun u() {}
+    }
+
+    @Test fun readFieldStringReadsFieldWithoutInvokingVoidMethodCollision() {
+        val fixture = MethodFieldCollisionFixture()
+        assertNull(OppoReflect.read(fixture, "u"))
+        assertEquals("AA:BB:CC:DD:EE:FF", OppoReflect.readFieldString(fixture, "u"))
+    }
+
+    @Test fun historyUsesNativeUnclaimedImporterAndHistoryFlag() {
+        val manager = Manager(); body.prepare(manager, null); body.importHistory(manager, mac, record)
+        val model = h0.received!!
+        assertTrue(model.isHistory); assertEquals(551f, model.bodyResistance, 0f)
+        assertEquals(0, manager.manager!!.transportWrites)
+    }
+
+    @Test fun staleTicketIsInvalidAfterAccountSwitch() {
+        j.o().ssoid = "fixture-account-A"
+        val ticket = OppoAfuRuntime.Ticket(OppoAccount.key(loader))
+        assertTrue(ticket.valid(loader))
+        j.o().ssoid = "fixture-account-B"
+        assertFalse(ticket.valid(loader)); assertFalse(ticket.active)
+    }
+
+    @Test fun scanErrorCallbackReceivesTheOriginalThrowable() {
+        val expected = IllegalStateException("Bluetooth disabled")
+        var received: Throwable? = null
+        val callback: (Throwable) -> Unit = { received = it }
+        OppoReflect.call(callback, "invoke", expected)
+        assertSame(expected, received)
+    }
+
+    @Test fun ticketCancellationRunsScanCleanupAndRejectsLateCallbacks() {
+        val ticket = OppoAfuRuntime.Ticket(OppoAccount.key(loader)); var cancelled = 0
+        ticket.cancelScan = { cancelled++ }; ticket.cancel(); ticket.cancel()
+        assertEquals(1, cancelled); assertFalse(ticket.valid(loader))
+    }
+
+    @Test fun xiaomiRoutingRetainsModelAndHeartRateWithoutBooheeTransportWrites() {
+        val manager = Manager(); body.prepare(manager, null)
+        val device = XiaomiModels.S400
+        val bindable = factory.createBindable(mac, device) as BindableScaleDevice
+        assertEquals(device, bindable.model)
+        val scale = body.buildScaleModel(manager, mac, record.copy(heartRateBpm = 80), deviceModel = device) as BHScaleModel
+        assertEquals(80, scale.heartRate)
+        assertEquals(0, manager.manager!!.transportWrites)
+        val weightOnly = body.buildScaleModel(manager, mac, MeasurementRecord(1001, 62.0, null), deviceModel = device) as BHScaleModel
+        assertEquals(0, weightOnly.heartRate)
+        assertEquals(0f, weightOnly.bodyResistance, 0f)
+    }
+
+    @Test fun s800PrecomputedEightElectrodeMapsMetricsAndSegmentsWithoutTransportWrites() {
+        val manager = Manager(); body.prepare(manager, null)
+        val eight = EightElectrodeMetrics(
+            bmi = 20.8,
+            bodyFatPercent = 16.5,
+            fatMassKg = 10.4,
+            muscleMassKg = 49.8,
+            muscleRate = 78.9,
+            skeletalMuscleMassKg = 28.6,
+            smi = 7.2,
+            waterPercent = 61.8,
+            waterMassKg = 39.0,
+            proteinPercent = 16.3,
+            boneMassKg = 2.9,
+            boneRate = 4.6,
+            visceralFat = 4.0,
+            bmr = 1508,
+            metabolicAge = 35,
+            bodyScore = 79.0,
+            waistHipRatio = 0.8,
+            fatFreeMassKg = 52.7,
+            bodyType = 4,
+            leftArm = SegmentMetrics(2.6, 80.0, 1.1, 181.3),
+            rightArm = SegmentMetrics(2.7, 83.1, 1.1, 181.3),
+            trunk = SegmentMetrics(23.6, 91.1, 8.8, 206.3),
+            leftLeg = SegmentMetrics(8.7, 96.3, 2.7, 155.3),
+            rightLeg = SegmentMetrics(8.7, 96.3, 2.7, 155.3),
+        )
+        val s800Record = MeasurementRecord(1700000000L, 63.15, null, heartRateBpm = 76, eightElectrode = eight)
+        val scale = body.buildScaleModel(manager, mac, s800Record, deviceModel = XiaomiModels.S800) as BHScaleModel
+        assertEquals(0, manager.manager!!.transportWrites)
+        assertEquals(BHScaleType.BHScaleType_eight_bodyFat, scale.deviceModel.deviceType)
+        assertFalse(scale.deviceModel.isConnectScale)
+        assertEquals("eight_electrode", scale.weight_source)
+        assertEquals(16.5f, scale.bodyfat, 0.01f)
+        assertEquals(28.6, scale.skeletal_muscle_mass, 0.01)
+        assertEquals(76, scale.heartRate)
+        assertEquals(7.2, scale.ext_info.smi!!, 0.01)
+        assertEquals(2.6, scale.ext_info.left_arm_muscle_mass!!, 0.01)
+        assertEquals(1.1, scale.ext_info.left_arm_bodyfat_mass!!, 0.01)
+        assertEquals(23.6, scale.ext_info.trunk_muscle_mass!!, 0.01)
+        assertEquals(8.7, scale.ext_info.right_leg_muscle_mass!!, 0.01)
+    }
+
+    @Test fun rawTenImpedanceEightElectrodePopulatesElectrodeData() {
+        val manager = Manager(); body.prepare(manager, null)
+        val imp = EightElectrodeImpedance(610.0, 320.0, 315.0, 290.0, 285.0, 510.0, 270.0, 265.0, 240.0, 235.0)
+        val rawRecord = MeasurementRecord(1700000100L, 65.0, null, eightImpedance = imp)
+        val scale = body.buildScaleModel(manager, mac, rawRecord, deviceModel = XiaomiModels.S800) as BHScaleModel
+        assertNotNull(scale.electrodeData)
+        assertEquals(610.0, scale.electrodeData.impedanceBody20k, 0.01)
+        assertEquals(235.0, scale.electrodeData.impedanceFootR100k, 0.01)
+        assertEquals(BHScaleType.BHScaleType_eight_bodyFat, scale.deviceModel.deviceType)
+    }
+
+    @Test fun ms3001UsesEightElectrodeTypeAndWeightDevice() {
+        assertTrue(XiaomiModels.isEightElectrode(XiaomiModels.MS3001))
+        val bh = factory.createBhDevice(mac, XiaomiModels.MS3001) as BHDeviceModel
+        assertEquals(BHScaleType.BHScaleType_eight_bodyFat, bh.deviceType)
+        assertFalse(bh.isConnectScale)
+        val item = factory.createWeightDevice(mac, false, XiaomiModels.MS3001) as zt.a
+        assertEquals(XiaomiModels.MS3001, item.model)
+        assertEquals("小米", item.manufacturer)
+        assertFalse(item.m)
+    }
+
+    private fun memoryPrefsContext(): Context {
+        val values = mutableMapOf<String, Set<String>>()
+        lateinit var prefs: SharedPreferences
+        lateinit var editor: SharedPreferences.Editor
+        editor = Proxy.newProxyInstance(loader, arrayOf(SharedPreferences.Editor::class.java)) { _, method, args ->
+            when (method.name) {
+                "putStringSet" -> {
+                    @Suppress("UNCHECKED_CAST")
+                    values[args!![0] as String] = (args[1] as Set<String>).toSet()
+                    editor
+                }
+                "apply" -> null
+                "commit" -> true
+                else -> editor
+            }
+        } as SharedPreferences.Editor
+        prefs = Proxy.newProxyInstance(loader, arrayOf(SharedPreferences::class.java)) { _, method, args ->
+            when (method.name) {
+                "getStringSet" -> values[args!![0]] ?: args[1]
+                "edit" -> editor
+                else -> null
+            }
+        } as SharedPreferences
+        return object : ContextWrapper(null) {
+            override fun getSharedPreferences(name: String, mode: Int) = prefs
+        }
+    }
+
+    @Test fun userDeviceInfoFactoryPopulatesDeviceTabContractFields() {
+        val info = factory.createUserDeviceInfo(mac, XiaomiModels.MS3001) as UserDeviceInfo
+        assertEquals(100, info.deviceType)
+        assertEquals(XiaomiModels.MS3001, info.model)
+        assertEquals(mac, info.mac)
+        assertEquals(mac, info.deviceUniqueId)
+        assertEquals(XiaomiModels.names[XiaomiModels.MS3001], info.deviceName)
+        assertEquals(XiaomiModels.names[XiaomiModels.MS3001], info.deviceMarketName)
+        assertEquals(XiaomiModels.names[XiaomiModels.MS3001], info.name)
+        assertEquals("小米", info.manufacturer)
+    }
+
+    @Test fun deviceTabOverlayInjectsBoundScalesDeduplicatesAndSyncsCloud() {
+        val memContext = memoryPrefsContext()
+        val account = "account-tab"
+        BridgeBindingStore.add(memContext, account, mac, XiaomiModels.MS3001)
+
+        // 1. Empty original list -> injects bound MS3001
+        val injectedEmpty = BooheeDeviceOverlayHook.overlayUserDevices(loader, memContext, account, emptyList<Any>())
+        assertEquals(1, injectedEmpty.size)
+        val injected = injectedEmpty[0] as UserDeviceInfo
+        assertEquals(XiaomiModels.MS3001, injected.model)
+        assertEquals(mac, injected.mac)
+        assertEquals(100, injected.deviceType)
+
+        // 2. Preserves non-scale device alongside injected scale
+        val watch = UserDeviceInfo().apply {
+            deviceType = 1
+            model = "OWW251"
+            mac = "11:22:33:44:55:66"
+            deviceUniqueId = "11:22:33:44:55:66"
+            deviceName = "OPPO Watch"
+        }
+        val withWatch = BooheeDeviceOverlayHook.overlayUserDevices(loader, memContext, account, listOf(watch))
+        assertEquals(2, withWatch.size)
+        assertSame(watch, withWatch[0])
+        assertEquals(XiaomiModels.MS3001, (withWatch[1] as UserDeviceInfo).model)
+
+        // 3. Deduplicates when original already contains matching lowercase mac or deviceUniqueId
+        val existingByUid = UserDeviceInfo().apply {
+            deviceType = 100
+            model = XiaomiModels.MS3001
+            deviceUniqueId = this@OppoBridgeContractTest.mac.lowercase()
+        }
+        val deduped = BooheeDeviceOverlayHook.overlayUserDevices(loader, memContext, account, listOf(watch, existingByUid))
+        assertEquals(2, deduped.size)
+
+        // 4. Syncs cloud-returned bridged UserDeviceInfo into BridgeBindingStore
+        val s400Mac = "12:34:56:78:9A:BC"
+        val cloudBridged = UserDeviceInfo().apply {
+            deviceType = 100
+            model = XiaomiModels.S400
+            mac = s400Mac.lowercase()
+            deviceUniqueId = s400Mac.lowercase()
+        }
+        val synced = BooheeDeviceOverlayHook.overlayUserDevices(loader, memContext, account, listOf(cloudBridged))
+        assertEquals(2, synced.size)
+        assertEquals(XiaomiModels.S400, BridgeBindingStore.model(memContext, account, s400Mac))
+    }
+
+    @Test fun claimHookPreservesBridgedAndEightElectrodeRecordsOnly() {
+        assertTrue(BooheeClaimHook.shouldPreservePrecomputedClaim(isBoundDevice = true, bodyCompositionDetail = null))
+        assertTrue(
+            BooheeClaimHook.shouldPreservePrecomputedClaim(
+                isBoundDevice = false,
+                bodyCompositionDetail = """{"recalcRaw":{"deviceModel":{"productModel":"${XiaomiModels.MS3001}"}}}""",
+            ),
+        )
+        assertTrue(
+            BooheeClaimHook.shouldPreservePrecomputedClaim(
+                isBoundDevice = false,
+                bodyCompositionDetail = """{"recalcRaw":{"deviceModel":{"productModel":"${XiaomiModels.S800}"}}}""",
+            ),
+        )
+        assertTrue(
+            BooheeClaimHook.shouldPreservePrecomputedClaim(
+                isBoundDevice = false,
+                bodyCompositionDetail = """{"weight_source":"eight_electrode"}""",
+            ),
+        )
+        assertFalse(
+            BooheeClaimHook.shouldPreservePrecomputedClaim(
+                isBoundDevice = false,
+                bodyCompositionDetail = """{"recalcRaw":{"deviceModel":{"productModel":"CF597"}},"weight_source":"boohee"}""",
+            ),
+        )
+        assertFalse(BooheeClaimHook.shouldPreservePrecomputedClaim(isBoundDevice = false, bodyCompositionDetail = ""))
+    }
+
+    @Test fun providerUnavailableErrorClassifierDetectsBlockedProvider() {
+        assertTrue(MiHomeBridgeClient.isProviderUnavailableError(IllegalArgumentException("Unknown authority io.github.homoland.ohealthconnect.mihome")))
+        assertTrue(MiHomeBridgeClient.isProviderUnavailableError(IllegalStateException("请安装并启用桥接模块")))
+        assertFalse(MiHomeBridgeClient.isProviderUnavailableError(IllegalStateException("normal timeout")))
+    }
+
+    @Test fun allSupportedXiaomiModelsHaveDisplayNamesIconsAndExpectedSources() {
+        assertEquals(7, XiaomiModels.specs.size)
+        for (spec in XiaomiModels.specs) {
+            assertTrue(spec.displayName.isNotBlank())
+            assertTrue(spec.subtitle.contains("，"))
+            assertFalse(spec.subtitle.contains("·"))
+            assertTrue(spec.subtitle.length <= 24)
+            assertFalse(spec.subtitle.contains("解密算法一致"))
+            assertFalse(spec.subtitle.contains("上秤自启"))
+            assertTrue(spec.iconUrl?.startsWith("https://cdn.cnbj1.fds.api.mi-img.com/iotweb-product-center/") == true)
+            assertFalse(spec.iconUrl!!.contains("?"))
+            assertTrue(
+                "Expected ${spec.model} to implement HistoryDeviceDriver for foreground auto-measure",
+                DeviceRegistry.byModel(spec.model) is HistoryDeviceDriver,
+            )
+        }
+        val ms3001 = XiaomiModels.spec(XiaomiModels.MS3001)!!
+        assertNotNull(ms3001.bigIconUrl)
+        assertTrue(ms3001.bigIconUrl!!.startsWith("https://cdn.cnbj1.fds.api.mi-img.com/"))
+        assertFalse(ms3001.bigIconUrl!!.contains("?"))
+        assertNotEquals(ms3001.iconUrl, ms3001.bigIconUrl)
+        assertTrue(XiaomiModels.supportsSource(XiaomiModels.S400, AuthSource.MI_FITNESS))
+        assertTrue(XiaomiModels.supportsSource(XiaomiModels.S400, AuthSource.MI_HOME))
+        assertTrue(XiaomiModels.supportsSource(XiaomiModels.S800, AuthSource.MI_HOME))
+        assertTrue(XiaomiModels.supportsSource(XiaomiModels.S800, AuthSource.MI_FITNESS))
+        assertTrue(XiaomiModels.supportsSource(XiaomiModels.MS3001, AuthSource.MI_FITNESS))
+        assertTrue(XiaomiModels.supportsSource(XiaomiModels.MS3001, AuthSource.MI_HOME))
+    }
+
+    @Test fun scaleDisplayHookResolvesBridgedNamesAndPreservesCustomNames() {
+        assertEquals(
+            XiaomiModels.names[XiaomiModels.MS3001],
+            ScaleDisplayHook.resolveDisplayName(null, mac, null) { XiaomiModels.MS3001 },
+        )
+        assertEquals(
+            XiaomiModels.names[XiaomiModels.S800],
+            ScaleDisplayHook.resolveDisplayName("薄荷健康体脂秤", "11:22:33:44:55:66", null) { XiaomiModels.S800 },
+        )
+        assertEquals(
+            XiaomiModels.names[XiaomiModels.S400],
+            ScaleDisplayHook.resolveDisplayName(XiaomiModels.S400, mac, null) { null },
+        )
+        assertEquals(
+            XiaomiModels.names[XiaomiModels.MS3001],
+            ScaleDisplayHook.resolveDisplayName(
+                "",
+                null,
+                """{"recalcRaw":{"deviceModel":{"productModel":"${XiaomiModels.MS3001}"}}}""",
+            ) { null },
+        )
+        assertNull(
+            ScaleDisplayHook.resolveDisplayName("客厅定制体脂秤", mac, null) { XiaomiModels.MS3001 },
+        )
+        assertEquals(
+            XiaomiModels.names[XiaomiModels.MS3001],
+            (factory.createBhDevice(mac, XiaomiModels.MS3001) as BHDeviceModel).deviceName,
+        )
+    }
+
+    @Test fun autoMeasureLauncherRespectsForegroundAndCooldownGuards() {
+        assertTrue(AutoMeasureLauncher.shouldAutoLaunch(true, false, false, 50_000L, 0L, 0L))
+        assertFalse(AutoMeasureLauncher.shouldAutoLaunch(false, false, false, 50_000L, 0L, 0L))
+        assertFalse(AutoMeasureLauncher.shouldAutoLaunch(true, true, false, 50_000L, 0L, 0L))
+        assertFalse(AutoMeasureLauncher.shouldAutoLaunch(true, false, true, 50_000L, 0L, 0L))
+        // 10_000L auto-launch cooldown
+        assertFalse(AutoMeasureLauncher.shouldAutoLaunch(true, false, false, 50_000L, 40_001L, 0L))
+        assertTrue(AutoMeasureLauncher.shouldAutoLaunch(true, false, false, 50_000L, 40_000L, 0L))
+        // 5_000L measure-closed cooldown
+        assertFalse(AutoMeasureLauncher.shouldAutoLaunch(true, false, false, 50_000L, 0L, 45_001L))
+        assertTrue(AutoMeasureLauncher.shouldAutoLaunch(true, false, false, 50_000L, 0L, 45_000L))
+    }
+}

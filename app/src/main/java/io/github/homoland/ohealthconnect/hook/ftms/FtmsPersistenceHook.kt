@@ -1,0 +1,66 @@
+package io.github.homoland.ohealthconnect.hook.ftms
+
+import io.github.homoland.ohealthconnect.BridgeLog
+import io.github.homoland.ohealthconnect.device.ftms.FtmsMachineType
+import io.github.homoland.ohealthconnect.device.ftms.FtmsSportPayloadBuilder
+import io.github.homoland.ohealthconnect.hook.XposedApi
+import io.github.homoland.ohealthconnect.hook.oppo.OppoHostContract
+import io.github.homoland.ohealthconnect.hook.oppo.OppoReflect
+
+/** Enriches persisted `OneTimeSport` and `SportDataDetail` records with FTMS HR, slope, climb, and sportMode. */
+object FtmsPersistenceHook {
+    fun install(cl: ClassLoader) {
+        val managerClass = XposedApi.findClass(cl, OppoHostContract.RUN_DATA_MANAGER)
+
+        XposedApi.hookAfter(managerClass, "b") { chain, res ->
+            val sport = res ?: return@hookAfter res
+            val runSession = chain.args.firstOrNull() ?: return@hookAfter res
+            val deviceUniqueId = OppoReflect.readFieldString(runSession, "c")
+            val summary = FtmsSessionRuntime.findSnapshot(deviceUniqueId) ?: return@hookAfter res
+
+            if (summary.machineType != FtmsMachineType.TREADMILL) {
+                OppoReflect.call(sport, "setSportMode", summary.machineType.oppoSportMode)
+            }
+
+            val oldData = OppoReflect.read(sport, "getData", "data") as? String
+            val newData = FtmsSportPayloadBuilder.enrichOneTimeSportDataJson(oldData, summary)
+            if (newData != null && newData != oldData) {
+                OppoReflect.call(sport, "setData", newData)
+            }
+
+            val oldMeta = OppoReflect.read(sport, "getMetaData", "metaData") as? String
+            val newMeta = FtmsSportPayloadBuilder.enrichTrackMetaDataJson(oldMeta, summary)
+            if (newMeta != null && newMeta != oldMeta) {
+                OppoReflect.call(sport, "setMetaData", newMeta)
+            }
+
+            BridgeLog.i(
+                "ftms persisted OneTimeSport mode=${summary.machineType.oppoSportMode} " +
+                    "hrPts=${summary.heartRateSeries.size} slopePts=${summary.slopePct10Series.size} " +
+                    "climbM=${summary.totalClimbMeters}",
+            )
+            sport
+        }
+
+        XposedApi.hookAfter(managerClass, "a") { chain, res ->
+            val detail = res ?: return@hookAfter res
+            val runSession = chain.args.getOrNull(0) ?: return@hookAfter res
+            val deviceUniqueId = OppoReflect.readFieldString(runSession, "c")
+            val summary = FtmsSessionRuntime.findSnapshot(deviceUniqueId) ?: return@hookAfter res
+
+            if (summary.machineType != FtmsMachineType.TREADMILL) {
+                OppoReflect.call(detail, "setSportMode", summary.machineType.oppoSportMode)
+            }
+            val startTs = (OppoReflect.read(detail, "getStartTimestamp", "startTimestamp") as? Number)?.toLong()
+            if (startTs != null) {
+                val climb = summary.minuteClimbMeters(startTs)
+                if (climb > 0) {
+                    OppoReflect.call(detail, "setAltitudeOffset", climb)
+                }
+            }
+            detail
+        }
+
+        BridgeLog.i("ftms persistence hook installed")
+    }
+}
