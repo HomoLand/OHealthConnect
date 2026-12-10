@@ -1,6 +1,6 @@
 # 技术与开发说明
 
-基于 Kotlin 与 **libxposed API 102** 实现的 OPPO 健康第三方体脂秤桥接模块，当前适配基线为 **OPPO 健康 (`com.heytap.health`) `6.11.11_ef2b993_261127`**。
+基于 Kotlin 与 **libxposed API 102** 实现的 OPPO 健康设备桥接与 Health Connect 数据扩展模块（`OHealth Bridge`，包名 `io.github.homoland.ohealthbridge`），当前适配基线为 **OPPO 健康 (`com.heytap.health`) `6.11.11_ef2b993_261127`**。
 
 ## 模块结构
 
@@ -9,9 +9,11 @@ OPPO Health (6.11.11)
   |
   v
 hook/oppo (libxposed API 102)
-  |-- ProductCatalogHook       注入 AFU B1 与 7 款小米秤目录项及官方图标
+  |-- ProductCatalogHook       注入 AFU B1 与 7 款小米秤目录项及图标
   |-- ScaleRoutingHook         接管机型识别、来源列表与 yt.a 路由
   |-- ScaleDisplayHook         对齐设备名称、来源标签，按列表/详情尺寸加载与缓存产品图
+  |-- ScaleFaqHook             调整体脂秤常见问题不适用表述并注入已绑定设备使用提示
+  |-- HealthConnectHook        增强 OPPO 健康 HC 写入，并通过伴侣通道补充体成分与腕温
   |-- BooheeSearchHook         搜索页接管与蓝牙搜索流程调度
   |-- BooheeBindHook           本地绑定校验、账号级绑定表与凭证缓存写入
   |-- BooheeMeasureHook        测脂入口接管、实时体重、阻抗算脂与八电极结果提交
@@ -20,6 +22,9 @@ hook/oppo (libxposed API 102)
   |-- BooheeClaimHook          待认领数据中的八电极预计算字段保护与云端记录认领
   |-- BooheeDeviceOverlayHook  设备列表与首页设备卡片数据补全
   '-- OppoAfuLifecycleHook     监听 OPPO 账号登出与设备解绑，清理会话与本地凭证
+  |
+  +---> healthconnect/ + MiHomeProvider ("hc_sync_records")
+  |       伴侣通道写入 LeanBodyMass / BoneMass / BodyWaterMass / BMR / SkinTemperature (API 35+)
   |
   v
 device/ (DeviceDriver / HistoryDeviceDriver)
@@ -31,11 +36,23 @@ device/ (DeviceDriver / HistoryDeviceDriver)
         '-- XiaomiMs3001Driver MS3001（Eco BLE 直连 + Chipsea 动态算脂 + 云端同步）
 ```
 
+## Health Connect 双通道增强
+
+- **宿主内通道（`HealthConnectHook`）**
+  - **HRV（`1073` `PhysicalMentalStatus`）**：读取手表写入的 `1073` 表，补齐原生 `HCHrvStore` 查询旧表 `1032` 造成的缺失。
+  - **逐次称重（`1021` `WeightBodyFat`）**：为每次称重写入 `WeightRecord`、`BodyFatRecord` 与秤端 `HeartRateRecord`，并在称重保存回调后即时触发。
+  - **全分辨率心率（`1008` `HeartRate`）**：对单分钟超过 4 个采样点的区间沿用原生 `hr-<hash>-<bucketStart>` 标识并递增 `clientRecordVersion`，完整替换官方降采样桶。
+  - **睡眠呼吸监测秒级血氧（`1014` `BloodOxygenSaturation`）**：补写 `readHealthDataType = 4`（`SNORE_SECOND_SPO2`）的血氧样本。
+  - **日常活动距离（`1001` `SportDataDetail`）**：补写 `workout == 0` 的非锻炼日常距离记录（单位为米）。
+- **伴侣通道（`MiHomeProvider` + `HealthConnectCompanionWriter`）**
+  - 由 `OHealth Bridge` 声明 OPPO 健康 Manifest 缺失的 5 项权限，经本地 IPC `"hc_sync_records"` 写入 `LeanBodyMassRecord`、`BoneMassRecord`、`BodyWaterMassRecord`、`BasalMetabolicRateRecord` 与 Android 15+ `SkinTemperatureRecord`（`1063` `WristTemperature` 按 2 小时最大间隔与相同基线聚合为夜间睡眠段落）。
+  - 伴侣页面打开或授权后自动发送 `ACTION_REQUEST_HC_SYNC` 广播至宿主，在不开启系统后台关联启动白名单时也能立即完成拉取与队列补写。
+
 ## Xposed API 102 配置
 
 - 编译依赖声明 `compileOnly("io.github.libxposed:api:102.0.0")`，Root 能力通过 `com.github.topjohnwu.libsu:core:6.0.0` 提供，加密原语由 `org.bouncycastle:bcprov-jdk18on:1.83` 提供。
 - `META-INF/xposed/module.prop` 声明 `minApiVersion=102`、`targetApiVersion=102`、`staticScope=true`。
-- Hook 统一通过 [XposedApi.kt](../app/src/main/java/io/github/homoland/ohealthscalebridge/hook/XposedApi.kt) 封装 `XposedModule.hook(method).intercept { ... }`；`chipsea/bias/v432/CSBiasAPI.java` 保留原始包名与方法签名以直接绑定本机 JNI 库。
+- Hook 统一通过 [XposedApi.kt](../app/src/main/java/io/github/homoland/ohealthbridge/hook/XposedApi.kt) 封装 `XposedModule.hook(method).intercept { ... }`；`chipsea/bias/v432/CSBiasAPI.java` 保留原始包名与方法签名以直接绑定本机 JNI 库。
 
 ## 契约校验与构建
 
@@ -55,13 +72,13 @@ gradle :app:testDebugUnitTest :app:testReleaseUnitTest :app:assembleDebug :app:a
 
 GitHub Actions 工作流位于 [.github/workflows/android.yml](../.github/workflows/android.yml) 与 [.github/workflows/release.yml](../.github/workflows/release.yml)：
 
-- 推送到默认分支或提交 PR 时会自动运行 `:app:testReleaseUnitTest :app:assembleRelease` 并校验 `META-INF/xposed/*` 元数据；在默认分支推送 `vX.Y.Z` 标签时触发自动签名与 GitHub Release 发布。
-- 请在仓库 `Settings → Secrets and variables → Actions` 配置以下 4 个必填 Secret（未配置时普通分支构建会跳过签名，但打 tag 发布会强制校验）：
+- 推送到默认分支或提交 PR 时自动运行 `:app:testReleaseUnitTest :app:assembleRelease` 并校验 `META-INF/xposed/*` 元数据；在默认分支推送 `vX.Y.Z` 标签时触发自动签名与 GitHub Release 发布。
+- 仓库 `Settings → Secrets and variables → Actions` 配置以下 4 个必填 Secret（未配置时普通分支构建会跳过签名，但打 tag 发布会强制校验）：
   - `ANDROID_KEYSTORE_BASE64`
   - `ANDROID_KEYSTORE_PASSWORD`
   - `ANDROID_KEY_ALIAS`（例如 `scalebridge`，用于 Android 13–16 经典签名及轮换起点）
   - `ANDROID_KEY_PASSWORD`
-- 若需启用 **Android 17+ APK Signature Scheme v3.2 混合后量子签名（经典 + ML-DSA）**，只需在同一个 keystore 中同时包含 `hybrid-classical` 与 `hybrid-pqc` 两个别名（亦可通过可选 Secret `ANDROID_HYBRID_CLASSICAL_ALIAS` / `ANDROID_HYBRID_PQC_ALIAS` 自定义别名），CI 会在 JDK 25 + Build-Tools 37 环境下自动签入 v3.2 混合块。
+- 若需启用 **Android 17+ APK Signature Scheme v3.2 混合后量子签名（经典 + ML-DSA）**，在同一 keystore 中包含 `hybrid-classical` 与 `hybrid-pqc` 两个别名（亦可通过可选 Secret `ANDROID_HYBRID_CLASSICAL_ALIAS` / `ANDROID_HYBRID_PQC_ALIAS` 自定义别名），CI 会在 JDK 25 + Build-Tools 37 环境下自动签入 v3.2 混合块；所有发行包均禁用 v1 JAR 签名（`--v1-signing-enabled false`），仅以 v2/v3/v3.2 公钥与证书实体签名。
 
 使用 JDK 24/25 生成支持混合后量子签名的密钥库并转为 Base64（`.jks` / `.keystore` 已加入 `.gitignore`，请勿提交到仓库）：
 

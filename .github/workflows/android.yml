@@ -50,7 +50,7 @@ jobs:
           fi
           echo "ORG_GRADLE_PROJECT_versionName=$VERSION_NAME" >> "$GITHUB_ENV"
           echo "ORG_GRADLE_PROJECT_versionCode=$VERSION_CODE" >> "$GITHUB_ENV"
-          echo "APK_NAME=OHealthScaleBridge-$VERSION_NAME.apk" >> "$GITHUB_ENV"
+          echo "APK_NAME=OHealthBridge-$VERSION_NAME.apk" >> "$GITHUB_ENV"
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -126,6 +126,7 @@ jobs:
               --new-signer --ks "$KEYSTORE" --ks-key-alias "$HYBRID_PQC_ALIAS" --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD
             "$BUILD_TOOLS/apksigner" sign \
               --min-sdk-version 33 \
+              --v1-signing-enabled false \
               --ks "$KEYSTORE" --ks-key-alias "$ANDROID_KEY_ALIAS" --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
               --next-signer \
               --hybrid-signer-role classical --signer-lineage "$LINEAGE_CLASSICAL" \
@@ -143,6 +144,7 @@ jobs:
           else
             "$BUILD_TOOLS/apksigner" sign \
               --min-sdk-version 33 \
+              --v1-signing-enabled false \
               --ks "$KEYSTORE" \
               --ks-key-alias "$ANDROID_KEY_ALIAS" \
               --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
@@ -163,7 +165,7 @@ jobs:
           unzip -l "$APK" | grep -F 'META-INF/xposed/java_init.list'
           unzip -l "$APK" | grep -F 'META-INF/xposed/module.prop'
           unzip -l "$APK" | grep -F 'META-INF/xposed/scope.list'
-          test "$(unzip -p "$APK" META-INF/xposed/java_init.list | tr -d '\r\n')" = 'io.github.homoland.ohealthscalebridge.HookEntry'
+          test "$(unzip -p "$APK" META-INF/xposed/java_init.list | tr -d '\r\n')" = 'io.github.homoland.ohealthbridge.HookEntry'
           unzip -p "$APK" META-INF/xposed/module.prop | tr -d '\r' | grep -Fx 'minApiVersion=102'
           unzip -p "$APK" META-INF/xposed/module.prop | tr -d '\r' | grep -Fx 'targetApiVersion=102'
           unzip -p "$APK" META-INF/xposed/module.prop | tr -d '\r' | grep -Fx 'staticScope=true'

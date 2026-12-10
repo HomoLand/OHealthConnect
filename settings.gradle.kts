@@ -15,5 +15,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "OHealthScaleBridge"
+rootProject.name = "OHealthBridge"
 include(":app")

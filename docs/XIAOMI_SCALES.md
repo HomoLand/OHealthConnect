@@ -16,8 +16,8 @@
 
 - **小米运动健康来源 (`MiFitnessRootReader`)**：从本机 `/data/data/com.mi.health` 离线读取 `BeaconKey` 与 `MS3001` 的 Eco BLE 鉴权凭证，无需联网或依赖米家登录态。
 - **米家来源 (`MiHomeRootReader` + `MiCloudClient`)**：读取 `/data/data/com.xiaomi.smarthome` 登录态并向小米云查询设备的 `BeaconKey` 与云端体脂报告（S800 与 MS3001 云端认领依赖此来源）。
-- **MS3001 本机算脂**：模块内不包含任何第三方闭源原生库；当秤端上报 12 路原始阻抗数据时，[ChipseaBiasLoader](../app/src/main/java/io/github/homoland/ohealthscalebridge/device/xiaomi/ChipseaBiasLoader.kt) 运行时从设备上已安装的 `com.mi.health` 原生目录按路径加载 `libchipsea_bias_v432.so` 完成八电极成分计算。
-- **宿主加密缓存**：选定设备的 `BeaconKey` 与 Eco BLE 凭证通过 [HostCredentialCache](../app/src/main/java/io/github/homoland/ohealthscalebridge/store/HostCredentialCache.kt) 使用 `AndroidKeyStore` AES-256-GCM 加密保存在 OPPO 健康私有存储中，解绑或切换账号时同步清理。
+- **MS3001 本机算脂**：模块内不包含任何第三方闭源原生库；当秤端上报 12 路原始阻抗数据时，[ChipseaBiasLoader](../app/src/main/java/io/github/homoland/ohealthbridge/device/xiaomi/ChipseaBiasLoader.kt) 运行时从设备上已安装的 `com.mi.health` 原生目录按路径加载 `libchipsea_bias_v432.so` 完成八电极成分计算。
+- **宿主加密缓存**：选定设备的 `BeaconKey` 与 Eco BLE 凭证通过 [HostCredentialCache](../app/src/main/java/io/github/homoland/ohealthbridge/store/HostCredentialCache.kt) 使用 `AndroidKeyStore` AES-256-GCM 加密保存在 OPPO 健康私有存储中，解绑或切换账号时同步清理。
 
 ## 参考项目与依赖
 

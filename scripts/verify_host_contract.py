@@ -110,11 +110,88 @@ REQUIRED = {
         'getDeviceUniqueId()Ljava/lang/String;',
         'getBodyCompositionDetail()Ljava/lang/String;',
         'setUserTagId(Ljava/lang/String;)V',
+        'getMeasurementTime()J',
+        'getWeight()Ljava/lang/String;',
+        'getBodyFatRate()Ljava/lang/Integer;',
+        'getHeartRate()Ljava/lang/String;',
+    },
+    'com.heytap.health.dataShare.healthconnect.HealthConnectDataManager': {
+        'C4(Lkotlin/coroutines/jvm/internal/ContinuationImpl;)Ljava/lang/Object;',
+        'h(IJJ)V',
+    },
+    'com.heytap.health.dataShare.healthconnect.data.HCHrvStore': {
+        'a(Landroidx/health/connect/client/HealthConnectClient;JJLkotlin/coroutines/jvm/internal/ContinuationImpl;)Ljava/lang/Object;',
+    },
+    'com.heytap.health.dataShare.healthconnect.data.HCWeightDataStore': {
+        'a(Landroidx/health/connect/client/HealthConnectClient;JJLkotlin/coroutines/jvm/internal/ContinuationImpl;)Ljava/lang/Object;',
+    },
+    'com.heytap.health.dataShare.healthconnect.data.HCHeartRateStore': {
+        'a(Landroidx/health/connect/client/HealthConnectClient;JJLkotlin/coroutines/jvm/internal/ContinuationImpl;)Ljava/lang/Object;',
+    },
+    'com.heytap.health.dataShare.healthconnect.data.HCSpo2DataStore': {
+        'a(Landroidx/health/connect/client/HealthConnectClient;JJLkotlin/coroutines/jvm/internal/ContinuationImpl;)Ljava/lang/Object;',
+    },
+    'com.heytap.health.dataShare.healthconnect.data.HCDailyActivityStore': {
+        'a(Landroidx/health/connect/client/HealthConnectClient;JJLkotlin/coroutines/jvm/internal/ContinuationImpl;)Ljava/lang/Object;',
+    },
+    'com.heytap.databaseengine.api.SportHealthDataAPI': {
+        'getInstance()Lcom/heytap/databaseengine/api/ISportHealthDataAPI;',
+        'readSportHealthData(Lcom/heytap/databaseengine/option/DataReadOption;)Lio/reactivex/rxjava3/core/Observable;',
+    },
+    'com.heytap.databaseengine.option.DataReadOption': {
+        '<init>()V',
+        'setSsoid(Ljava/lang/String;)V',
+        'setStartTime(J)V',
+        'setEndTime(J)V',
+        'setDataTable(I)V',
+        'setSortOrder(I)V',
+        'setCount(I)V',
+        'setReadHealthDataType(I)V',
+        'setDataReadType(Ljava/lang/String;)V',
+        'setWeightUserTagId(Ljava/lang/String;)V',
+    },
+    'com.heytap.databaseengine.model.CommonBackBean': {
+        'getObj()Ljava/lang/Object;',
+        'getErrorCode()I',
+    },
+    'com.heytap.databaseengine.model.physicalMental.PhysicalMentalStatus': {
+        'getDataCreatedTimestamp()J',
+        'getValue()I',
+        'getDisplay()I',
+        'getClientModel()Ljava/lang/String;',
+    },
+    'com.heytap.databaseengine.model.wristtemperature.WristTemperature': {
+        'getStartTimestamp()J',
+        'getValue()I',
+        'getBaseLine()I',
+        'getClientModel()Ljava/lang/String;',
+    },
+    'com.heytap.databaseengine.model.HeartRate': {
+        'getDataCreatedTimestamp()J',
+        'getHeartRateValue()I',
+        'getDisplay()I',
+        'getDeviceUniqueId()Ljava/lang/String;',
+    },
+    'com.heytap.databaseengine.model.bloodoxygensaturation.BloodOxygenSaturation': {
+        'getDataCreatedTimestamp()J',
+        'getBloodOxygenSaturationValue()I',
+        'getDisplay()I',
+        'getDeviceUniqueId()Ljava/lang/String;',
+    },
+    'com.heytap.databaseengine.model.SportDataDetail': {
+        'getStartTimestamp()J',
+        'getDistance()I',
+        'getDisplay()I',
+        'getWorkout()I',
+        'getDeviceUniqueId()Ljava/lang/String;',
     },
     'com.heytap.device.download.c': {
         'c(Landroidx/fragment/app/FragmentActivity;Ljava/lang/String;Landroid/widget/ImageView;ZI)V',
     },
     'com.heytap.device.ui.weight.about.BodyFatScaleDeviceInfoActivity': {
+        'onCreate(Landroid/os/Bundle;)V',
+    },
+    'com.heytap.health.bodyfat.ui.BodyFatFaqActivity': {
         'onCreate(Landroid/os/Bundle;)V',
     },
     'com.heytap.device.ui.weight.scale.ScaleVendor': {
