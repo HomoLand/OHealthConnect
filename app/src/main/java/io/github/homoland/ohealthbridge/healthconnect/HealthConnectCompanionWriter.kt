@@ -8,6 +8,8 @@ import java.util.concurrent.Executors
 internal data class CompanionWriteSummary(
     val insertedCount: Int,
     val queuedCount: Int,
+    val scaleInsertedCount: Int = 0,
+    val skinTempInsertedCount: Int = 0,
 )
 
 internal object HealthConnectCompanionWriter {
@@ -60,59 +62,69 @@ internal object HealthConnectCompanionWriter {
         val allowSkinTemp = Build.VERSION.SDK_INT >= 35 &&
             PlatformHealthConnectApi34.hasPermission(context, PlatformHealthConnectApi34.PERM_SKIN_TEMP)
 
-        var totalInserted = 0
-        val records = mutableListOf<android.health.connect.datatypes.Record>()
+        val scaleRecords = mutableListOf<android.health.connect.datatypes.Record>()
 
         val lbmSynced = if (allowLbm) {
             val items = pending.scaleSamples.filter { it.leanBodyMassKg != null }
-            items.forEach { records += PlatformHealthConnectApi34.leanBodyMassRecord(it) }
+            items.forEach { scaleRecords += PlatformHealthConnectApi34.leanBodyMassRecord(it) }
             items.isNotEmpty()
         } else {
             false
         }
         val boneSynced = if (allowBone) {
             val items = pending.scaleSamples.filter { it.boneMassKg != null }
-            items.forEach { records += PlatformHealthConnectApi34.boneMassRecord(it) }
+            items.forEach { scaleRecords += PlatformHealthConnectApi34.boneMassRecord(it) }
             items.isNotEmpty()
         } else {
             false
         }
         val waterSynced = if (allowWater) {
             val items = pending.scaleSamples.filter { it.bodyWaterMassKg != null }
-            items.forEach { records += PlatformHealthConnectApi34.bodyWaterMassRecord(it) }
+            items.forEach { scaleRecords += PlatformHealthConnectApi34.bodyWaterMassRecord(it) }
             items.isNotEmpty()
         } else {
             false
         }
         val bmrSynced = if (allowBmr) {
             val items = pending.scaleSamples.filter { it.bmrKcalPerDay != null }
-            items.forEach { records += PlatformHealthConnectApi34.basalMetabolicRateRecord(it) }
+            items.forEach { scaleRecords += PlatformHealthConnectApi34.basalMetabolicRateRecord(it) }
             items.isNotEmpty()
         } else {
             false
         }
 
+        var scaleInserted = 0
+        var scaleInsertSucceeded = true
+        if (scaleRecords.isNotEmpty()) {
+            val scaleRes = PlatformHealthConnectApi34.insertRecordsDetailed(context, scaleRecords)
+            scaleInserted = scaleRes.insertedCount
+            scaleInsertSucceeded = scaleRes.allSucceeded
+        }
+
+        var skinTempInserted = 0
+        var skinTempInsertSucceeded = true
         val skinSynced = if (allowSkinTemp && pending.wristTempSessions.isNotEmpty()) {
-            pending.wristTempSessions.forEach { records += PlatformSkinTempApi35.skinTemperatureRecord(it) }
+            runCatching {
+                val skinTempRecords = pending.wristTempSessions.map { PlatformSkinTempApi35.skinTemperatureRecord(it) }
+                val skinRes = PlatformHealthConnectApi34.insertRecordsDetailed(context, skinTempRecords)
+                skinTempInserted = skinRes.insertedCount
+                skinTempInsertSucceeded = skinRes.allSucceeded
+            }.onFailure { error ->
+                skinTempInsertSucceeded = false
+                BridgeLog.e("HC companion skinTemp write failed: ${error.javaClass.simpleName}", error)
+            }
             true
         } else {
             false
         }
 
-        val insertSucceeded = if (records.isNotEmpty()) {
-            PlatformHealthConnectApi34.insertRecords(context, records).also { ok ->
-                if (ok) {
-                    totalInserted = records.size
-                    HealthConnectCompanionStore.recordSuccess(context, totalInserted, System.currentTimeMillis())
-                    BridgeLog.i("HC companion inserted records count=${records.size}")
-                }
-            }
-        } else {
-            true
+        val totalInserted = scaleInserted + skinTempInserted
+        if (totalInserted > 0) {
+            HealthConnectCompanionStore.recordSuccess(context, totalInserted, System.currentTimeMillis())
         }
 
         val remainingScales = pending.scaleSamples.mapNotNull { sample ->
-            val updated = if (insertSucceeded) {
+            val updated = if (scaleInsertSucceeded) {
                 sample.copy(
                     leanBodyMassKg = if (lbmSynced) null else sample.leanBodyMassKg,
                     boneMassKg = if (boneSynced) null else sample.boneMassKg,
@@ -131,15 +143,24 @@ internal object HealthConnectCompanionWriter {
 
         val remainingTemps = when {
             Build.VERSION.SDK_INT < 35 -> emptyList()
-            insertSucceeded && skinSynced -> emptyList()
+            skinSynced && skinTempInsertSucceeded -> emptyList()
             else -> pending.wristTempSessions
         }
 
         val nextPending = CompanionSyncPayload(scaleSamples = remainingScales, wristTempSessions = remainingTemps)
         HealthConnectCompanionStore.save(context, nextPending)
+        val queuedCount = remainingScales.size + remainingTemps.size
+        if (scaleRecords.isNotEmpty() || skinSynced) {
+            BridgeLog.i(
+                "HC companion inserted records count=$totalInserted scale=$scaleInserted " +
+                    "skinTemp=$skinTempInserted queued=$queuedCount",
+            )
+        }
         return CompanionWriteSummary(
             insertedCount = totalInserted,
-            queuedCount = remainingScales.size + remainingTemps.size,
+            queuedCount = queuedCount,
+            scaleInsertedCount = scaleInserted,
+            skinTempInsertedCount = skinTempInserted,
         )
     }
 }

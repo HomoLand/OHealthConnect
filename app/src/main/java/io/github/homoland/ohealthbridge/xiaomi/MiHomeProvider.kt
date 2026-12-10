@@ -128,6 +128,8 @@ class MiHomeProvider : ContentProvider() {
                     Bundle().apply {
                         putInt("inserted", summary.insertedCount)
                         putInt("queued", summary.queuedCount)
+                        putInt("scaleInserted", summary.scaleInsertedCount)
+                        putInt("skinTempInserted", summary.skinTempInsertedCount)
                     }
                 }
                 else -> throw IllegalArgumentException("Unknown operation")

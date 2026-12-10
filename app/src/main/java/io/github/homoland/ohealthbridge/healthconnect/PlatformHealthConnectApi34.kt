@@ -44,19 +44,34 @@ internal object PlatformHealthConnectApi34 {
     const val PERM_BMR = "android.permission.health.WRITE_BASAL_METABOLIC_RATE"
     const val PERM_SKIN_TEMP = "android.permission.health.WRITE_SKIN_TEMPERATURE"
 
+    internal data class InsertBatchResult(
+        val insertedCount: Int,
+        val allSucceeded: Boolean,
+    )
+
     private const val BATCH_SIZE = 500
     private val directExecutor = Executor { it.run() }
 
     fun hasPermission(context: Context, permission: String): Boolean =
         context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
 
-    fun insertRecords(context: Context, records: List<Record>): Boolean {
-        if (records.isEmpty()) return true
-        val manager = context.getSystemService(HealthConnectManager::class.java) ?: return false
+    fun insertRecords(context: Context, records: List<Record>, batchSize: Int = BATCH_SIZE): Boolean =
+        insertRecordsDetailed(context, records, batchSize).allSucceeded
+
+    fun insertRecordsDetailed(
+        context: Context,
+        records: List<Record>,
+        batchSize: Int = BATCH_SIZE,
+    ): InsertBatchResult {
+        if (records.isEmpty()) return InsertBatchResult(insertedCount = 0, allSucceeded = true)
+        val manager = context.getSystemService(HealthConnectManager::class.java)
+            ?: return InsertBatchResult(insertedCount = 0, allSucceeded = false)
+        val stepSize = batchSize.coerceAtLeast(1)
         var allOk = true
+        var insertedCount = 0
         var start = 0
         while (start < records.size) {
-            val end = minOf(start + BATCH_SIZE, records.size)
+            val end = minOf(start + stepSize, records.size)
             val batch = records.subList(start, end)
             val latch = CountDownLatch(1)
             var batchOk = false
@@ -84,10 +99,14 @@ internal object PlatformHealthConnectApi34 {
                 BridgeLog.e("HC insertRecords timed out")
                 batchOk = false
             }
-            if (!batchOk) allOk = false
+            if (batchOk) {
+                insertedCount += batch.size
+            } else {
+                allOk = false
+            }
             start = end
         }
-        return allOk
+        return InsertBatchResult(insertedCount = insertedCount, allSucceeded = allOk)
     }
 
     fun hrvRecord(

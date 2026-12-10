@@ -1,17 +1,23 @@
 package io.github.homoland.ohealthbridge.healthconnect
 
 import android.app.Activity
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
-import android.content.res.ColorStateList
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
@@ -22,6 +28,7 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import io.github.homoland.ohealthbridge.BridgeConstants
@@ -74,7 +81,79 @@ class HealthConnectBridgeActivity : Activity() {
     )
 
     private lateinit var contentLayout: LinearLayout
-    private var lastWriteResult: String? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var syncStatus: SyncProgressSnapshot? = null
+    private var activeRequestId: String? = null
+    private var syncAckReceived: Boolean = false
+    private var requestSeq: Int = 0
+    private var statusReceiverRegistered: Boolean = false
+
+    private val ackTimeoutRunnable = Runnable {
+        if (isFinishing || isDestroyed) return@Runnable
+        if (activeRequestId != null && !syncAckReceived) {
+            syncStatus = SyncProgressSnapshot.error("未收到 OPPO 健康响应，请重启 OPPO 健康后再试")
+            activeRequestId = null
+            render()
+        }
+    }
+
+    private val stallTimeoutRunnable = Runnable {
+        if (isFinishing || isDestroyed) return@Runnable
+        if (activeRequestId != null && syncStatus?.isRunning == true) {
+            syncStatus = SyncProgressSnapshot.error("同步超时，请稍后重试")
+            activeRequestId = null
+            render()
+        }
+    }
+
+    private val syncStatusReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != HealthConnectSyncStatus.ACTION_HC_SYNC_STATUS) return
+            val incomingReqId = intent.getStringExtra(HealthConnectSyncStatus.EXTRA_REQUEST_ID)
+            val snapshot = SyncProgressSnapshot(
+                state = intent.getStringExtra(HealthConnectSyncStatus.EXTRA_STATE)
+                    ?: HealthConnectSyncStatus.STATE_DONE,
+                step = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_STEP, 0),
+                totalSteps = intent.getIntExtra(
+                    HealthConnectSyncStatus.EXTRA_TOTAL_STEPS,
+                    HealthConnectSyncStatus.TOTAL_STEPS,
+                ),
+                stageLabel = intent.getStringExtra(HealthConnectSyncStatus.EXTRA_STAGE_LABEL).orEmpty(),
+                fullBackfill = intent.getBooleanExtra(HealthConnectSyncStatus.EXTRA_FULL_BACKFILL, false),
+                hostWritten = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_HOST_WRITTEN, 0),
+                companionWritten = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_COMPANION_WRITTEN, 0),
+                hrvCount = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_HRV_COUNT, 0),
+                scaleHostCount = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_SCALE_HOST_COUNT, 0),
+                spo2Count = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_SPO2_COUNT, 0),
+                hrCount = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_HR_COUNT, 0),
+                distanceCount = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_DISTANCE_COUNT, 0),
+                scaleCompanionCount = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_SCALE_COMPANION_COUNT, 0),
+                skinTempCount = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_SKIN_TEMP_COUNT, 0),
+                failedStages = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_FAILED_STAGES, 0),
+                errorMessage = intent.getStringExtra(HealthConnectSyncStatus.EXTRA_ERROR_MESSAGE),
+            )
+            if (activeRequestId != null && incomingReqId != activeRequestId) return
+
+            mainHandler.removeCallbacks(ackTimeoutRunnable)
+            syncAckReceived = true
+            syncStatus = snapshot
+            if (snapshot.isRunning) {
+                mainHandler.removeCallbacks(stallTimeoutRunnable)
+                mainHandler.postDelayed(stallTimeoutRunnable, 45_000L)
+            } else {
+                mainHandler.removeCallbacks(stallTimeoutRunnable)
+                activeRequestId = null
+                if (snapshot.state == HealthConnectSyncStatus.STATE_DONE && snapshot.totalWritten > 0) {
+                    HealthConnectCompanionStore.recordSuccess(
+                        this@HealthConnectBridgeActivity,
+                        snapshot.totalWritten,
+                        System.currentTimeMillis(),
+                    )
+                }
+            }
+            render()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -97,19 +176,47 @@ class HealthConnectBridgeActivity : Activity() {
         render()
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (Build.VERSION.SDK_INT >= 34 && !statusReceiverRegistered) {
+            runCatching {
+                registerReceiver(
+                    syncStatusReceiver,
+                    IntentFilter(HealthConnectSyncStatus.ACTION_HC_SYNC_STATUS),
+                    Context.RECEIVER_EXPORTED,
+                )
+                statusReceiverRegistered = true
+            }
+        }
+    }
+
+    override fun onStop() {
+        mainHandler.removeCallbacks(ackTimeoutRunnable)
+        mainHandler.removeCallbacks(stallTimeoutRunnable)
+        if (statusReceiverRegistered) {
+            runCatching { unregisterReceiver(syncStatusReceiver) }
+            statusReceiverRegistered = false
+        }
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         HealthConnectCompanionWriter.flushAsync(this) { summary ->
             runOnUiThread {
                 if (!isFinishing && !isDestroyed) {
-                    if (summary.insertedCount > 0) {
-                        lastWriteResult = "已补充写入 ${summary.insertedCount} 条记录"
+                    if (summary.insertedCount > 0 && syncStatus == null) {
+                        syncStatus = SyncProgressSnapshot(
+                            state = HealthConnectSyncStatus.STATE_DONE,
+                            companionWritten = summary.insertedCount,
+                            stageLabel = "同步完成",
+                        )
                     }
                     render()
                 }
             }
         }
-        if (hasAnyCompanionPermission()) {
+        if (hasAnyCompanionPermission() && syncStatus?.isRunning != true) {
             requestHostSync(showFeedback = false)
         }
         render()
@@ -125,14 +232,18 @@ class HealthConnectBridgeActivity : Activity() {
             HealthConnectCompanionWriter.flushAsync(this) { summary ->
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) {
-                        if (summary.insertedCount > 0) {
-                            lastWriteResult = "已补充写入 ${summary.insertedCount} 条记录"
+                        if (summary.insertedCount > 0 && syncStatus == null) {
+                            syncStatus = SyncProgressSnapshot(
+                                state = HealthConnectSyncStatus.STATE_DONE,
+                                companionWritten = summary.insertedCount,
+                                stageLabel = "同步完成",
+                            )
                         }
                         render()
                     }
                 }
             }
-            if (hasAnyCompanionPermission()) {
+            if (hasAnyCompanionPermission() && syncStatus?.isRunning != true) {
                 requestHostSync(showFeedback = false)
             }
             render()
@@ -150,29 +261,49 @@ class HealthConnectBridgeActivity : Activity() {
         Build.VERSION.SDK_INT >= 34 &&
             entries.any { Build.VERSION.SDK_INT >= it.minApi && checkSelfPermission(it.permission) == PackageManager.PERMISSION_GRANTED }
 
-    private fun requestHostSync(showFeedback: Boolean) {
-        if (Build.VERSION.SDK_INT < 34) return
-        val baselineMs = HealthConnectCompanionStore.lastSyncTimeMs(this)
+    private fun isIgnoringBatteryOptimizations(): Boolean =
+        getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(packageName) == true
+
+    private fun requestIgnoreBatteryOptimizations() {
+        val targetIntent = if (!isIgnoringBatteryOptimizations()) {
+            Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))
+        } else {
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null))
+        }
         runCatching {
-            sendBroadcast(Intent(HealthConnectHook.ACTION_REQUEST_HC_SYNC).setPackage(BridgeConstants.TARGET_PACKAGE))
+            startActivity(targetIntent)
+        }.onFailure {
+            runCatching {
+                startActivity(
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)),
+                )
+            }
+        }
+    }
+
+    private fun requestHostSync(showFeedback: Boolean, fullBackfill: Boolean = false) {
+        if (Build.VERSION.SDK_INT < 34) return
+        if (showFeedback && syncStatus?.isRunning == true) return
+
+        val requestId = "${System.currentTimeMillis()}-${++requestSeq}"
+        runCatching {
+            sendBroadcast(
+                Intent(HealthConnectHook.ACTION_REQUEST_HC_SYNC)
+                    .setPackage(BridgeConstants.TARGET_PACKAGE)
+                    .putExtra(HealthConnectHook.EXTRA_FULL_BACKFILL, fullBackfill)
+                    .putExtra(HealthConnectHook.EXTRA_REQUEST_ID, requestId)
+                    .putExtra(HealthConnectHook.EXTRA_EMIT_STATUS, showFeedback),
+            )
         }
         if (showFeedback) {
-            lastWriteResult = "正在从 OPPO 健康同步..."
+            mainHandler.removeCallbacks(ackTimeoutRunnable)
+            mainHandler.removeCallbacks(stallTimeoutRunnable)
+            activeRequestId = requestId
+            syncAckReceived = false
+            syncStatus = SyncProgressSnapshot.connecting(fullBackfill)
             render()
+            mainHandler.postDelayed(ackTimeoutRunnable, 3500L)
         }
-        val checkRefresh = Runnable {
-            if (isFinishing || isDestroyed) return@Runnable
-            val updatedMs = HealthConnectCompanionStore.lastSyncTimeMs(this)
-            if (updatedMs > baselineMs) {
-                val count = HealthConnectCompanionStore.lastInsertedCount(this)
-                lastWriteResult = "已同步写入 $count 条记录"
-            } else if (showFeedback && lastWriteResult == "正在从 OPPO 健康同步...") {
-                lastWriteResult = null
-            }
-            render()
-        }
-        window?.decorView?.postDelayed(checkRefresh, 1500L)
-        window?.decorView?.postDelayed(checkRefresh, 3500L)
     }
 
     private fun render() {
@@ -281,22 +412,49 @@ class HealthConnectBridgeActivity : Activity() {
         }
         contentLayout.addView(statusCard)
 
-        lastWriteResult?.let { msg ->
-            contentLayout.addView(
+        syncStatus?.let { status ->
+            val bannerFg = if (status.isError) p.warnFg else p.accent
+            val bannerBg = if (status.isError) p.warnBg else p.bannerBg
+            val banner = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = roundedRect(bannerBg, dp(14).toFloat())
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                    topMargin = dp(12)
+                }
+            }
+            banner.addView(
                 TextView(this).apply {
-                    text = msg
-                    setTextColor(p.accent)
+                    text = HealthConnectSyncStatus.formatBannerText(status)
+                    setTextColor(bannerFg)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                    background = roundedRect(p.bannerBg, dp(14).toFloat())
-                    setPadding(dp(14), dp(10), dp(14), dp(10))
-                    layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
-                        topMargin = dp(12)
-                    }
                 },
             )
+            if (status.isRunning) {
+                banner.addView(
+                    ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                        layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, dp(4)).apply {
+                            topMargin = dp(8)
+                        }
+                        progressTintList = ColorStateList.valueOf(p.accent)
+                        indeterminateTintList = ColorStateList.valueOf(p.accent)
+                        progressBackgroundTintList = ColorStateList.valueOf(p.divider)
+                        if (status.step <= 0) {
+                            isIndeterminate = true
+                        } else {
+                            isIndeterminate = false
+                            val maxProgress = status.totalSteps.coerceAtLeast(1) * 100
+                            max = maxProgress
+                            progress = (status.step * 100).coerceIn(0, maxProgress)
+                        }
+                    },
+                )
+            }
+            contentLayout.addView(banner)
         }
 
         if (Build.VERSION.SDK_INT >= 34) {
+            val isSyncing = syncStatus?.isRunning == true
             if (ungranted.isNotEmpty()) {
                 contentLayout.addView(
                     capsuleButton(
@@ -314,29 +472,45 @@ class HealthConnectBridgeActivity : Activity() {
             val syncPrimary = ungranted.isEmpty()
             contentLayout.addView(
                 capsuleButton(
-                    title = "立即同步",
+                    title = if (isSyncing) "正在同步..." else "立即同步",
                     bgColor = if (syncPrimary) p.accent else p.tonalBg,
                     fgColor = if (syncPrimary) Color.WHITE else p.tonalFg,
                     rippleColor = if (syncPrimary) 0x33FFFFFF else p.divider,
                     topMarginDp = if (ungranted.isNotEmpty()) 10 else 16,
                 ) {
-                    requestHostSync(showFeedback = true)
+                    if (!isSyncing) requestHostSync(showFeedback = true)
+                }.apply {
+                    isEnabled = !isSyncing
+                    alpha = if (isSyncing) 0.55f else 1f
                 },
             )
 
             contentLayout.addView(sectionHeader("相关设置", "", p, topMarginDp = 22))
             val settingsCard = cardContainer(p)
+            val batteryIgnored = isIgnoringBatteryOptimizations()
             settingsCard.addView(
                 settingRow(
-                    title = "应用详情与后台权限",
-                    subtitle = "在耗电管理中允许后台活动，或打开本页自动同步",
+                    title = "允许后台运行",
+                    subtitle = if (batteryIgnored) "已允许忽略电池优化，点击可查看应用详情" else "直接申请忽略电池优化，便于后台自动同步",
+                    p = p,
+                    badgeText = if (batteryIgnored) "已允许" else "未允许",
+                    badgeOk = batteryIgnored,
+                ) {
+                    requestIgnoreBatteryOptimizations()
+                },
+            )
+            settingsCard.addView(hairlineDivider(p))
+            settingsCard.addView(
+                settingRow(
+                    title = "同步历史数据",
+                    subtitle = "重新同步近 30 天 HRV、血氧、体脂秤与腕温数据",
                     p = p,
                 ) {
-                    runCatching {
-                        startActivity(
-                            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)),
-                        )
-                    }
+                    if (!isSyncing) requestHostSync(showFeedback = true, fullBackfill = true)
+                }.apply {
+                    isEnabled = !isSyncing
+                    isClickable = !isSyncing
+                    alpha = if (isSyncing) 0.55f else 1f
                 },
             )
             settingsCard.addView(hairlineDivider(p))
@@ -423,7 +597,14 @@ class HealthConnectBridgeActivity : Activity() {
         setOnClickListener { onClick() }
     }
 
-    private fun settingRow(title: String, subtitle: String, p: Palette, onClick: () -> Unit): LinearLayout =
+    private fun settingRow(
+        title: String,
+        subtitle: String,
+        p: Palette,
+        badgeText: String? = null,
+        badgeOk: Boolean = false,
+        onClick: () -> Unit,
+    ): LinearLayout =
         LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -451,6 +632,21 @@ class HealthConnectBridgeActivity : Activity() {
                 },
             )
             addView(textCol)
+            if (badgeText != null) {
+                addView(
+                    TextView(this@HealthConnectBridgeActivity).apply {
+                        text = badgeText
+                        setTextColor(if (badgeOk) p.okFg else p.warnFg)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                        background = roundedRect(if (badgeOk) p.okBg else p.warnBg, dp(10).toFloat())
+                        setPadding(dp(10), dp(4), dp(10), dp(4))
+                        layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                            marginEnd = dp(8)
+                        }
+                    },
+                )
+            }
             addView(
                 TextView(this@HealthConnectBridgeActivity).apply {
                     text = "›"

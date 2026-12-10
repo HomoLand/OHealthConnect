@@ -47,4 +47,7 @@ internal object OppoHostContract {
     const val HC_DAILY_ACTIVITY_STORE = "com.heytap.health.dataShare.healthconnect.data.HCDailyActivityStore"
     const val SPORT_HEALTH_DATA_API = "com.heytap.databaseengine.api.SportHealthDataAPI"
     const val DATA_READ_OPTION = "com.heytap.databaseengine.option.DataReadOption"
+    const val PHYSICAL_MENTAL_STORE = "com.heytap.databaseengineservice.store.business.physicalmental.PhysicalMentalStore"
+    const val WRIST_TEMPERATURE_STORE = "com.heytap.databaseengineservice.store.business.wristtemperature.WristTemperatureStore"
+    const val WRIST_TEMPERATURE_STAT_STORE = "com.heytap.databaseengineservice.store.business.wristtemperature.WristTemperatureStatStore"
 }

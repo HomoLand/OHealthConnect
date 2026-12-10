@@ -39,14 +39,14 @@ device/ (DeviceDriver / HistoryDeviceDriver)
 ## Health Connect 双通道增强
 
 - **宿主内通道（`HealthConnectHook`）**
-  - **HRV（`1073` `PhysicalMentalStatus`）**：读取手表写入的 `1073` 表，补齐原生 `HCHrvStore` 查询旧表 `1032` 造成的缺失。
+  - **HRV（`1073` `PhysicalMentalStatus`）**：读取手表写入的 `1073` 表，补齐原生 `HCHrvStore` 查询旧表 `1032` 造成的缺失，并在 `PhysicalMentalStore` 写入本地数据库时即刻触发同步（配合 `:SportDaemonService` 与主进程间的文件锁和 48 小时回溯窗口，防止睡眠时段/延迟上传被跳过）。
   - **逐次称重（`1021` `WeightBodyFat`）**：为每次称重写入 `WeightRecord`、`BodyFatRecord` 与秤端 `HeartRateRecord`，并在称重保存回调后即时触发。
-  - **全分辨率心率（`1008` `HeartRate`）**：对单分钟超过 4 个采样点的区间沿用原生 `hr-<hash>-<bucketStart>` 标识并递增 `clientRecordVersion`，完整替换官方降采样桶。
-  - **睡眠呼吸监测秒级血氧（`1014` `BloodOxygenSaturation`）**：补写 `readHealthDataType = 4`（`SNORE_SECOND_SPO2`）的血氧样本。
-  - **日常活动距离（`1001` `SportDataDetail`）**：补写 `workout == 0` 的非锻炼日常距离记录（单位为米）。
+  - **全分辨率心率（`1008` `HeartRate`）**：对单分钟超过 4 个采样点的区间沿用原生 `hr-<hash>-<bucketStart>` 标识并递增 `clientRecordVersion`，完整替换官方降采样桶（24 小时回溯窗口）。
+  - **睡眠呼吸监测秒级血氧（`1014` `BloodOxygenSaturation`）**：补写 `readHealthDataType = 4`（`SNORE_SECOND_SPO2`）的血氧样本（48 小时回溯窗口）。
+  - **日常活动距离（`1001` `SportDataDetail`）**：补写 `workout == 0` 的非锻炼日常距离记录（单位为米，24 小时回溯窗口）。
 - **伴侣通道（`MiHomeProvider` + `HealthConnectCompanionWriter`）**
-  - 由 `OHealth Bridge` 声明 OPPO 健康 Manifest 缺失的 5 项权限，经本地 IPC `"hc_sync_records"` 写入 `LeanBodyMassRecord`、`BoneMassRecord`、`BodyWaterMassRecord`、`BasalMetabolicRateRecord` 与 Android 15+ `SkinTemperatureRecord`（`1063` `WristTemperature` 按 2 小时最大间隔与相同基线聚合为夜间睡眠段落）。
-  - 伴侣页面打开或授权后自动发送 `ACTION_REQUEST_HC_SYNC` 广播至宿主，在不开启系统后台关联启动白名单时也能立即完成拉取与队列补写。
+  - 由 `OHealth Bridge` 声明 OPPO 健康 Manifest 缺失的 5 项权限，经本地 IPC `"hc_sync_records"` 写入 `LeanBodyMassRecord`、`BoneMassRecord`、`BodyWaterMassRecord`、`BasalMetabolicRateRecord` 与 Android 15+ `SkinTemperatureRecord`（`1063` `WristTemperature` 在 `WristTemperatureStore` 写入时同步触发，按 2 小时最大间隔与相同基线聚合为夜间睡眠段落）。
+  - 伴侣页面打开或授权后自动发送带 `request_id` 的 `ACTION_REQUEST_HC_SYNC` 广播至宿主（主进程与 `:SportDaemonService` 通过跨进程请求去重与文件锁协同），支持「同步历史数据」强制全量回溯、通过 `ACTION_HC_SYNC_STATUS` 实时回传分指标同步进度，并提供直接拉起 `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` 的「允许后台运行」入口。
 
 ## Xposed API 102 配置
 

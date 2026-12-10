@@ -155,16 +155,36 @@ REQUIRED = {
         'getErrorCode()I',
     },
     'com.heytap.databaseengine.model.physicalMental.PhysicalMentalStatus': {
+        'getSsoid()Ljava/lang/String;',
         'getDataCreatedTimestamp()J',
         'getValue()I',
         'getDisplay()I',
         'getClientModel()Ljava/lang/String;',
     },
     'com.heytap.databaseengine.model.wristtemperature.WristTemperature': {
+        'getSsoid()Ljava/lang/String;',
         'getStartTimestamp()J',
         'getValue()I',
         'getBaseLine()I',
+        'getConfidence()I',
         'getClientModel()Ljava/lang/String;',
+    },
+    'com.heytap.databaseengine.model.wristtemperature.WristTemperatureStat': {
+        'getSsoid()Ljava/lang/String;',
+        'getDate()I',
+        'getWristTemperature()I',
+        'getDayBaseLineWristTemperature()I',
+        'getConfidence()I',
+        'getClientModel()Ljava/lang/String;',
+    },
+    'com.heytap.databaseengineservice.store.business.physicalmental.PhysicalMentalStore': {
+        'b(Ljava/util/List;)I',
+    },
+    'com.heytap.databaseengineservice.store.business.wristtemperature.WristTemperatureStore': {
+        'b(Ljava/util/List;)I',
+    },
+    'com.heytap.databaseengineservice.store.business.wristtemperature.WristTemperatureStatStore': {
+        'b(Ljava/util/List;)I',
     },
     'com.heytap.databaseengine.model.HeartRate': {
         'getDataCreatedTimestamp()J',

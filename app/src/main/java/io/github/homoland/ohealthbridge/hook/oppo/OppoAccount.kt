@@ -12,8 +12,13 @@ internal object OppoAccount {
         val manager = manager(cl)
         val id = OppoReflect.call(manager, "getSsoid") as? String
         check(!id.isNullOrBlank()) { "OPPO account is not signed in" }
+        return hashSsoid(id)
+    }
+
+    fun hashSsoid(ssoid: String): String {
+        check(ssoid.isNotBlank()) { "OPPO account is not signed in" }
         return MessageDigest.getInstance("SHA-256")
-            .digest(id.toByteArray(Charsets.UTF_8))
+            .digest(ssoid.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
     }
 }
