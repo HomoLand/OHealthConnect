@@ -57,9 +57,9 @@ jobs:
           java-version: '21'
       - uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: '9.2.1'
+          gradle-version: '9.9.4'
       - name: Unit tests and release APK
-        run: gradle --no-daemon :app:testReleaseUnitTest :app:assembleRelease
+        run: gradle --no-daemon :app:testDebugUnitTest :app:assembleRelease
       - name: Setup JDK 25 for ML-DSA signing
         if: github.event_name != 'pull_request'
         uses: actions/setup-java@v6

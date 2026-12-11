@@ -84,14 +84,14 @@ python -B scripts/verify_host_contract.py /path/to/ohealth_6.11.11.apk
 2. 单元测试与 APK 构建：
 
 ```bash
-gradle :app:testDebugUnitTest :app:testReleaseUnitTest :app:assembleDebug :app:assembleRelease
+gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
 ```
 
 ## CI 与 Release 签名
 
 GitHub Actions 工作流位于 [.github/workflows/android.yml](../.github/workflows/android.yml) 与 [.github/workflows/release.yml](../.github/workflows/release.yml)：
 
-- 推送到默认分支或提交 PR 时自动运行 `:app:testReleaseUnitTest :app:assembleRelease` 并校验 `META-INF/xposed/*` 元数据；在默认分支推送 `vX.Y.Z` 标签时触发自动签名与 GitHub Release 发布。
+- 推送到默认分支或提交 PR 时自动运行 `:app:testDebugUnitTest :app:assembleRelease` 并校验 `META-INF/xposed/*` 元数据；在默认分支推送 `vX.Y.Z` 标签时触发自动签名与 GitHub Release 发布。
 - 仓库 `Settings → Secrets and variables → Actions` 配置以下 4 个必填 Secret（打 tag 发布会强制校验）：
   - `ANDROID_KEYSTORE_BASE64`
   - `ANDROID_KEYSTORE_PASSWORD`
