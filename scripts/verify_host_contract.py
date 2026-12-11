@@ -296,6 +296,9 @@ REQUIRED = {
     'com.heytap.health.devicemanager.bluetooth.b': {
         '<init>(Ljava/lang/String;Ljava/lang/String;)V',
     },
+    'com.heytap.health.devicemanager.bluetooth.d': {
+        'onScanResult(ILandroid/bluetooth/le/ScanResult;)V',
+    },
     'com.heytap.health.devicemanager.bluetooth.l': {
         'j()V',
     },
@@ -354,6 +357,12 @@ REQUIRED = {
         'a(Lnl/a;)V',
         'c(Ljava/util/UUID;Ljava/util/UUID;)Lll/f;',
         'k(Ljava/util/UUID;Ljava/util/UUID;)Lnl/a;',
+    },
+    'kl.d': {
+        'onCharacteristicChanged(Landroid/bluetooth/BluetoothGatt;Landroid/bluetooth/BluetoothGattCharacteristic;)V',
+        'onCharacteristicWrite(Landroid/bluetooth/BluetoothGatt;Landroid/bluetooth/BluetoothGattCharacteristic;I)V',
+        'onMtuChanged(Landroid/bluetooth/BluetoothGatt;II)V',
+        'onConnectionStateChange(Landroid/bluetooth/BluetoothGatt;II)V',
     },
     'll.a': {
         'b(Lll/b;)V',
@@ -440,11 +449,22 @@ REQUIRED_FIELDS = {
         'c:Landroid/bluetooth/le/ScanRecord;',
         'e:I',
     },
+    'com.heytap.health.devicemanager.bluetooth.d': {
+        'a:Lcom/heytap/health/devicemanager/bluetooth/l;',
+    },
+    'com.heytap.health.devicemanager.bluetooth.a': {
+        'j:Ljava/lang/Object;',
+    },
     'com.heytap.health.watchpair.watchconnect.pair.pair.DeviceListViewModel': {
         'k:Ljava/util/List;',
         'l:Ljava/lang/String;',
         'n:Lcom/heytap/health/devicemanager/lock/LocKDMHashSet;',
+        'o:Ljava/util/LinkedHashSet;',
         'q:Landroidx/lifecycle/MutableLiveData;',
+    },
+    'com.heytap.sports.move.treadmill.ui.treadmill.SportDeviceConnectionActivity': {
+        'k:Ljava/lang/String;',
+        'o:Z',
     },
     'com.heytap.health.watchpair.watchconnect.pair.pair.DeviceListActivity': {
         'v:I',

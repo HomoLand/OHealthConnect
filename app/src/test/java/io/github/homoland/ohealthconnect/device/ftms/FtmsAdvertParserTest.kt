@@ -47,6 +47,51 @@ class FtmsAdvertParserTest {
     }
 
     @Test
+    fun parseLifeFitnessControlServiceWithoutFtmsUuid_detectsCsafeType() {
+        val treadmill = FtmsAdvertParser.parse(
+            mac = "02:aa:bb:cc:01:28",
+            name = "LF002AABBCC0128128",
+            serviceUuids = listOf(FtmsUuids.LIFE_FITNESS_CONTROL_SERVICE),
+            ftmsServiceData = null,
+            rssi = -55,
+        )!!
+        assertEquals(FtmsMachineType.TREADMILL, treadmill.machineType)
+        assertEquals(FtmsVendor.LIFE_FITNESS, treadmill.vendor)
+        assertEquals("Life Fitness 跑步机 (01:28)", treadmill.displayName)
+
+        val elliptical = FtmsAdvertParser.parse(
+            mac = "02:aa:bb:cc:02:02",
+            name = "LF002AABBCC0202202",
+            serviceUuids = listOf(FtmsUuids.LIFE_FITNESS_CONTROL_SERVICE),
+            ftmsServiceData = null,
+            rssi = -58,
+        )!!
+        assertEquals(FtmsMachineType.CROSS_TRAINER, elliptical.machineType)
+
+        val bike = FtmsAdvertParser.parse(
+            mac = "02:aa:bb:cc:02:03",
+            name = "LF002AABBCC0203203",
+            serviceUuids = listOf(FtmsUuids.LIFE_FITNESS_CONTROL_SERVICE),
+            ftmsServiceData = null,
+            rssi = -59,
+        )!!
+        assertEquals(FtmsMachineType.INDOOR_BIKE, bike.machineType)
+    }
+
+    @Test
+    fun parseCscOrCyclingPowerWithoutFtms_defaultsToIndoorBike() {
+        val csc = FtmsAdvertParser.parse(
+            mac = "02:11:22:33:44:55",
+            name = "StageBike",
+            serviceUuids = listOf(FtmsUuids.CSC_SERVICE),
+            ftmsServiceData = null,
+            rssi = -62,
+        )!!
+        assertEquals(FtmsMachineType.INDOOR_BIKE, csc.machineType)
+        assertEquals(FtmsVendor.GENERIC, csc.vendor)
+    }
+
+    @Test
     fun nonFtmsBroadcast_returnsNull() {
         assertNull(
             FtmsAdvertParser.parse(

@@ -64,6 +64,13 @@ object FtmsSessionRuntime {
     fun machineTypeHint(mac: String?): FtmsMachineType? =
         FtmsAdvertParser.normalizeMac(mac)?.let { selectedTypes[it] }
 
+    fun isKnownOrActiveFtms(mac: String?): Boolean {
+        val norm = FtmsAdvertParser.normalizeMac(mac) ?: return false
+        return discovered.containsKey(norm) ||
+            selectedTypes.containsKey(norm) ||
+            activeAggregator?.mac == norm
+    }
+
     @Synchronized
     fun startSession(mac: String, resolvedType: FtmsMachineType): FtmsSampleAggregator {
         val norm = FtmsAdvertParser.normalizeMac(mac) ?: mac.uppercase(Locale.US)
@@ -133,6 +140,7 @@ object FtmsSessionRuntime {
         val targetClass = cl.loadClass(OppoHostContract.SPORT_DEVICE_CONNECTION_ACTIVITY)
         val intent = Intent(context, targetClass).apply {
             putExtra("currentMac", norm)
+            putExtra("keeprun", true)
             if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         context.startActivity(intent)

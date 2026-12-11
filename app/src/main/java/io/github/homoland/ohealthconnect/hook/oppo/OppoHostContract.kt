@@ -68,6 +68,8 @@ internal object OppoHostContract {
     const val TREADMILL_NOTIFY_CALLBACK = "com.heytap.sports.move.treadmill.manager.i"
     const val RUN_DATA = "com.heytap.sports.move.treadmill.manager.RunData"
     const val RUN_DATA_MANAGER = "com.heytap.sports.move.treadmill.manager.e"
+    const val BLE_SCAN_CALLBACK = "com.heytap.health.devicemanager.bluetooth.d"
+    const val BLE_GATT_CHANNEL = "kl.d"
     const val BLE_NOTIFY_LISTENER = "ll.d"
     const val BLE_ACTION_CALLBACK = "ll.a"
     const val BLE_ACTION_RESULT = "ll.b"

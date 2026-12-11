@@ -31,9 +31,19 @@ object FtmsUuids {
     val CYCLING_POWER_SERVICE: UUID = sig16("1818")
     val CYCLING_POWER_MEASUREMENT: UUID = sig16("2a63")
 
+    val LIFE_FITNESS_CONTROL_SERVICE: UUID = UUID.fromString("fb694b90-f49e-4597-8306-171bba78f846")
+    val LF_CURRENT_STATE: UUID = UUID.fromString("5da551de-9cb2-11e5-8994-feff819cdc9f")
+    val LF_CLIENT_MESSAGE: UUID = UUID.fromString("5da558dc-9cb2-11e5-8994-feff819cdc9f")
+    val LF_WORKOUT_SUMMARY: UUID = UUID.fromString("5da552a6-9cb2-11e5-8994-feff819cdc9f")
+    val LF_CONSOLE_NOTIFICATION: UUID = UUID.fromString("5da55aa8-9cb2-11e5-8994-feff819cdc9f")
+    val LF_PRESET_SUMMARY: UUID = UUID.fromString("5da569e2-9cb2-11e5-8994-feff819cdc9f")
+
     val LIFE_FITNESS_SERVICE: UUID = UUID.fromString("fb694b91-f49e-4597-8306-171bba78f846")
+    val USER_FIRST_NAME: UUID = sig16("2a8a")
+    val USER_LAST_NAME: UUID = sig16("2a90")
     val USER_AGE: UUID = sig16("2a80")
     val USER_GENDER: UUID = sig16("2a8c")
+    val USER_MEASUREMENT_UNIT: UUID = UUID.fromString("ce78e85e-9cb6-11e5-8994-feff819cdc9f")
     val USER_WEIGHT: UUID = sig16("2a98")
     val USER_HEIGHT: UUID = sig16("2a8e")
 

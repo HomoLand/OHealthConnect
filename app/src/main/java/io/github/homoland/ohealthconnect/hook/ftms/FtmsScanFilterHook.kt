@@ -1,7 +1,7 @@
 package io.github.homoland.ohealthconnect.hook.ftms
 
 import android.app.Activity
-import android.bluetooth.le.ScanRecord
+import android.bluetooth.le.ScanResult
 import android.content.Context
 import android.content.ContextWrapper
 import android.view.Menu
@@ -15,11 +15,14 @@ import io.github.homoland.ohealthconnect.hook.oppo.OppoHostContract
 import io.github.homoland.ohealthconnect.hook.oppo.OppoReflect
 import java.util.Collections
 import java.util.WeakHashMap
+import java.util.concurrent.ConcurrentHashMap
 
 /** Bypasses native treadmill name whitelisting for FTMS (`0x1826`) broadcasts and enables QR direct connect. */
 object FtmsScanFilterHook {
     private const val MENU_SCAN_FTMS_QR_ID = 0x5F46544D
+    private const val UI_POST_THROTTLE_MS = 1500L
     private val hookedViews: MutableSet<View> = Collections.newSetFromMap(WeakHashMap())
+    private val lastUiPostByMac = ConcurrentHashMap<String, Long>()
 
     fun install(cl: ClassLoader) {
         hookDeviceScanFilter(cl)
@@ -31,34 +34,59 @@ object FtmsScanFilterHook {
 
     @Suppress("UNCHECKED_CAST")
     private fun hookDeviceScanFilter(cl: ClassLoader) {
-        val vmClass = XposedApi.findClass(cl, OppoHostContract.DEVICE_LIST_VIEW_MODEL)
+        val scanCallbackClass = XposedApi.findClass(cl, OppoHostContract.BLE_SCAN_CALLBACK)
         val pairInfoClass = XposedApi.findClass(cl, OppoHostContract.PAIR_DEVICE_INFO)
 
-        XposedApi.hookBefore(vmClass, "r") { chain ->
-            val vm = chain.thisObject ?: return@hookBefore
-            val wrapper = chain.args.firstOrNull() ?: return@hookBefore
+        XposedApi.hookAfter(scanCallbackClass, "onScanResult") { chain, res ->
+            val cb = chain.thisObject ?: return@hookAfter res
+            val scanResult = chain.args.getOrNull(1) as? ScanResult ?: return@hookAfter res
+            val scanner = OppoReflect.readField(cb, "a") ?: return@hookAfter res
+            val vm = OppoReflect.readField(scanner, "j") ?: return@hookAfter res
+            if (vm.javaClass.name != OppoHostContract.DEVICE_LIST_VIEW_MODEL) return@hookAfter res
+            if (!isTreadmillScanMode(vm)) return@hookAfter res
 
-            val mac = OppoReflect.readFieldString(wrapper, "a") ?: return@hookBefore
-            val name = OppoReflect.readFieldString(wrapper, "b")
-            val scanRecord = OppoReflect.readField(wrapper, "c") as? ScanRecord
-            val rssi = (OppoReflect.readField(wrapper, "e") as? Number)?.toInt() ?: -100
+            val mac = scanResult.device?.address ?: return@hookAfter res
+            val name = runCatching { scanResult.device?.name }.getOrNull()
+            val scanRecord = scanResult.scanRecord
+            val rssi = scanResult.rssi
 
-            val advert = FtmsAdvertParser.fromScanRecord(mac, name, scanRecord, rssi) ?: return@hookBefore
+            val advert = FtmsAdvertParser.fromScanRecord(mac, name, scanRecord, rssi) ?: return@hookAfter res
+            val isNew = !FtmsSessionRuntime.isDiscovered(advert.mac)
             FtmsSessionRuntime.onDiscovered(advert)
+
+            val now = System.currentTimeMillis()
+            val prevPost = lastUiPostByMac[advert.mac] ?: 0L
+            if (!isNew && now - prevPost < UI_POST_THROTTLE_MS) {
+                return@hookAfter res
+            }
+            lastUiPostByMac[advert.mac] = now
+
+            if (isNew) {
+                BridgeLog.i(
+                    "ftms scan discovered vendor=${advert.vendor.name} type=${advert.machineType.name} " +
+                        "rssi=$rssi mac=${BridgeLog.maskedMac(advert.mac)}",
+                )
+            }
 
             val pairInfo = pairInfoClass.getConstructor().newInstance()
             OppoReflect.set(pairInfo, "a", advert.displayName)
             OppoReflect.set(pairInfo, "b", advert.mac)
             OppoReflect.set(pairInfo, "c", 10)
 
-            val lockSet = OppoReflect.readField(vm, "n") ?: return@hookBefore
-            val liveSet = OppoReflect.readField(vm, "q") ?: return@hookBefore
+            val lockSet = OppoReflect.readField(vm, "n") ?: return@hookAfter res
+            val backupSet = OppoReflect.readField(vm, "o") as? MutableCollection<Any>
+            val liveSet = OppoReflect.readField(vm, "q") ?: return@hookAfter res
             runCatching {
                 OppoReflect.call(lockSet, "writeLock")
                 try {
                     val collection = lockSet as MutableCollection<Any>
                     collection.removeAll { OppoReflect.readFieldString(it, "b").equals(advert.mac, ignoreCase = true) }
                     collection.add(pairInfo)
+
+                    if (backupSet != null) {
+                        backupSet.removeAll { OppoReflect.readFieldString(it, "b").equals(advert.mac, ignoreCase = true) }
+                        backupSet.add(pairInfo)
+                    }
 
                     val sorted = LinkedHashSet<Any>(
                         collection.sortedByDescending { item ->
@@ -73,6 +101,7 @@ object FtmsScanFilterHook {
             }.onFailure { err ->
                 BridgeLog.e("ftms inject scan item failed", err)
             }
+            res
         }
     }
 

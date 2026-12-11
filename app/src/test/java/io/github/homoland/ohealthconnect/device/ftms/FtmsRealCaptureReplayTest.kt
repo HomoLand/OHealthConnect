@@ -64,7 +64,7 @@ class FtmsRealCaptureReplayTest {
         assertEquals("Life Fitness 跑步机 (00:08)", matched.displayName)
 
         // Verify User Data payload encodings written to fb694b91
-        assertArrayEquals(byteArrayOf(28), LifeFitnessUserDataCodec.encodeAge(28))
+        assertArrayEquals(byteArrayOf(28, 0x00), LifeFitnessUserDataCodec.encodeAge(28))
         assertArrayEquals(byteArrayOf(0x00), LifeFitnessUserDataCodec.encodeGender(true))
         assertArrayEquals(byteArrayOf(0xE0.toByte(), 0x2E), LifeFitnessUserDataCodec.encodeWeight(60.0)) // 12000 = 0x2EE0
         assertArrayEquals(byteArrayOf(0xAF.toByte(), 0x00), LifeFitnessUserDataCodec.encodeHeight(175.0)) // 175 = 0x00AF
