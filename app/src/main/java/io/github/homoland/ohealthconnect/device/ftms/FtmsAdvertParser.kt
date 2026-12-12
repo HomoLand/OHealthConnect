@@ -18,6 +18,25 @@ data class FtmsAdvertInfo(
 /** Parses Bluetooth SIG FTMS (`0x1826`) advertisement UUIDs and 3-byte Service Data bitmaps. */
 object FtmsAdvertParser {
     private val LIFE_FITNESS_NAME_REGEX = Regex("^LF[0-9A-Fa-f]{6,}$")
+    private val LF_CSAFE_TREADMILL_IDS = setOf(
+        68, 79, 80, 86, 94, 99, 105, 110, 117, 121, 128, 137, 145, 165, 166,
+        172, 173, 180, 190, 194, 201, 206, 212, 213, 221, 222, 234, 238, 242,
+    )
+    private val LF_CSAFE_CROSS_TRAINER_IDS = setOf(
+        69, 72, 74, 75, 76, 81, 83, 87, 88, 89, 92, 93, 98, 106, 107, 111, 115, 116,
+        120, 122, 126, 127, 129, 133, 134, 138, 141, 143, 146, 149, 151, 162, 169,
+        175, 179, 183, 187, 188, 191, 195, 202, 207, 210, 216, 219, 220, 227, 228,
+        237, 241, 245,
+    )
+    private val LF_CSAFE_INDOOR_BIKE_IDS = setOf(
+        70, 71, 77, 78, 84, 85, 90, 91, 96, 97, 103, 104, 112, 113, 118, 119, 123,
+        124, 130, 131, 139, 140, 147, 148, 161, 163, 164, 170, 171, 177, 178, 181,
+        182, 185, 186, 192, 193, 196, 197, 198, 199, 203, 204, 205, 208, 209, 214,
+        215, 223, 224, 225, 226, 229, 230, 231, 235, 236, 239, 240, 243, 244,
+    )
+    private val LF_CSAFE_STAIR_CLIMBER_IDS = setOf(
+        73, 82, 95, 108, 109, 114, 125, 132, 142, 150, 167, 174, 189, 211, 217, 218,
+    )
 
     fun parse(
         mac: String,
@@ -94,10 +113,12 @@ object FtmsAdvertParser {
     private fun inferFromLifeFitnessCsafeSuffix(nameHint: String?): FtmsMachineType? {
         val trimmed = nameHint?.trim().orEmpty()
         if (trimmed.length != 18 || !LIFE_FITNESS_NAME_REGEX.matches(trimmed)) return null
-        return when (trimmed.takeLast(3).toIntOrNull()) {
-            202 -> FtmsMachineType.CROSS_TRAINER
-            203, 204, 205 -> FtmsMachineType.INDOOR_BIKE
-            128, 201 -> FtmsMachineType.TREADMILL
+        val csafeId = trimmed.takeLast(3).toIntOrNull() ?: return null
+        return when (csafeId) {
+            in LF_CSAFE_TREADMILL_IDS -> FtmsMachineType.TREADMILL
+            in LF_CSAFE_CROSS_TRAINER_IDS -> FtmsMachineType.CROSS_TRAINER
+            in LF_CSAFE_INDOOR_BIKE_IDS -> FtmsMachineType.INDOOR_BIKE
+            in LF_CSAFE_STAIR_CLIMBER_IDS -> FtmsMachineType.STAIR_CLIMBER
             else -> null
         }
     }

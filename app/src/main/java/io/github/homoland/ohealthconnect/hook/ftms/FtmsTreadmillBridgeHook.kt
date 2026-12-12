@@ -52,7 +52,7 @@ object FtmsTreadmillBridgeHook {
             val gatt = chain.args.getOrNull(0) as? BluetoothGatt ?: return@hookBefore
             val char = chain.args.getOrNull(1) as? BluetoothGattCharacteristic ?: return@hookBefore
             @Suppress("DEPRECATION")
-            val bytes = char.value?.clone()
+            val bytes = (chain.args.getOrNull(2) as? ByteArray)?.clone() ?: char.value?.clone()
             LifeFitnessPlugin.onCharacteristicChanged(gatt, char.uuid, bytes)
         }
 

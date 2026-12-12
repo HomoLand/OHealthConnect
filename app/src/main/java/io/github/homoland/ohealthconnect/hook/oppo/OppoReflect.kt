@@ -63,6 +63,39 @@ object OppoReflect {
             field.set(instance, value)
         }
     }
+    /** Instantiates a class even when R8/ProGuard has stripped its zero-arg constructor. */
+    fun allocateInstance(clazz: Class<*>): Any {
+        runCatching {
+            return clazz.getDeclaredConstructor().apply { isAccessible = true }.newInstance()
+        }
+        runCatching {
+            val unsafeClass = Class.forName("sun.misc.Unsafe")
+            val unsafe = unsafeClass.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
+            return unsafeClass.getMethod("allocateInstance", Class::class.java).invoke(unsafe, clazz)!!
+        }
+        runCatching {
+            val getConstructorId = java.io.ObjectStreamClass::class.java.getDeclaredMethod(
+                "getConstructorId",
+                Class::class.java,
+            ).apply { isAccessible = true }
+            val constructorId = (getConstructorId.invoke(null, Any::class.java) as Number).toInt()
+            val newInstance = java.io.ObjectStreamClass::class.java.getDeclaredMethod(
+                "newInstance",
+                Class::class.java,
+                Int::class.javaPrimitiveType,
+            ).apply { isAccessible = true }
+            return newInstance.invoke(null, clazz, constructorId)!!
+        }
+        runCatching {
+            val newInstance = java.io.ObjectInputStream::class.java.getDeclaredMethod(
+                "newInstance",
+                Class::class.java,
+                Class::class.java,
+            ).apply { isAccessible = true }
+            return newInstance.invoke(null, clazz, Any::class.java)!!
+        }
+        throw IllegalStateException("cannot instantiate ${clazz.name}")
+    }
     fun fieldByType(instance: Any, className: String) = fields(instance).firstOrNull { it.first.type.name == className }?.second
     fun fields(instance: Any): Sequence<Pair<Field, Any?>> = sequence {
         var type: Class<*>? = instance.javaClass

@@ -68,7 +68,7 @@ object FtmsScanFilterHook {
                 )
             }
 
-            val pairInfo = pairInfoClass.getConstructor().newInstance()
+            val pairInfo = OppoReflect.allocateInstance(pairInfoClass)
             OppoReflect.set(pairInfo, "a", advert.displayName)
             OppoReflect.set(pairInfo, "b", advert.mac)
             OppoReflect.set(pairInfo, "c", 10)

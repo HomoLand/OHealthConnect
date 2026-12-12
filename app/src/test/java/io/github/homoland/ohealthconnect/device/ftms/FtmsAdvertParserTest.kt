@@ -76,6 +76,42 @@ class FtmsAdvertParserTest {
             rssi = -59,
         )!!
         assertEquals(FtmsMachineType.INDOOR_BIKE, bike.machineType)
+
+        val se3Treadmill = FtmsAdvertParser.parse(
+            mac = "02:aa:bb:cc:00:94",
+            name = "LF002AABBCC0094094",
+            serviceUuids = listOf(FtmsUuids.LIFE_FITNESS_CONTROL_SERVICE),
+            ftmsServiceData = null,
+            rssi = -54,
+        )!!
+        assertEquals(FtmsMachineType.TREADMILL, se3Treadmill.machineType)
+
+        val se3Cross = FtmsAdvertParser.parse(
+            mac = "02:aa:bb:cc:00:89",
+            name = "LF002AABBCC0089089",
+            serviceUuids = listOf(FtmsUuids.LIFE_FITNESS_CONTROL_SERVICE),
+            ftmsServiceData = null,
+            rssi = -56,
+        )!!
+        assertEquals(FtmsMachineType.CROSS_TRAINER, se3Cross.machineType)
+
+        val se3Bike = FtmsAdvertParser.parse(
+            mac = "02:aa:bb:cc:00:90",
+            name = "LF002AABBCC0090090",
+            serviceUuids = listOf(FtmsUuids.LIFE_FITNESS_CONTROL_SERVICE),
+            ftmsServiceData = null,
+            rssi = -57,
+        )!!
+        assertEquals(FtmsMachineType.INDOOR_BIKE, se3Bike.machineType)
+
+        val se3Climber = FtmsAdvertParser.parse(
+            mac = "02:aa:bb:cc:00:95",
+            name = "LF002AABBCC0095095",
+            serviceUuids = listOf(FtmsUuids.LIFE_FITNESS_CONTROL_SERVICE),
+            ftmsServiceData = null,
+            rssi = -58,
+        )!!
+        assertEquals(FtmsMachineType.STAIR_CLIMBER, se3Climber.machineType)
     }
 
     @Test

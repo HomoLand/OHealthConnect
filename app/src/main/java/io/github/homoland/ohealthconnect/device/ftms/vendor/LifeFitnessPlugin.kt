@@ -8,6 +8,8 @@ import android.os.Looper
 import io.github.homoland.ohealthconnect.BridgeLog
 import io.github.homoland.ohealthconnect.device.UserProfile
 import io.github.homoland.ohealthconnect.device.ftms.FtmsUuids
+import java.security.MessageDigest
+import java.util.Locale
 import java.util.UUID
 import kotlin.math.roundToInt
 
@@ -15,6 +17,15 @@ import kotlin.math.roundToInt
 object LifeFitnessUserDataCodec {
     const val CLIENT_MSG_START_LOGIN: Byte = 0x01
     const val CLIENT_MSG_DATA_COMPLETE: Byte = 0x02
+    const val DEFAULT_FIRST_NAME = "OHealth"
+    const val DEFAULT_LAST_NAME = "Runner"
+    const val DEFAULT_EMAIL = "ohealth.runner@guest.advagym.com"
+    val DEFAULT_HMAC_TOKEN: String = md5Hex("ohealth-connect-ftms-guest")
+
+    private fun md5Hex(input: String): String =
+        MessageDigest.getInstance("MD5")
+            .digest(input.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
 
     /** Life Fitness `LoginFlow.sendAgeChar` encodes age (`0x2A80`) as uint16 little-endian. */
     fun encodeAge(ageYears: Int): ByteArray {
@@ -44,6 +55,25 @@ object LifeFitnessUserDataCodec {
 
     /** LFOpen2 measurement unit (`ce78e85e`): `0x01` = Metric, `0x00` = Imperial. */
     fun encodeUnitMetric(): ByteArray = byteArrayOf(0x01)
+
+    /** Matches `LfOpenDataSource.onConnected` console locale mapping (`zh-CN`, `zh-TW`, `en-GB`, `en`, etc.). */
+    fun encodeLanguage(locale: Locale = Locale.getDefault()): ByteArray {
+        val code = when (locale.language) {
+            "zh" -> if (
+                locale.toString().contains("Hant", ignoreCase = true) ||
+                locale.country in setOf("TW", "HK", "MO")
+            ) {
+                "zh-TW"
+            } else {
+                "zh-CN"
+            }
+            "en" -> if (locale.country == "GB") "en-GB" else "en"
+            else -> locale.language.ifBlank { "en" }
+        }
+        return code.toByteArray(Charsets.UTF_8)
+    }
+
+    fun toHex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
 
     fun encodeClientMessage(code: Byte): ByteArray = byteArrayOf(code)
 
@@ -91,6 +121,7 @@ interface LifeFitnessGattTransport {
 class LifeFitnessLoginStateMachine(
     private val transport: LifeFitnessGattTransport,
     private val profile: UserProfile,
+    private val locale: Locale = Locale.getDefault(),
 ) {
     enum class State {
         IDLE,
@@ -196,17 +227,25 @@ class LifeFitnessLoginStateMachine(
         if (charUuid != FtmsUuids.LF_CONSOLE_NOTIFICATION && charUuid != FtmsUuids.LF_CURRENT_STATE) {
             return
         }
+        transport.log(
+            "ftms life-fitness notify uuid=${charUuid.toString().take(8)} " +
+                "state=$state hex=${LifeFitnessUserDataCodec.toHex(value)}",
+        )
         if (value.isNotEmpty() && value[0] == 0x07.toByte()) {
             gotConfirm = true
             if (state == State.WAITING_LOGIN_CONFIRM) {
                 cancelTimer()
                 beginUserDataStage()
             }
-        } else if (value.size >= 2 && value[0] == 0x04.toByte() && value[1] == 0x01.toByte()) {
-            gotComplete = true
-            if (state == State.WAITING_LOGIN_COMPLETE) {
-                cancelTimer()
-                finish()
+        } else if (value.size >= 2 && value[0] == 0x04.toByte()) {
+            if (value[1] == 0x01.toByte()) {
+                gotComplete = true
+                if (state == State.WAITING_LOGIN_COMPLETE) {
+                    cancelTimer()
+                    finish()
+                }
+            } else if (value[1] == 0x00.toByte()) {
+                transport.log("ftms life-fitness login rejected by console (0400)")
             }
         }
     }
@@ -369,13 +408,19 @@ class LifeFitnessLoginStateMachine(
         queue += WriteOp(
             FtmsUuids.LIFE_FITNESS_SERVICE,
             FtmsUuids.USER_FIRST_NAME,
-            LifeFitnessUserDataCodec.encodeText(" "),
+            LifeFitnessUserDataCodec.encodeText(LifeFitnessUserDataCodec.DEFAULT_FIRST_NAME),
             WRITE_TYPE_NO_RESPONSE,
         )
         queue += WriteOp(
             FtmsUuids.LIFE_FITNESS_SERVICE,
             FtmsUuids.USER_LAST_NAME,
-            LifeFitnessUserDataCodec.encodeText(" "),
+            LifeFitnessUserDataCodec.encodeText(LifeFitnessUserDataCodec.DEFAULT_LAST_NAME),
+            WRITE_TYPE_NO_RESPONSE,
+        )
+        queue += WriteOp(
+            FtmsUuids.LIFE_FITNESS_SERVICE,
+            FtmsUuids.USER_EMAIL,
+            LifeFitnessUserDataCodec.encodeText(LifeFitnessUserDataCodec.DEFAULT_EMAIL),
             WRITE_TYPE_NO_RESPONSE,
         )
         queue += WriteOp(
@@ -388,6 +433,18 @@ class LifeFitnessLoginStateMachine(
             FtmsUuids.LIFE_FITNESS_SERVICE,
             FtmsUuids.USER_GENDER,
             LifeFitnessUserDataCodec.encodeGender(profile.male),
+            WRITE_TYPE_NO_RESPONSE,
+        )
+        queue += WriteOp(
+            FtmsUuids.LIFE_FITNESS_SERVICE,
+            FtmsUuids.USER_LANGUAGE,
+            LifeFitnessUserDataCodec.encodeLanguage(locale),
+            WRITE_TYPE_NO_RESPONSE,
+        )
+        queue += WriteOp(
+            FtmsUuids.LIFE_FITNESS_SERVICE,
+            FtmsUuids.USER_HMAC,
+            LifeFitnessUserDataCodec.encodeText(LifeFitnessUserDataCodec.DEFAULT_HMAC_TOKEN),
             WRITE_TYPE_NO_RESPONSE,
         )
         queue += WriteOp(

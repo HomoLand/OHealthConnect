@@ -2,6 +2,7 @@ package io.github.homoland.ohealthconnect.device.ftms.vendor
 
 import io.github.homoland.ohealthconnect.device.UserProfile
 import io.github.homoland.ohealthconnect.device.ftms.FtmsUuids
+import java.util.Locale
 import java.util.UUID
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -22,6 +23,7 @@ class LifeFitnessPluginTest {
         )
 
         val writes = mutableListOf<RecordedWrite>()
+        val logs = mutableListOf<String>()
         val scheduled = linkedMapOf<Any, () -> Unit>()
         var notificationsEnabled = false
         var mtuRequested = false
@@ -61,7 +63,9 @@ class LifeFitnessPluginTest {
             scheduled.remove(token)
         }
 
-        override fun log(message: String) = Unit
+        override fun log(message: String) {
+            logs += message
+        }
 
         override fun notifyComplete() {
             completedCount++
@@ -79,8 +83,11 @@ class LifeFitnessPluginTest {
                 FtmsUuids.LF_PRESET_SUMMARY,
                 FtmsUuids.USER_FIRST_NAME,
                 FtmsUuids.USER_LAST_NAME,
+                FtmsUuids.USER_EMAIL,
                 FtmsUuids.USER_AGE,
                 FtmsUuids.USER_GENDER,
+                FtmsUuids.USER_LANGUAGE,
+                FtmsUuids.USER_HMAC,
                 FtmsUuids.USER_MEASUREMENT_UNIT,
                 FtmsUuids.USER_WEIGHT,
                 FtmsUuids.USER_HEIGHT,
@@ -102,13 +109,19 @@ class LifeFitnessPluginTest {
             byteArrayOf(0x00, 0x00, 0x00, 0x01, 0xB8.toByte(), 0x5B, 0x5D),
             LifeFitnessUserDataCodec.encodePresetSummaryChunk("[]"),
         )
+        assertEquals(32, LifeFitnessUserDataCodec.DEFAULT_EMAIL.toByteArray(Charsets.UTF_8).size)
+        assertTrue(LifeFitnessUserDataCodec.DEFAULT_HMAC_TOKEN.matches(Regex("^[0-9a-f]{32}$")))
+        assertArrayEquals("zh-CN".toByteArray(), LifeFitnessUserDataCodec.encodeLanguage(Locale.SIMPLIFIED_CHINESE))
+        assertArrayEquals("zh-TW".toByteArray(), LifeFitnessUserDataCodec.encodeLanguage(Locale.TRADITIONAL_CHINESE))
+        assertArrayEquals("en-GB".toByteArray(), LifeFitnessUserDataCodec.encodeLanguage(Locale.UK))
+        assertArrayEquals("en".toByteArray(), LifeFitnessUserDataCodec.encodeLanguage(Locale.US))
     }
 
     @Test
     fun loginStateMachine_executesFullHandshakeHappyPath() {
         val transport = FakeTransport()
         val profile = UserProfile(age = 28, male = true, targetKg = 70.0, heightCm = 175.0)
-        val machine = LifeFitnessLoginStateMachine(transport, profile)
+        val machine = LifeFitnessLoginStateMachine(transport, profile, Locale.SIMPLIFIED_CHINESE)
 
         machine.start()
         assertTrue(transport.notificationsEnabled)
@@ -127,11 +140,29 @@ class LifeFitnessPluginTest {
         assertTrue(machine.gotConfirm)
         assertEquals(LifeFitnessLoginStateMachine.State.SENDING_USER_DATA, machine.state)
 
-        // Advance through 7 User Data writes + 1 Preset Summary write
-        repeat(8) {
+        // Advance through 10 User Data writes + 1 Preset Summary write
+        repeat(11) {
             val expectedChar = transport.writes.last().charUuid
             machine.onCharacteristicWrite(expectedChar, 0)
         }
+        assertEquals(
+            listOf(
+                FtmsUuids.LF_CLIENT_MESSAGE,
+                FtmsUuids.USER_FIRST_NAME,
+                FtmsUuids.USER_LAST_NAME,
+                FtmsUuids.USER_EMAIL,
+                FtmsUuids.USER_AGE,
+                FtmsUuids.USER_GENDER,
+                FtmsUuids.USER_LANGUAGE,
+                FtmsUuids.USER_HMAC,
+                FtmsUuids.USER_MEASUREMENT_UNIT,
+                FtmsUuids.USER_WEIGHT,
+                FtmsUuids.USER_HEIGHT,
+                FtmsUuids.LF_PRESET_SUMMARY,
+                FtmsUuids.LF_CLIENT_MESSAGE,
+            ),
+            transport.writes.map { it.charUuid },
+        )
         assertEquals(LifeFitnessLoginStateMachine.State.SENDING_DATA_COMPLETE, machine.state)
         assertEquals(FtmsUuids.LF_CLIENT_MESSAGE, transport.writes.last().charUuid)
         assertArrayEquals(byteArrayOf(0x02), transport.writes.last().payload)
@@ -143,6 +174,31 @@ class LifeFitnessPluginTest {
         assertTrue(machine.gotComplete)
         assertEquals(LifeFitnessLoginStateMachine.State.COMPLETED, machine.state)
         assertEquals(1, transport.completedCount)
+        assertTrue(transport.logs.any { "hex=07" in it })
+        assertTrue(transport.logs.any { "hex=0401" in it })
+    }
+
+    @Test
+    fun loginStateMachine_logsConsoleRejectionWithoutMarkingComplete() {
+        val transport = FakeTransport()
+        val profile = UserProfile(age = 28, male = true, targetKg = 70.0, heightCm = 175.0)
+        val machine = LifeFitnessLoginStateMachine(transport, profile, Locale.US)
+
+        machine.start()
+        machine.onMtuChanged(512, 0)
+        machine.onCharacteristicWrite(FtmsUuids.LF_CLIENT_MESSAGE, 0)
+        machine.onCharacteristicChanged(FtmsUuids.LF_CURRENT_STATE, byteArrayOf(0x07))
+        repeat(11) {
+            machine.onCharacteristicWrite(transport.writes.last().charUuid, 0)
+        }
+        machine.onCharacteristicWrite(FtmsUuids.LF_CLIENT_MESSAGE, 0)
+        assertEquals(LifeFitnessLoginStateMachine.State.WAITING_LOGIN_COMPLETE, machine.state)
+
+        machine.onCharacteristicChanged(FtmsUuids.LF_CURRENT_STATE, byteArrayOf(0x04, 0x00))
+        assertFalse(machine.gotComplete)
+        assertEquals(LifeFitnessLoginStateMachine.State.WAITING_LOGIN_COMPLETE, machine.state)
+        assertTrue(transport.logs.any { "hex=0400" in it })
+        assertTrue(transport.logs.any { "rejected" in it })
     }
 
     @Test
