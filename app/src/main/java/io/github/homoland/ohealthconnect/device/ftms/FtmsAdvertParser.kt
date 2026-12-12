@@ -59,10 +59,10 @@ object FtmsAdvertParser {
 
         val normalizedMac = normalizeMac(mac) ?: mac.uppercase(Locale.US)
         val available = ftmsServiceData == null || ftmsServiceData.isEmpty() || (ftmsServiceData[0].toInt() and 0x01) != 0
-        val typeBitmap = if (ftmsServiceData != null && ftmsServiceData.size >= 3) {
-            (ftmsServiceData[1].toInt() and 0xFF) or ((ftmsServiceData[2].toInt() and 0xFF) shl 8)
-        } else {
-            0
+        val typeBitmap = when {
+            ftmsServiceData == null || ftmsServiceData.size < 2 -> 0
+            ftmsServiceData.size == 2 -> ftmsServiceData[1].toInt() and 0xFF
+            else -> (ftmsServiceData[1].toInt() and 0xFF) or ((ftmsServiceData[2].toInt() and 0xFF) shl 8)
         }
 
         val machineType = resolveMachineType(typeBitmap, name, hasBikeSensorUuid)
@@ -126,7 +126,8 @@ object FtmsAdvertParser {
     fun decodeMachineTypeBitmap(bitmap: Int, nameHint: String? = null): FtmsMachineType = when {
         (bitmap and 0x0001) != 0 -> FtmsMachineType.TREADMILL
         (bitmap and 0x0002) != 0 -> FtmsMachineType.CROSS_TRAINER
-        (bitmap and 0x000C) != 0 -> FtmsMachineType.STAIR_CLIMBER // bit 2 Step Climber or bit 3 Stair Climber
+        (bitmap and 0x0004) != 0 -> FtmsMachineType.STEP_CLIMBER
+        (bitmap and 0x0008) != 0 -> FtmsMachineType.STAIR_CLIMBER
         (bitmap and 0x0010) != 0 -> FtmsMachineType.ROWER
         (bitmap and 0x0020) != 0 -> FtmsMachineType.INDOOR_BIKE
         else -> inferFromLifeFitnessCsafeSuffix(nameHint) ?: inferFromName(nameHint)
@@ -136,7 +137,8 @@ object FtmsAdvertParser {
         val lower = nameHint?.lowercase(Locale.US) ?: return FtmsMachineType.TREADMILL
         return when {
             "ellip" in lower || "cross" in lower -> FtmsMachineType.CROSS_TRAINER
-            "stair" in lower || "climb" in lower || "step" in lower -> FtmsMachineType.STAIR_CLIMBER
+            "stair" in lower || "climb" in lower -> FtmsMachineType.STAIR_CLIMBER
+            "step" in lower -> FtmsMachineType.STEP_CLIMBER
             "row" in lower -> FtmsMachineType.ROWER
             "bike" in lower || "cycl" in lower || "spin" in lower -> FtmsMachineType.INDOOR_BIKE
             else -> FtmsMachineType.TREADMILL

@@ -128,6 +128,40 @@ class FtmsAdvertParserTest {
     }
 
     @Test
+    fun parseStepClimberAndStairClimberBitmask_distinguishesBit2FromBit3() {
+        // 2-byte FTMS service data: flags=0x01, bit2=0x04 -> STEP_CLIMBER
+        val stepClimber = FtmsAdvertParser.parse(
+            mac = "22:33:44:55:66:77",
+            name = null,
+            serviceUuids = listOf(FtmsUuids.FTMS_SERVICE),
+            ftmsServiceData = byteArrayOf(0x01, 0x04),
+            rssi = -61,
+        )!!
+        assertEquals(FtmsMachineType.STEP_CLIMBER, stepClimber.machineType)
+        assertEquals("FTMS 踏步机 (66:77)", stepClimber.displayName)
+
+        // 3-byte FTMS service data: flags=0x01, bit3=0x08 -> STAIR_CLIMBER
+        val stairClimber = FtmsAdvertParser.parse(
+            mac = "22:33:44:55:66:88",
+            name = null,
+            serviceUuids = listOf(FtmsUuids.FTMS_SERVICE),
+            ftmsServiceData = byteArrayOf(0x01, 0x08, 0x00),
+            rssi = -62,
+        )!!
+        assertEquals(FtmsMachineType.STAIR_CLIMBER, stairClimber.machineType)
+        assertEquals("FTMS 爬楼机 (66:88)", stairClimber.displayName)
+
+        val namedStepper = FtmsAdvertParser.parse(
+            mac = "22:33:44:55:66:99",
+            name = "Stepper-01",
+            serviceUuids = listOf(FtmsUuids.FTMS_SERVICE),
+            ftmsServiceData = null,
+            rssi = -65,
+        )!!
+        assertEquals(FtmsMachineType.STEP_CLIMBER, namedStepper.machineType)
+    }
+
+    @Test
     fun nonFtmsBroadcast_returnsNull() {
         assertNull(
             FtmsAdvertParser.parse(

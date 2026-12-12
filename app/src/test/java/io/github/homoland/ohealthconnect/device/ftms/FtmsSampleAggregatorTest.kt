@@ -69,4 +69,108 @@ class FtmsSampleAggregatorTest {
         assertEquals(40, runExtra.getInt("avgSlopeGradePct10"))
         assertEquals(50, runExtra.getInt("maxTreadmillSlopePct10"))
     }
+
+    @Test
+    fun stairClimber_usesMachineStepCountWhenProvided() {
+        val t0 = 1_700_000_000_000L
+        val agg = FtmsSampleAggregator("02:AA:BB:CC:00:08", FtmsMachineType.STAIR_CLIMBER, t0)
+
+        val snap = agg.ingest(
+            FtmsSample(
+                machineType = FtmsMachineType.STAIR_CLIMBER,
+                moreData = false,
+                floorCount = 3,
+                cadenceRpmOrSpm = 60,
+                stepCount = 42,
+                positiveElevationGainMeters = 9,
+                elapsedTimeSec = 30,
+            ),
+            watchHrBpm = 132,
+            nowMs = t0 + 1_000L,
+        )
+
+        assertEquals(42, snap.stepCount)
+        assertEquals(36, snap.totalDistanceMeters)
+        assertEquals(132, snap.heartRateBpm)
+    }
+
+    @Test
+    fun powerOnlyIndoorBikeAndRower_synthesizesVirtualSpeedAndDistanceAbove200m() {
+        val t0 = 1_700_000_000_000L
+        val bikeAgg = FtmsSampleAggregator("11:22:33:44:55:66", FtmsMachineType.INDOOR_BIKE, t0)
+        var bikeSnap: AggregatedRunSnapshot? = null
+        for (sec in 0..60) {
+            bikeSnap = bikeAgg.ingest(
+                FtmsSample(
+                    machineType = FtmsMachineType.INDOOR_BIKE,
+                    moreData = true,
+                    cadenceRpmOrSpm = 85,
+                    instantPowerWatts = 150,
+                    elapsedTimeSec = sec,
+                ),
+                nowMs = t0 + sec * 1_000L,
+            )
+        }
+        assertTrue("bikeSpeed=${bikeSnap!!.speedKmhX100}", bikeSnap.speedKmhX100 in 2800..3300)
+        assertTrue("bikeDist=${bikeSnap.totalDistanceMeters}", bikeSnap.totalDistanceMeters >= 200)
+
+        val rowerAgg = FtmsSampleAggregator("11:22:33:44:55:77", FtmsMachineType.ROWER, t0)
+        var rowerSnap: AggregatedRunSnapshot? = null
+        for (sec in 0..60) {
+            rowerSnap = rowerAgg.ingest(
+                FtmsSample(
+                    machineType = FtmsMachineType.ROWER,
+                    moreData = true,
+                    strokeRateSpm = 26,
+                    instantPowerWatts = 180,
+                    elapsedTimeSec = sec,
+                ),
+                nowMs = t0 + sec * 1_000L,
+            )
+        }
+        assertTrue("rowerSpeed=${rowerSnap!!.speedKmhX100}", rowerSnap.speedKmhX100 in 1300..1600)
+        assertTrue("rowerDist=${rowerSnap.totalDistanceMeters}", rowerSnap.totalDistanceMeters >= 200)
+    }
+
+    @Test
+    fun treadmillSpeedDerivedPace_overridesStrictFtmsKmPerMinRawPace() {
+        val t0 = 1_700_000_000_000L
+        val agg = FtmsSampleAggregator("02:AA:BB:CC:00:08", FtmsMachineType.TREADMILL, t0)
+        agg.ingest(
+            FtmsSample(
+                machineType = FtmsMachineType.TREADMILL,
+                moreData = false,
+                speedKmhX100 = 1000, // 10.0 km/h => 360 s/km
+                instantPaceSecPerKm = 12, // strict FTMS 0.1 km/min raw unit (2 * 6)
+                elapsedTimeSec = 10,
+            ),
+            nowMs = t0 + 1_000L,
+        )
+        val summary = agg.snapshotSummary()
+        assertEquals(360, summary.paceSeries.first().value)
+    }
+
+    @Test
+    fun stepClimber_tracksFloorsStepsDistanceAndBanner() {
+        val t0 = 1_700_000_000_000L
+        val agg = FtmsSampleAggregator("22:33:44:55:66:77", FtmsMachineType.STEP_CLIMBER, t0)
+        val snap = agg.ingest(
+            FtmsSample(
+                machineType = FtmsMachineType.STEP_CLIMBER,
+                moreData = false,
+                floorCount = 20,
+                cadenceRpmOrSpm = 72,
+                stepCount = 320,
+                positiveElevationGainMeters = 45,
+                elapsedTimeSec = 180,
+            ),
+            nowMs = t0 + 1_000L,
+        )
+        assertEquals(320, snap.stepCount)
+        assertEquals(240, snap.totalDistanceMeters)
+        val banner = agg.latestLiveBannerText()!!
+        assertTrue(banner.contains("踏步机"))
+        assertTrue(banner.contains("20 层"))
+        assertTrue(banner.contains("踏频 72"))
+    }
 }

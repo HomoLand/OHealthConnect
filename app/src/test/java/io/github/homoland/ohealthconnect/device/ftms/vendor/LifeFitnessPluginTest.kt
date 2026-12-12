@@ -14,6 +14,7 @@ class LifeFitnessPluginTest {
     private class FakeTransport(
         private val controlService: Boolean = true,
         private val presentChars: Set<UUID> = defaultChars(),
+        private val writeReturnCodes: MutableMap<UUID, ArrayDeque<Int>> = mutableMapOf(),
     ) : LifeFitnessGattTransport {
         data class RecordedWrite(
             val serviceUuid: UUID,
@@ -49,8 +50,11 @@ class LifeFitnessPluginTest {
             payload: ByteArray,
             writeType: Int,
         ): Int {
-            writes += RecordedWrite(serviceUuid, charUuid, payload.clone(), writeType)
-            return 0
+            val rc = writeReturnCodes[charUuid]?.removeFirstOrNull() ?: 0
+            if (rc == 0) {
+                writes += RecordedWrite(serviceUuid, charUuid, payload.clone(), writeType)
+            }
+            return rc
         }
 
         override fun scheduleTimeout(delayMs: Long, action: () -> Unit): Any {
@@ -216,5 +220,55 @@ class LifeFitnessPluginTest {
         assertFalse(machine.gotComplete)
         assertEquals(1, transport.completedCount)
         assertTrue(transport.writes.any { it.charUuid == FtmsUuids.USER_AGE && it.payload.contentEquals(byteArrayOf(30, 0x00)) })
+    }
+
+    @Test
+    fun loginStateMachine_retriesBusyWriteDispatchWithoutSkipping() {
+        val codes = mutableMapOf(
+            FtmsUuids.LF_CLIENT_MESSAGE to ArrayDeque(listOf(201, 0, 0)),
+            FtmsUuids.USER_EMAIL to ArrayDeque(listOf(201, 0)),
+        )
+        val transport = FakeTransport(writeReturnCodes = codes)
+        val profile = UserProfile(age = 28, male = true, targetKg = 70.0, heightCm = 175.0)
+        val machine = LifeFitnessLoginStateMachine(transport, profile, Locale.SIMPLIFIED_CHINESE)
+
+        machine.start()
+        machine.onMtuChanged(512, 0)
+        assertEquals(LifeFitnessLoginStateMachine.State.SENDING_LOGIN_START, machine.state)
+        assertEquals(0, transport.writes.size)
+
+        // Fire retry timeout for busy login-start dispatch
+        transport.triggerNextTimeout()
+        assertEquals(1, transport.writes.size)
+        assertEquals(FtmsUuids.LF_CLIENT_MESSAGE, transport.writes.last().charUuid)
+
+        machine.onCharacteristicWrite(FtmsUuids.LF_CLIENT_MESSAGE, 0)
+        machine.onCharacteristicChanged(FtmsUuids.LF_CONSOLE_NOTIFICATION, byteArrayOf(0x07))
+
+        // First two User Data writes: FIRST_NAME (rc=0), LAST_NAME (rc=0), then EMAIL (rc=201 -> deferred)
+        machine.onCharacteristicWrite(FtmsUuids.USER_FIRST_NAME, 0)
+        machine.onCharacteristicWrite(FtmsUuids.USER_LAST_NAME, 0)
+        // EMAIL returned 201, not yet recorded in transport.writes
+        assertEquals(3, transport.writes.size)
+
+        // Retry timeout dispatches USER_EMAIL with rc=0
+        transport.triggerNextTimeout()
+        assertEquals(4, transport.writes.size)
+        assertEquals(FtmsUuids.USER_EMAIL, transport.writes.last().charUuid)
+
+        // Finish remaining 8 User Data + Preset Summary writes (including EMAIL ack -> AGE, ..., PRESET_SUMMARY)
+        repeat(9) {
+            machine.onCharacteristicWrite(transport.writes.last().charUuid, 0)
+        }
+        assertEquals(LifeFitnessLoginStateMachine.State.SENDING_DATA_COMPLETE, machine.state)
+        machine.onCharacteristicWrite(FtmsUuids.LF_CLIENT_MESSAGE, 0)
+        machine.onCharacteristicChanged(FtmsUuids.LF_CONSOLE_NOTIFICATION, byteArrayOf(0x04, 0x01))
+
+        assertTrue(machine.gotConfirm)
+        assertTrue(machine.gotComplete)
+        assertEquals(LifeFitnessLoginStateMachine.State.COMPLETED, machine.state)
+        assertEquals(13, transport.writes.size)
+        assertTrue(transport.logs.any { "login-start dispatch rc=201 attempt=0" in it })
+        assertTrue(transport.logs.any { "user-data dispatch" in it && "rc=201 attempt=0" in it })
     }
 }

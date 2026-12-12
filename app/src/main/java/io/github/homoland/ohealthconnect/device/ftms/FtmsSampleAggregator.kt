@@ -71,6 +71,8 @@ class FtmsSampleAggregator(
     private var latestPowerWatts: Int = 0
     private var latestPaceSecPerKm: Int = 0
     private var latestResistanceLevel: Int? = null
+    private var latestMachineStepCount: Int = -1
+    private var latestFloorCount: Int = 0
 
     private val heartRateSeries = ArrayList<SeriesPoint>()
     private val slopePct10Series = ArrayList<SeriesPoint>()
@@ -124,6 +126,8 @@ class FtmsSampleAggregator(
         sample.cadenceRpmOrSpm?.let { if (it >= 0) latestStepRateOrCadence = it }
         sample.strokeRateSpm?.let { if (it > 0) latestStepRateOrCadence = it }
         sample.resistanceLevel?.let { latestResistanceLevel = it }
+        sample.stepCount?.let { if (it >= 0) latestMachineStepCount = it }
+        sample.floorCount?.let { if (it >= 0) latestFloorCount = it }
 
         sample.positiveElevationGainMeters?.let { elev ->
             if (elev > prevRecordedElevMeters) {
@@ -146,27 +150,57 @@ class FtmsSampleAggregator(
         val isMoving = latestSpeedKmhX100 > 0 || latestStepRateOrCadence > 0 || latestPowerWatts > 0
         val paused = machinePaused && !isMoving
 
+        val effectiveSpeedKmhX100 = when {
+            latestSpeedKmhX100 > 0 -> latestSpeedKmhX100
+            !isMoving -> 0
+            machineType == FtmsMachineType.INDOOR_BIKE -> when {
+                latestPowerWatts > 0 -> (5.8 * Math.cbrt(latestPowerWatts.toDouble()) * 100.0).roundToInt().coerceIn(500, 6000)
+                latestStepRateOrCadence > 0 -> (latestStepRateOrCadence * 30).coerceIn(500, 4500)
+                else -> 0
+            }
+            machineType == FtmsMachineType.ROWER -> when {
+                latestPowerWatts > 0 -> (Math.cbrt(latestPowerWatts / 2.80) * 360.0).roundToInt().coerceIn(300, 3000)
+                latestStepRateOrCadence > 0 -> (latestStepRateOrCadence * 45).coerceIn(300, 2200)
+                else -> 0
+            }
+            machineType == FtmsMachineType.CROSS_TRAINER -> when {
+                latestStepRateOrCadence > 0 -> ((latestStepRateOrCadence / 60.0) * 0.55 * 360.0).roundToInt().coerceIn(200, 2000)
+                latestPowerWatts > 0 -> (3.0 * Math.cbrt(latestPowerWatts.toDouble()) * 100.0).roundToInt().coerceIn(200, 2000)
+                else -> 0
+            }
+            else -> 0
+        }
+
         if (!paused && dtSec > 0.0 && isMoving) {
-            if (latestSpeedKmhX100 > 0) {
+            if (effectiveSpeedKmhX100 > 0) {
                 // speed is 0.01 km/h => m/s is speed / 360.0
-                integratedDistanceMeters += (latestSpeedKmhX100 / 360.0) * dtSec
+                integratedDistanceMeters += (effectiveSpeedKmhX100 / 360.0) * dtSec
             }
             syntheticElapsedSecDouble += dtSec
             if (latestStepRateOrCadence > 0) {
                 estimatedStepCountDouble += (latestStepRateOrCadence / 60.0) * dtSec
-            } else if (machineType == FtmsMachineType.TREADMILL && latestSpeedKmhX100 > 0) {
+            } else if (machineType == FtmsMachineType.TREADMILL && effectiveSpeedKmhX100 > 0) {
                 // Heuristic step cadence (~110..180 spm) when treadmill doesn't advertise cadence
-                val kmh = latestSpeedKmhX100 / 100.0
+                val kmh = effectiveSpeedKmhX100 / 100.0
                 val estSpm = (95.0 + kmh * 8.0).coerceIn(90.0, 195.0)
                 latestStepRateOrCadence = estSpm.roundToInt()
                 estimatedStepCountDouble += (estSpm / 60.0) * dtSec
             }
         }
 
-        latestPaceSecPerKm = when {
-            sample.instantPaceSecPerKm != null && sample.instantPaceSecPerKm > 0 -> sample.instantPaceSecPerKm
-            latestSpeedKmhX100 >= 50 -> (360_000.0 / latestSpeedKmhX100).roundToInt()
-            else -> latestPaceSecPerKm
+        val rawSamplePace = sample.instantPaceSecPerKm
+        latestPaceSecPerKm = if (machineType == FtmsMachineType.TREADMILL) {
+            when {
+                effectiveSpeedKmhX100 >= 50 -> (360_000.0 / effectiveSpeedKmhX100).roundToInt()
+                rawSamplePace != null && rawSamplePace in 90..3600 -> rawSamplePace
+                else -> latestPaceSecPerKm
+            }
+        } else {
+            when {
+                rawSamplePace != null && rawSamplePace in 60..3600 -> rawSamplePace
+                effectiveSpeedKmhX100 >= 50 -> (360_000.0 / effectiveSpeedKmhX100).roundToInt()
+                else -> latestPaceSecPerKm
+            }
         }
 
         val effectiveElapsedSec = when {
@@ -176,10 +210,16 @@ class FtmsSampleAggregator(
             else -> 0
         }
 
+        val effectiveSteps = if (latestMachineStepCount >= 0) {
+            latestMachineStepCount
+        } else {
+            estimatedStepCountDouble.roundToInt()
+        }
+
         val effectiveDistance = when {
             latestMachineDistanceMeters >= 0 -> latestMachineDistanceMeters
-            machineType == FtmsMachineType.STAIR_CLIMBER -> {
-                val fromClimb = max(totalClimbAccMeters * 4, estimatedStepCountDouble.roundToInt() / 2)
+            machineType == FtmsMachineType.STAIR_CLIMBER || machineType == FtmsMachineType.STEP_CLIMBER -> {
+                val fromClimb = max(max(totalClimbAccMeters * 4, latestFloorCount * 12), effectiveSteps / 2)
                 max(fromClimb, integratedDistanceMeters.roundToInt())
             }
             else -> integratedDistanceMeters.roundToInt()
@@ -228,8 +268,8 @@ class FtmsSampleAggregator(
 
         return AggregatedRunSnapshot(
             totalDistanceMeters = effectiveDistance,
-            speedKmhX100 = latestSpeedKmhX100,
-            stepCount = estimatedStepCountDouble.roundToInt(),
+            speedKmhX100 = effectiveSpeedKmhX100,
+            stepCount = effectiveSteps,
             totalEnergyKcal = latestEnergyKcal,
             heartRateBpm = effectiveHr,
             elapsedTimeSec = effectiveElapsedSec,
@@ -273,9 +313,16 @@ class FtmsSampleAggregator(
         if (climb > 0) {
             parts += "爬升 $climb m"
         }
+        if ((machineType == FtmsMachineType.STAIR_CLIMBER || machineType == FtmsMachineType.STEP_CLIMBER) && latestFloorCount > 0) {
+            parts += "$latestFloorCount 层"
+        }
         if (machineType == FtmsMachineType.ROWER && latestStepRateOrCadence > 0) {
             parts += "桨频 $latestStepRateOrCadence spm"
-        } else if ((machineType == FtmsMachineType.CROSS_TRAINER || machineType == FtmsMachineType.INDOOR_BIKE || machineType == FtmsMachineType.STAIR_CLIMBER) && latestStepRateOrCadence > 0) {
+        } else if ((machineType == FtmsMachineType.CROSS_TRAINER ||
+                machineType == FtmsMachineType.INDOOR_BIKE ||
+                machineType == FtmsMachineType.STAIR_CLIMBER ||
+                machineType == FtmsMachineType.STEP_CLIMBER) && latestStepRateOrCadence > 0
+        ) {
             parts += "踏频 $latestStepRateOrCadence"
         }
         if (latestPowerWatts > 0) {

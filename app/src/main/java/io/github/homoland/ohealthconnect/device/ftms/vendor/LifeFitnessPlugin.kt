@@ -155,6 +155,7 @@ class LifeFitnessLoginStateMachine(
     private var pendingTimer: Any? = null
     private var userDataQueue: ArrayDeque<WriteOp> = ArrayDeque()
     private var expectedWriteUuid: UUID? = null
+    private var currentUserOp: WriteOp? = null
 
     fun isFinished(): Boolean = state == State.COMPLETED || state == State.CANCELLED
 
@@ -206,6 +207,7 @@ class LifeFitnessLoginStateMachine(
                 if (expectedWriteUuid != null && charUuid != null && charUuid != expectedWriteUuid) return
                 cancelTimer()
                 expectedWriteUuid = null
+                currentUserOp = null
                 sendNextUserData()
             }
 
@@ -256,9 +258,11 @@ class LifeFitnessLoginStateMachine(
         state = State.CANCELLED
     }
 
-    private fun beginLoginStart() {
+    private fun beginLoginStart(attempt: Int = 0) {
         state = State.SENDING_LOGIN_START
-        if (!transport.hasCharacteristic(FtmsUuids.LIFE_FITNESS_CONTROL_SERVICE, FtmsUuids.LF_CLIENT_MESSAGE)) {
+        if (!transport.hasControlService() ||
+            !transport.hasCharacteristic(FtmsUuids.LIFE_FITNESS_CONTROL_SERVICE, FtmsUuids.LF_CLIENT_MESSAGE)
+        ) {
             beginUserDataStage()
             return
         }
@@ -275,11 +279,15 @@ class LifeFitnessLoginStateMachine(
             WRITE_TYPE_DEFAULT,
         )
         if (rc != 0) {
-            transport.log("ftms life-fitness login-start dispatch rc=$rc")
+            transport.log("ftms life-fitness login-start dispatch rc=$rc attempt=$attempt")
             cancelTimer()
             armTimeout(RETRY_FALLBACK_MS) {
                 if (state == State.SENDING_LOGIN_START) {
-                    enterWaitingConfirm()
+                    if (attempt < MAX_WRITE_RETRIES) {
+                        beginLoginStart(attempt + 1)
+                    } else {
+                        enterWaitingConfirm()
+                    }
                 }
             }
         }
@@ -308,23 +316,7 @@ class LifeFitnessLoginStateMachine(
         while (userDataQueue.isNotEmpty()) {
             val op = userDataQueue.removeFirst()
             if (!transport.hasCharacteristic(op.serviceUuid, op.charUuid)) continue
-            expectedWriteUuid = op.charUuid
-            armTimeout(USER_DATA_WRITE_TIMEOUT_MS) {
-                if (state == State.SENDING_USER_DATA && expectedWriteUuid == op.charUuid) {
-                    expectedWriteUuid = null
-                    sendNextUserData()
-                }
-            }
-            val rc = transport.writeCharacteristic(op.serviceUuid, op.charUuid, op.payload, op.writeType)
-            if (rc != 0) {
-                cancelTimer()
-                armTimeout(RETRY_FALLBACK_MS) {
-                    if (state == State.SENDING_USER_DATA && expectedWriteUuid == op.charUuid) {
-                        expectedWriteUuid = null
-                        sendNextUserData()
-                    }
-                }
-            }
+            dispatchUserDataOp(op, attempt = 0)
             return
         }
         if (hasControl) {
@@ -334,7 +326,35 @@ class LifeFitnessLoginStateMachine(
         }
     }
 
-    private fun beginDataComplete() {
+    private fun dispatchUserDataOp(op: WriteOp, attempt: Int) {
+        currentUserOp = op
+        expectedWriteUuid = op.charUuid
+        armTimeout(USER_DATA_WRITE_TIMEOUT_MS) {
+            if (state == State.SENDING_USER_DATA && currentUserOp === op) {
+                expectedWriteUuid = null
+                currentUserOp = null
+                sendNextUserData()
+            }
+        }
+        val rc = transport.writeCharacteristic(op.serviceUuid, op.charUuid, op.payload, op.writeType)
+        if (rc != 0) {
+            transport.log("ftms life-fitness user-data dispatch uuid=${op.charUuid.toString().take(8)} rc=$rc attempt=$attempt")
+            cancelTimer()
+            armTimeout(RETRY_FALLBACK_MS) {
+                if (state == State.SENDING_USER_DATA && currentUserOp === op) {
+                    if (attempt < MAX_WRITE_RETRIES) {
+                        dispatchUserDataOp(op, attempt + 1)
+                    } else {
+                        expectedWriteUuid = null
+                        currentUserOp = null
+                        sendNextUserData()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun beginDataComplete(attempt: Int = 0) {
         state = State.SENDING_DATA_COMPLETE
         if (!transport.hasCharacteristic(FtmsUuids.LIFE_FITNESS_CONTROL_SERVICE, FtmsUuids.LF_CLIENT_MESSAGE)) {
             finish()
@@ -353,11 +373,15 @@ class LifeFitnessLoginStateMachine(
             WRITE_TYPE_DEFAULT,
         )
         if (rc != 0) {
-            transport.log("ftms life-fitness data-complete dispatch rc=$rc")
+            transport.log("ftms life-fitness data-complete dispatch rc=$rc attempt=$attempt")
             cancelTimer()
             armTimeout(RETRY_FALLBACK_MS) {
                 if (state == State.SENDING_DATA_COMPLETE) {
-                    enterWaitingComplete()
+                    if (attempt < MAX_WRITE_RETRIES) {
+                        beginDataComplete(attempt + 1)
+                    } else {
+                        enterWaitingComplete()
+                    }
                 }
             }
         }
@@ -486,6 +510,7 @@ class LifeFitnessLoginStateMachine(
         const val NOTIFY_TIMEOUT_MS = 2500L
         const val SHORT_STEP_MS = 50L
         const val RETRY_FALLBACK_MS = 100L
+        const val MAX_WRITE_RETRIES = 2
     }
 }
 

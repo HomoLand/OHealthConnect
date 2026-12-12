@@ -9,11 +9,14 @@ import android.view.View
 import android.widget.TextView
 import io.github.homoland.ohealthconnect.BridgeLog
 import io.github.homoland.ohealthconnect.device.UserProfile
+import io.github.homoland.ohealthconnect.device.ftms.FtmsMachineStatusKind
 import io.github.homoland.ohealthconnect.device.ftms.FtmsMachineType
 import io.github.homoland.ohealthconnect.device.ftms.FtmsPayloadDecoder
 import io.github.homoland.ohealthconnect.device.ftms.FtmsSample
 import io.github.homoland.ohealthconnect.device.ftms.FtmsUuids
+import io.github.homoland.ohealthconnect.device.ftms.StandardFtmsPreInit
 import io.github.homoland.ohealthconnect.device.ftms.vendor.LifeFitnessPlugin
+import io.github.homoland.ohealthconnect.device.ftms.vendor.LifeFitnessUserDataCodec
 import io.github.homoland.ohealthconnect.hook.XposedApi
 import io.github.homoland.ohealthconnect.hook.ftms.watch.BleHrsGattServer
 import io.github.homoland.ohealthconnect.hook.ftms.watch.WatchHrBridge
@@ -70,7 +73,25 @@ object FtmsTreadmillBridgeHook {
             val gatt = chain.args.getOrNull(0) as? BluetoothGatt
             val mtu = (chain.args.getOrNull(1) as? Number)?.toInt() ?: 23
             val status = (chain.args.getOrNull(2) as? Number)?.toInt() ?: -1
-            if (LifeFitnessPlugin.onMtuChanged(gatt, mtu, status)) {
+            if (LifeFitnessPlugin.onMtuChanged(gatt, mtu, status) ||
+                StandardFtmsPreInit.onMtuChanged(gatt, mtu, status)
+            ) {
+                return@hookAll null
+            }
+            chain.proceed()
+        }
+
+        XposedApi.hookAll(gattChannelClass, "onCharacteristicRead") { chain ->
+            val gatt = chain.args.getOrNull(0) as? BluetoothGatt
+            val char = chain.args.getOrNull(1) as? BluetoothGattCharacteristic
+            @Suppress("DEPRECATION")
+            val bytes = (chain.args.getOrNull(2) as? ByteArray)?.clone() ?: char?.value?.clone()
+            val status = if (chain.args.size >= 4) {
+                (chain.args[3] as? Number)?.toInt() ?: -1
+            } else {
+                (chain.args.getOrNull(2) as? Number)?.toInt() ?: -1
+            }
+            if (StandardFtmsPreInit.onCharacteristicRead(gatt, char?.uuid, bytes, status)) {
                 return@hookAll null
             }
             chain.proceed()
@@ -82,6 +103,7 @@ object FtmsTreadmillBridgeHook {
             val newState = (chain.args.getOrNull(2) as? Number)?.toInt() ?: -1
             if (status != 0 || newState == BluetoothProfile.STATE_DISCONNECTED) {
                 LifeFitnessPlugin.cancel(gatt)
+                StandardFtmsPreInit.cancel(gatt)
             }
         }
 
@@ -97,9 +119,15 @@ object FtmsTreadmillBridgeHook {
 
             val resolvedType = detectMachineType(gatt, mac)
             loggedFirstTelemetry.set(false)
-            FtmsSessionRuntime.startSession(mac, resolvedType)
+            val hasActiveRunSession = OppoReflect.readField(manager, "i") != null
+            val existingAgg = FtmsSessionRuntime.currentAggregator(mac)
+            if (hasActiveRunSession && existingAgg != null && existingAgg.mac.equals(mac, ignoreCase = true)) {
+                existingAgg.onStatusPaused(false)
+                BridgeLog.i("ftms session resumed after reconnect: type=${existingAgg.machineType.name} mac=${BridgeLog.maskedMac(mac)}")
+            } else {
+                FtmsSessionRuntime.startSession(mac, resolvedType)
+            }
             WatchHrBridge.setSessionActive(true)
-            OppoReflect.context()?.let { BleHrsGattServer.start(it) }
 
             if (LifeFitnessPlugin.matches(gatt)) {
                 bgExecutor.execute {
@@ -114,35 +142,47 @@ object FtmsTreadmillBridgeHook {
                                 BridgeLog.i("ftms life-fitness gatt disconnected during handshake")
                                 return@startHandshake
                             }
-                            val trainingStatusChar = gatt.getService(FtmsUuids.FTMS_SERVICE)
-                                ?.getCharacteristic(FtmsUuids.TRAINING_STATUS)
-                            if (trainingStatusChar != null) {
-                                subscribeNotifyChar(cl, bleClient, FtmsUuids.FTMS_SERVICE, FtmsUuids.TRAINING_STATUS) {
-                                    // Training Status subscription keeps LFOpen2 WorkoutFlow order (0x2AD3 -> 0x2ADA -> 0x2ACD).
-                                }
-                            }
-                            bypassDeferredInit.set(true)
-                            try {
-                                OppoReflect.call(manager, "h")
-                            } finally {
-                                bypassDeferredInit.set(false)
-                            }
-                            subscribeAdditionalFtmsAndHrs(cl, manager, bleClient, gatt, mac, resolvedType)
+                            finishFtmsSubscriptions(cl, manager, bleClient, gatt, mac, resolvedType)
                         }
                     }
                 }
                 return@hookAll null
             }
 
-            val proceedResult = chain.proceed()
-            subscribeAdditionalFtmsAndHrs(cl, manager, bleClient, gatt, mac, resolvedType)
-            proceedResult
+            StandardFtmsPreInit.start(gatt) {
+                if (OppoReflect.readField(gattChannel, "b") !== gatt) {
+                    BridgeLog.i("ftms standard gatt disconnected during pre-init")
+                    return@start
+                }
+                finishFtmsSubscriptions(cl, manager, bleClient, gatt, mac, resolvedType)
+            }
+            null
+        }
+
+        // Disable OPPO Health's g1(13) multi-packet gluing on 0x2ACD so every FTMS notification is decoded intact.
+        XposedApi.hookAfter(notifyCallbackClass, "b") { chain, res ->
+            val cb = chain.thisObject ?: return@hookAfter res
+            val mode = (OppoReflect.readField(cb, "i") as? Number)?.toInt() ?: -1
+            if (mode != 1) return@hookAfter res
+            val manager = OppoReflect.readField(cb, "j") ?: return@hookAfter res
+            val bleClient = OppoReflect.readField(manager, "a") ?: return@hookAfter res
+            val dispatcher = runCatching { OppoReflect.call(bleClient, "e") }.getOrNull() ?: return@hookAfter res
+            val subMap = OppoReflect.readField(dispatcher, "j") as? Map<*, *> ?: return@hookAfter res
+            val sub = subMap[FtmsUuids.FTMS_SERVICE.toString() + FtmsUuids.TREADMILL_DATA.toString()]
+                ?: return@hookAfter res
+            runCatching {
+                OppoReflect.set(sub, "a", null)
+                OppoReflect.set(sub, "b", null)
+                OppoReflect.set(sub, "d", 0)
+            }
+            res
         }
 
         XposedApi.hookBefore(managerClass, "i") { chain ->
             val manager = chain.thisObject ?: return@hookBefore
             val mac = OppoReflect.readFieldString(manager, "e")
             LifeFitnessPlugin.cancel(null)
+            StandardFtmsPreInit.cancel(null)
             FtmsSessionRuntime.finishAndSnapshot(mac)
             WatchHrBridge.setSessionActive(false)
             BleHrsGattServer.stop()
@@ -155,10 +195,53 @@ object FtmsTreadmillBridgeHook {
             val bytes = chain.args.firstOrNull() as? ByteArray
 
             if (manager != null && bytes != null && mode == 4) {
-                if (bytes.isNotEmpty()) {
-                    when (bytes[0].toInt() and 0xFF) {
-                        0x02, 0x03 -> FtmsSessionRuntime.currentAggregator()?.onStatusPaused(true)
-                        0x04 -> FtmsSessionRuntime.currentAggregator()?.onStatusPaused(false)
+                val parsedStatus = FtmsPayloadDecoder.decodeMachineStatus(bytes)
+                if (parsedStatus != null) {
+                    BridgeLog.i(
+                        "ftms machine-status kind=${parsedStatus.kind.name} " +
+                            "opcode=0x%02X hex=${LifeFitnessUserDataCodec.toHex(bytes)}".format(parsedStatus.opcode),
+                    )
+                    when (parsedStatus.kind) {
+                        FtmsMachineStatusKind.RESET -> {
+                            FtmsSessionRuntime.currentAggregator()?.onStatusPaused(true)
+                            val prevStatus = (OppoReflect.readField(manager, "d") as? Number)?.toInt() ?: 0
+                            if (prevStatus == 1) {
+                                OppoReflect.set(manager, "d", 2)
+                                OppoReflect.call(manager, "f")?.let { statusLd ->
+                                    OppoReflect.call(statusLd, "postValue", 2)
+                                }
+                            }
+                            return@hookAll null
+                        }
+                        FtmsMachineStatusKind.PAUSED_BY_USER -> {
+                            FtmsSessionRuntime.currentAggregator()?.onStatusPaused(true)
+                            if (parsedStatus.isShortPauseQuirk) {
+                                val prevStatus = (OppoReflect.readField(manager, "d") as? Number)?.toInt() ?: 0
+                                if (prevStatus != 2) {
+                                    OppoReflect.set(manager, "d", 2)
+                                    OppoReflect.call(manager, "f")?.let { statusLd ->
+                                        OppoReflect.call(statusLd, "postValue", 2)
+                                    }
+                                }
+                                return@hookAll null
+                            }
+                            return@hookAll chain.proceed()
+                        }
+                        FtmsMachineStatusKind.STOPPED_BY_USER,
+                        FtmsMachineStatusKind.STOPPED_BY_SAFETY_KEY,
+                        -> {
+                            FtmsSessionRuntime.currentAggregator()?.onStatusPaused(true)
+                            return@hookAll chain.proceed()
+                        }
+                        FtmsMachineStatusKind.STARTED_OR_RESUMED -> {
+                            FtmsSessionRuntime.currentAggregator()?.onStatusPaused(false)
+                            return@hookAll chain.proceed()
+                        }
+                        FtmsMachineStatusKind.TARGET_CHANGED,
+                        FtmsMachineStatusKind.SPIN_DOWN_STATUS,
+                        FtmsMachineStatusKind.CONTROL_PERMISSION_LOST,
+                        FtmsMachineStatusKind.UNKNOWN,
+                        -> return@hookAll null
                     }
                 }
                 return@hookAll chain.proceed()
@@ -187,6 +270,48 @@ object FtmsTreadmillBridgeHook {
         }
 
         BridgeLog.i("ftms treadmill bridge hook installed")
+    }
+
+    private fun finishFtmsSubscriptions(
+        cl: ClassLoader,
+        manager: Any,
+        bleClient: Any,
+        gatt: BluetoothGatt,
+        mac: String,
+        resolvedType: FtmsMachineType,
+    ) {
+        subscribeTrainingStatusIfSupported(cl, bleClient, gatt, mac)
+        bypassDeferredInit.set(true)
+        try {
+            OppoReflect.call(manager, "h")
+        } finally {
+            bypassDeferredInit.set(false)
+        }
+        subscribeAdditionalFtmsAndHrs(cl, manager, bleClient, gatt, mac, resolvedType)
+        OppoReflect.context()?.let { BleHrsGattServer.start(it) }
+    }
+
+    private fun subscribeTrainingStatusIfSupported(
+        cl: ClassLoader,
+        bleClient: Any,
+        gatt: BluetoothGatt,
+        mac: String,
+    ) {
+        val trainingChar = gatt.getService(FtmsUuids.FTMS_SERVICE)
+            ?.getCharacteristic(FtmsUuids.TRAINING_STATUS) ?: return
+        if ((trainingChar.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) == 0) return
+        subscribeNotifyChar(cl, bleClient, FtmsUuids.FTMS_SERVICE, FtmsUuids.TRAINING_STATUS) { bytes ->
+            val status = FtmsPayloadDecoder.decodeTrainingStatus(bytes) ?: return@subscribeNotifyChar
+            BridgeLog.i(
+                "ftms training-status code=0x%02X name=${status.statusName} text=${status.statusString.orEmpty()}"
+                    .format(status.statusCode),
+            )
+            val agg = FtmsSessionRuntime.currentAggregator(mac) ?: return@subscribeNotifyChar
+            when {
+                status.isActiveWorkout -> agg.onStatusPaused(false)
+                status.isIdleOrPost -> agg.onStatusPaused(true)
+            }
+        }
     }
 
     private fun subscribeAdditionalFtmsAndHrs(
@@ -256,6 +381,7 @@ object FtmsTreadmillBridgeHook {
         if (ftms != null) {
             if (ftms.getCharacteristic(FtmsUuids.TREADMILL_DATA) != null) return FtmsMachineType.TREADMILL
             if (ftms.getCharacteristic(FtmsUuids.CROSS_TRAINER_DATA) != null) return FtmsMachineType.CROSS_TRAINER
+            if (ftms.getCharacteristic(FtmsUuids.STEP_CLIMBER_DATA) != null) return FtmsMachineType.STEP_CLIMBER
             if (ftms.getCharacteristic(FtmsUuids.STAIR_CLIMBER_DATA) != null) return FtmsMachineType.STAIR_CLIMBER
             if (ftms.getCharacteristic(FtmsUuids.ROWER_DATA) != null) return FtmsMachineType.ROWER
             if (ftms.getCharacteristic(FtmsUuids.INDOOR_BIKE_DATA) != null) return FtmsMachineType.INDOOR_BIKE

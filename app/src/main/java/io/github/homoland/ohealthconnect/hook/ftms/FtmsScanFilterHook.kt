@@ -71,7 +71,7 @@ object FtmsScanFilterHook {
             val pairInfo = OppoReflect.allocateInstance(pairInfoClass)
             OppoReflect.set(pairInfo, "a", advert.displayName)
             OppoReflect.set(pairInfo, "b", advert.mac)
-            OppoReflect.set(pairInfo, "c", 10)
+            OppoReflect.set(pairInfo, "c", 6)
 
             val lockSet = OppoReflect.readField(vm, "n") ?: return@hookAfter res
             val backupSet = OppoReflect.readField(vm, "o") as? MutableCollection<Any>
@@ -174,10 +174,14 @@ object FtmsScanFilterHook {
         val captureClass = XposedApi.findClass(cl, OppoHostContract.CAPTURE_ACTIVITY)
         XposedApi.hookAll(captureClass, "B3") { chain ->
             val activity = chain.thisObject as? Activity
+            if (activity != null && OppoReflect.readField(activity, "s") == true) {
+                return@hookAll false
+            }
             val scanResult = chain.args.firstOrNull()
             val rawText = scanResult?.let { OppoReflect.readFieldString(it, "a") }
             val target = FtmsQrResolver.resolve(rawText)
             if (activity != null && target != null) {
+                runCatching { OppoReflect.set(activity, "s", true) }
                 BridgeLog.i("ftms qr resolved vendor=${target.vendor.name} mac=${BridgeLog.maskedMac(target.mac)}")
                 FtmsSessionRuntime.selectQrTarget(target)
                 FtmsSessionRuntime.launchTreadmillConnection(activity, target.mac)
@@ -193,7 +197,10 @@ object FtmsScanFilterHook {
         val treadmillType = OppoReflect.readFieldString(vm, "l")
         if (!treadmillType.isNullOrBlank()) return true
         val typeList = OppoReflect.readField(vm, "k") as? List<*>
-        return typeList?.any { (it as? Number)?.toInt() == 10 } == true
+        return typeList?.any {
+            val t = (it as? Number)?.toInt()
+            t == 6 || t == 10
+        } == true
     }
 
     private fun findActivity(ctx: Context?): Activity? {

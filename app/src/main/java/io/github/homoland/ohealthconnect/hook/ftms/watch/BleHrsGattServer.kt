@@ -220,9 +220,10 @@ object BleHrsGattServer {
         if (char == null) return false
         // Flags = 0x06: uint8 HR value + Sensor Contact feature supported & contact detected
         val payload = byteArrayOf(0x06, (bpm and 0xFF).toByte())
-        return runCatching {
+        val status = runCatching {
             server.notifyCharacteristicChanged(device, char, false, payload)
-        }.isSuccess
+        }.getOrDefault(-1)
+        return status == 0 || status == 201
     }
 
     @Synchronized

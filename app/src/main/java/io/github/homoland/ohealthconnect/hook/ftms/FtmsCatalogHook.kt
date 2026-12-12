@@ -98,11 +98,11 @@ object FtmsCatalogHook {
         if (alreadyExists) return
 
         val ftmsProduct = productClass.getConstructor().newInstance()
-        OppoReflect.set(ftmsProduct, "deviceType", 10)
+        OppoReflect.set(ftmsProduct, "deviceType", 6)
         OppoReflect.set(ftmsProduct, "deviceName", FtmsUuids.FTMS_GENERIC_NAME)
         OppoReflect.set(ftmsProduct, "model", FtmsUuids.FTMS_GENERIC_MODEL)
         OppoReflect.set(ftmsProduct, "thirdPartyModel", FtmsUuids.FTMS_GENERIC_MODEL)
-        OppoReflect.set(ftmsProduct, "slogan", "蓝牙扫描或扫码直连跑步机、椭圆机、划船机、动感单车")
+        OppoReflect.set(ftmsProduct, "slogan", "蓝牙扫描或扫码直连跑步机、椭圆机、划船机、动感单车、爬楼机")
         OppoReflect.set(ftmsProduct, "imageUrl", "")
         runCatching { OppoReflect.set(ftmsProduct, "imageList", emptyList<Any>()) }
 
@@ -111,7 +111,7 @@ object FtmsCatalogHook {
             val products = (OppoReflect.readField(cat, "modelList") as? List<*>)?.filterNotNull().orEmpty()
             products.any { prod ->
                 modelOf(prod) in nativeTreadmillModels ||
-                    (OppoReflect.read(prod, "getDeviceType", "deviceType") as? Number)?.toInt() == 10
+                    (OppoReflect.read(prod, "getDeviceType", "deviceType") as? Number)?.toInt() in setOf(6, 10)
             } || "跑步" in typeName || "有氧" in typeName || "健身" in typeName
         }
 

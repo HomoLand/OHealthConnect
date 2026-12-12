@@ -22,7 +22,11 @@ object FtmsQrResolver {
         val host = uri.host?.lowercase(Locale.US).orEmpty()
         val params = parseQuery(uri.rawQuery)
 
-        if ((scheme == "https" || scheme == "http") && (host == "halo.fitness" || host.endsWith(".halo.fitness"))) {
+        val isLifeFitnessHost = host == "halo.fitness" ||
+            host.endsWith(".halo.fitness") ||
+            host == "lfconnect.com" ||
+            host.endsWith(".lfconnect.com")
+        if ((scheme == "https" || scheme == "http") && isLifeFitnessHost) {
             val mac = FtmsAdvertParser.normalizeMac(params["a"] ?: params["mac"]) ?: return null
             val hint = parseTypeHint(params["type"])
             val label = hint?.labelZh ?: "有氧器材"
@@ -58,6 +62,7 @@ object FtmsQrResolver {
         "elliptical", "cross", "crosstrainer" -> FtmsMachineType.CROSS_TRAINER
         "rower", "rowing" -> FtmsMachineType.ROWER
         "bike", "cycling", "indoorbike" -> FtmsMachineType.INDOOR_BIKE
+        "step", "stepper", "stepclimber" -> FtmsMachineType.STEP_CLIMBER
         "stair", "climber", "stairclimber" -> FtmsMachineType.STAIR_CLIMBER
         else -> null
     }

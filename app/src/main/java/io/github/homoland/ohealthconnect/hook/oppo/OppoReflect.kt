@@ -78,11 +78,11 @@ object OppoReflect {
                 "getConstructorId",
                 Class::class.java,
             ).apply { isAccessible = true }
-            val constructorId = (getConstructorId.invoke(null, Any::class.java) as Number).toInt()
+            val constructorId = (getConstructorId.invoke(null, Any::class.java) as Number).toLong()
             val newInstance = java.io.ObjectStreamClass::class.java.getDeclaredMethod(
                 "newInstance",
                 Class::class.java,
-                Int::class.javaPrimitiveType,
+                Long::class.javaPrimitiveType,
             ).apply { isAccessible = true }
             return newInstance.invoke(null, clazz, constructorId)!!
         }

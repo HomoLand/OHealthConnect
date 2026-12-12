@@ -360,6 +360,7 @@ REQUIRED = {
     },
     'kl.d': {
         'onCharacteristicChanged(Landroid/bluetooth/BluetoothGatt;Landroid/bluetooth/BluetoothGattCharacteristic;)V',
+        'onCharacteristicRead(Landroid/bluetooth/BluetoothGatt;Landroid/bluetooth/BluetoothGattCharacteristic;I)V',
         'onCharacteristicWrite(Landroid/bluetooth/BluetoothGatt;Landroid/bluetooth/BluetoothGattCharacteristic;I)V',
         'onMtuChanged(Landroid/bluetooth/BluetoothGatt;II)V',
         'onConnectionStateChange(Landroid/bluetooth/BluetoothGatt;II)V',

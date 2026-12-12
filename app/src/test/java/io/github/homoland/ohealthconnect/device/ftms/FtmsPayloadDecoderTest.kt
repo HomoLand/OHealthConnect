@@ -139,4 +139,230 @@ class FtmsPayloadDecoderTest {
         assertEquals(142, FtmsPayloadDecoder.decodeHrMeasurement(byteArrayOf(0x06, 0x8E.toByte())))
         assertEquals(175, FtmsPayloadDecoder.decodeHrMeasurement(byteArrayOf(0x01, 0xAF.toByte(), 0x00)))
     }
+
+    @Test
+    fun decodeTreadmillData_handlesStandard1BytePaceAndLifeFitness2BytePace() {
+        // flags = 0x05E0: bit 0 clear (speed), bit 5 instPace, bit 6 avgPace, bit 7 energy, bit 8 HR, bit 10 elapsed
+        val sigBytes = byteArrayOf(
+            0xE0.toByte(), 0x05,
+            0x20, 0x03, // speed = 800 (8.00 km/h)
+            75, // instPace = 7.5 min/km = 450 s/km
+            76, // avgPace
+            0x32, 0x00, 0x00, 0x00, 0x00, // energy = 50 kcal
+            0x8C.toByte(), // HR = 140 bpm
+            0xF0.toByte(), 0x00, // elapsed = 240 s
+        )
+        val sig = FtmsPayloadDecoder.decodeTreadmillData(sigBytes)!!
+        assertEquals(800, sig.speedKmhX100)
+        assertEquals(450, sig.instantPaceSecPerKm)
+        assertEquals(50, sig.totalEnergyKcal)
+        assertEquals(140, sig.heartRateBpm)
+        assertEquals(240, sig.elapsedTimeSec)
+
+        // Same flags with Life Fitness uint16 sec/500m paces
+        val lfBytes = byteArrayOf(
+            0xE0.toByte(), 0x05,
+            0x20, 0x03, // speed = 800 (8.00 km/h)
+            0xE1.toByte(), 0x00, // instPace = 225 s/500m => 450 s/km
+            0xE6.toByte(), 0x00, // avgPace = 230 s/500m
+            0x32, 0x00, 0x00, 0x00, 0x00, // energy = 50 kcal
+            0x8C.toByte(), // HR = 140 bpm
+            0xF0.toByte(), 0x00, // elapsed = 240 s
+        )
+        val lf = FtmsPayloadDecoder.decodeTreadmillData(lfBytes)!!
+        assertEquals(800, lf.speedKmhX100)
+        assertEquals(450, lf.instantPaceSecPerKm)
+        assertEquals(50, lf.totalEnergyKcal)
+        assertEquals(140, lf.heartRateBpm)
+        assertEquals(240, lf.elapsedTimeSec)
+    }
+
+    @Test
+    fun decodeIndoorBikeAndStairClimber_handlesLifeFitnessQuirksAndSteps() {
+        // Life Fitness FTMBikeData: bit 0 clear (speed), bit 2 clear (cadence!), bit 4 dist, bit 6 power, bit 9 HR, bit 11 elapsed
+        val lfBikeBytes = byteArrayOf(
+            0x50, 0x0A,
+            0xC4.toByte(), 0x09, // speed = 2500 (25.00 km/h)
+            0xB4.toByte(), 0x00, // cadence = 180 * 0.5 = 90 rpm
+            0xDC.toByte(), 0x05, 0x00, // dist = 1500 m
+            0xDC.toByte(), 0x00, // power = 220 W
+            0x98.toByte(), // HR = 152 bpm
+            0x58, 0x02, // elapsed = 600 s
+        )
+        val lfBike = FtmsPayloadDecoder.decodeIndoorBikeData(lfBikeBytes)!!
+        assertEquals(2500, lfBike.speedKmhX100)
+        assertEquals(90, lfBike.cadenceRpmOrSpm)
+        assertEquals(1500, lfBike.totalDistanceMeters)
+        assertEquals(220, lfBike.instantPowerWatts)
+        assertEquals(152, lfBike.heartRateBpm)
+        assertEquals(600, lfBike.elapsedTimeSec)
+
+        // Stair Climber with bit 4 strideCount (192 steps)
+        val stairWithSteps = FtmsPayloadDecoder.decodeStairClimberData(
+            byteArrayOf(0x1A, 0x01, 0x0C, 0x00, 0x3C, 0x00, 0x24, 0x00, 0xC0.toByte(), 0x00, 0xB4.toByte(), 0x00),
+        )!!
+        assertEquals(12, stairWithSteps.floorCount)
+        assertEquals(60, stairWithSteps.cadenceRpmOrSpm)
+        assertEquals(36, stairWithSteps.positiveElevationGainMeters)
+        assertEquals(192, stairWithSteps.stepCount)
+        assertEquals(180, stairWithSteps.elapsedTimeSec)
+    }
+
+    @Test
+    fun decodeStepClimberData_bit0ClearAndSet_parsesFloorsStepsCadenceElevationEnergyHrElapsed() {
+        // 0x2ACF Step Climber: flags = 0x00BA = bit 1 (spm) | bit 3 (elev) | bit 4 (energy) | bit 5 (hr) | bit 7 (elapsed), bit 0 clear (4B floors+steps)
+        val full = FtmsPayloadDecoder.decode(
+            FtmsMachineType.STEP_CLIMBER,
+            byteArrayOf(
+                0xBA.toByte(), 0x00,
+                0x08, 0x00, // floors = 8
+                0x80.toByte(), 0x00, // steps = 128
+                0x46, 0x00, // stepPerMin = 70
+                0x19, 0x00, // posElev = 25 m
+                0x64, 0x00, 0x20, 0x01, 0x06, // total energy = 100 kcal + perHour + perMin
+                0x8A.toByte(), // HR = 138 bpm
+                0x58, 0x02, // elapsed = 600 s
+            ),
+        )!!
+        assertEquals(FtmsMachineType.STEP_CLIMBER, full.machineType)
+        assertFalse(full.moreData)
+        assertEquals(8, full.floorCount)
+        assertEquals(128, full.stepCount)
+        assertEquals(70, full.cadenceRpmOrSpm)
+        assertEquals(25, full.positiveElevationGainMeters)
+        assertEquals(100, full.totalEnergyKcal)
+        assertEquals(138, full.heartRateBpm)
+        assertEquals(600, full.elapsedTimeSec)
+
+        // bit 0 set (no floors/steps): flags = 0x0083 = bit 0 | bit 1 (spm) | bit 7 (elapsed)
+        val split = FtmsPayloadDecoder.decodeStepClimberData(
+            byteArrayOf(
+                0x83.toByte(), 0x00,
+                0x40, 0x00, // stepPerMin = 64
+                0x2C, 0x01, // elapsed = 300 s
+            ),
+        )!!
+        assertTrue(split.moreData)
+        assertNull(split.floorCount)
+        assertNull(split.stepCount)
+        assertEquals(64, split.cadenceRpmOrSpm)
+        assertEquals(300, split.elapsedTimeSec)
+    }
+
+    @Test
+    fun decodeCrossTrainerAndRower_extractsStrideAndStrokeCountsAndFiltersSentinels() {
+        // Cross Trainer: flags (24-bit) = 0x00019B => bit 0 (no speed) | bit 1 (avgSpeed) | bit 3 (stepRate) | bit 4 (strideCount) | bit 7 (resistance) | bit 8 (power)
+        val cross = FtmsPayloadDecoder.decodeCrossTrainerData(
+            byteArrayOf(
+                0x9B.toByte(), 0x01, 0x00,
+                0xFF.toByte(), 0xFF.toByte(), // avgSpeed = N/A sentinel
+                0x78, 0x00, 0x70, 0x00, // spm = 120, avgSpm = 112
+                0xA4.toByte(), 0x06, // strideCount = 1700 * 0.1 = 170
+                0xFF.toByte(), 0x7F, // resistance = 0x7FFF sentinel
+                0xFF.toByte(), 0x7F, // power = 0x7FFF sentinel
+            ),
+        )!!
+        assertNull(cross.avgSpeedKmhX100)
+        assertEquals(120, cross.cadenceRpmOrSpm)
+        assertEquals(170, cross.stepCount)
+        assertNull(cross.resistanceLevel)
+        assertNull(cross.instantPowerWatts)
+
+        // Rower: idle frame with 0xFFFF pace must not synthesize speed/pace, and must expose strokeCount
+        val rowerIdle = FtmsPayloadDecoder.decodeRowerData(
+            byteArrayOf(
+                0x28, 0x00, // bit 3 pace | bit 5 power, bit 0 clear (rate+count)
+                0x24, 0x64, 0x00, // strokeRate = 36*0.5 = 18 spm, strokeCount = 100
+                0xFF.toByte(), 0xFF.toByte(), // pace = 0xFFFF N/A
+                0xFF.toByte(), 0x7F, // power = 0x7FFF N/A
+            ),
+        )!!
+        assertEquals(18, rowerIdle.strokeRateSpm)
+        assertEquals(100, rowerIdle.stepCount)
+        assertNull(rowerIdle.speedKmhX100)
+        assertNull(rowerIdle.instantPaceSecPerKm)
+        assertNull(rowerIdle.instantPowerWatts)
+
+        // Treadmill & Bike & Cycling Power 0x7FFF/0xFFFF sentinels
+        val tmSentinel = FtmsPayloadDecoder.decodeTreadmillData(
+            byteArrayOf(
+                0x00, 0x10, // bit 12 force/power
+                0xFF.toByte(), 0xFF.toByte(), // speed = 0xFFFF N/A
+                0x00, 0x00, // belt force
+                0xFF.toByte(), 0x7F, // power = 0x7FFF N/A
+            ),
+        )!!
+        assertNull(tmSentinel.speedKmhX100)
+        assertNull(tmSentinel.instantPowerWatts)
+
+        val bikeSentinel = FtmsPayloadDecoder.decodeIndoorBikeData(
+            byteArrayOf(
+                0x66, 0x00, // bit 0 clear (speed), bit 1 avgSpeed, bit 2 cadence, bit 5 resistance, bit 6 power
+                0xFF.toByte(), 0xFF.toByte(), // speed = N/A
+                0x20, 0x03, // avgSpeed = 800
+                0xFF.toByte(), 0xFF.toByte(), // cadence = N/A
+                0xFF.toByte(), 0x7F, // resistance = N/A
+                0xFF.toByte(), 0x7F, // power = N/A
+            ),
+        )!!
+        assertNull(bikeSentinel.speedKmhX100)
+        assertEquals(800, bikeSentinel.avgSpeedKmhX100)
+        assertNull(bikeSentinel.cadenceRpmOrSpm)
+        assertNull(bikeSentinel.resistanceLevel)
+        assertNull(bikeSentinel.instantPowerWatts)
+
+        val cpNa = FtmsPayloadDecoder.decodeCyclingPowerMeasurement(
+            byteArrayOf(0x00, 0x00, 0xFF.toByte(), 0x7F),
+        )!!
+        assertNull(cpNa.instantPowerWatts)
+    }
+
+    @Test
+    fun decodeFitnessMachineFeature_trainingStatus_andMachineStatus() {
+        // 0x2ACC: machineFeatures = 0x0000568F (cadence, dist, incline, resist, energy, hr, elapsed, power), target = 0x00000003
+        val features = FtmsPayloadDecoder.decodeFitnessMachineFeature(
+            byteArrayOf(0x8F.toByte(), 0x56, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00),
+        )!!
+        assertEquals(0x0000568FL, features.machineFeatures)
+        assertEquals(0x00000003L, features.targetSettingFeatures)
+        assertTrue(features.supportsCadence)
+        assertTrue(features.supportsTotalDistance)
+        assertTrue(features.supportsInclination)
+        assertTrue(features.supportsResistanceLevel)
+        assertTrue(features.supportsExpendedEnergy)
+        assertTrue(features.supportsHeartRate)
+        assertTrue(features.supportsElapsedTime)
+        assertTrue(features.supportsPower)
+        assertFalse(features.supportsElevationGain)
+        assertNull(FtmsPayloadDecoder.decodeFitnessMachineFeature(byteArrayOf(0x01, 0x02)))
+
+        // 0x2AD3 Training Status
+        val manual = FtmsPayloadDecoder.decodeTrainingStatus(byteArrayOf(0x00, 0x0D))!!
+        assertEquals("MANUAL_MODE", manual.statusName)
+        assertTrue(manual.isActiveWorkout)
+        assertFalse(manual.isIdleOrPost)
+        assertNull(manual.statusString)
+
+        val postWithText = FtmsPayloadDecoder.decodeTrainingStatus(
+            byteArrayOf(0x01, 0x0F, 'D'.code.toByte(), 'o'.code.toByte(), 'n'.code.toByte(), 'e'.code.toByte(), 0x00),
+        )!!
+        assertEquals("POST_WORKOUT", postWithText.statusName)
+        assertFalse(postWithText.isActiveWorkout)
+        assertTrue(postWithText.isIdleOrPost)
+        assertEquals("Done", postWithText.statusString)
+
+        // 0x2ADA Machine Status
+        assertEquals(FtmsMachineStatusKind.RESET, FtmsPayloadDecoder.decodeMachineStatus(byteArrayOf(0x01))!!.kind)
+        assertEquals(FtmsMachineStatusKind.STOPPED_BY_USER, FtmsPayloadDecoder.decodeMachineStatus(byteArrayOf(0x02, 0x01))!!.kind)
+        val stdPause = FtmsPayloadDecoder.decodeMachineStatus(byteArrayOf(0x02, 0x02))!!
+        assertEquals(FtmsMachineStatusKind.PAUSED_BY_USER, stdPause.kind)
+        assertFalse(stdPause.isShortPauseQuirk)
+        val lfPause = FtmsPayloadDecoder.decodeMachineStatus(byteArrayOf(0x02))!!
+        assertEquals(FtmsMachineStatusKind.PAUSED_BY_USER, lfPause.kind)
+        assertTrue(lfPause.isShortPauseQuirk)
+        assertEquals(FtmsMachineStatusKind.STOPPED_BY_SAFETY_KEY, FtmsPayloadDecoder.decodeMachineStatus(byteArrayOf(0x03))!!.kind)
+        assertEquals(FtmsMachineStatusKind.STARTED_OR_RESUMED, FtmsPayloadDecoder.decodeMachineStatus(byteArrayOf(0x04))!!.kind)
+        assertEquals(FtmsMachineStatusKind.TARGET_CHANGED, FtmsPayloadDecoder.decodeMachineStatus(byteArrayOf(0x05, 0x64, 0x00))!!.kind)
+        assertEquals(FtmsMachineStatusKind.CONTROL_PERMISSION_LOST, FtmsPayloadDecoder.decodeMachineStatus(byteArrayOf(0xFF.toByte()))!!.kind)
+    }
 }

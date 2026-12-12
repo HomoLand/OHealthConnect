@@ -63,6 +63,7 @@ enum class FtmsMachineType(
     CROSS_TRAINER(32, "椭圆机", FtmsUuids.CROSS_TRAINER_DATA),
     ROWER(33, "划船机", FtmsUuids.ROWER_DATA),
     INDOOR_BIKE(34, "动感单车", FtmsUuids.INDOOR_BIKE_DATA),
+    STEP_CLIMBER(232, "踏步机", FtmsUuids.STEP_CLIMBER_DATA),
     STAIR_CLIMBER(232, "爬楼机", FtmsUuids.STAIR_CLIMBER_DATA),
     UNKNOWN(21, "有氧器材", null),
 }

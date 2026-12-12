@@ -58,7 +58,7 @@ object FtmsSessionRuntime {
     }
 
     fun selectQrTarget(target: FtmsQrTarget) {
-        target.machineTypeHint?.let { selectedTypes[target.mac] = it }
+        selectedTypes[target.mac] = target.machineTypeHint ?: FtmsMachineType.UNKNOWN
     }
 
     fun machineTypeHint(mac: String?): FtmsMachineType? =
@@ -89,7 +89,7 @@ object FtmsSessionRuntime {
         val current = activeAggregator ?: return null
         if (mac.isNullOrBlank()) return current
         val norm = FtmsAdvertParser.normalizeMac(mac) ?: mac.uppercase(Locale.US)
-        return if (current.mac == norm) current else current
+        return if (current.mac == norm) current else null
     }
 
     @Synchronized
@@ -150,7 +150,9 @@ object FtmsSessionRuntime {
     fun launchQrScanner(activity: Activity) {
         val captureClass = activity.classLoader.loadClass(OppoHostContract.CAPTURE_ACTIVITY)
         val intent = Intent(activity, captureClass).apply {
-            putIntegerArrayListExtra("device_type_list", arrayListOf(10))
+            putExtra("SPORT_RUN_MODE", 10)
+            putExtra("TREADMILL_TYPE", io.github.homoland.ohealthconnect.device.ftms.FtmsUuids.FTMS_GENERIC_MODEL)
+            putIntegerArrayListExtra("device_type_list", arrayListOf(6))
         }
         activity.startActivity(intent)
     }
@@ -161,7 +163,7 @@ object FtmsSessionRuntime {
         val intent = Intent(context, deviceListClass).apply {
             putExtra("SPORT_RUN_MODE", 10)
             putExtra("TREADMILL_TYPE", io.github.homoland.ohealthconnect.device.ftms.FtmsUuids.FTMS_GENERIC_MODEL)
-            putIntegerArrayListExtra("device_type_list", arrayListOf(10))
+            putIntegerArrayListExtra("device_type_list", arrayListOf(6))
             if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         context.startActivity(intent)
