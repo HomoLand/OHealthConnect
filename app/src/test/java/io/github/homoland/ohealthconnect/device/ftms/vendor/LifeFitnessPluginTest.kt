@@ -15,6 +15,9 @@ class LifeFitnessPluginTest {
         private val controlService: Boolean = true,
         private val presentChars: Set<UUID> = defaultChars(),
         private val writeReturnCodes: MutableMap<UUID, ArrayDeque<Int>> = mutableMapOf(),
+        private val notifyUuids: List<UUID> = if (controlService) defaultNotifyUuids() else emptyList(),
+        private val cccdReturnCodes: MutableMap<UUID, ArrayDeque<Int>> = mutableMapOf(),
+        private val mtuResponses: ArrayDeque<Boolean>? = null,
     ) : LifeFitnessGattTransport {
         data class RecordedWrite(
             val serviceUuid: UUID,
@@ -23,22 +26,31 @@ class LifeFitnessPluginTest {
             val writeType: Int,
         )
 
+        val descriptorWrites = mutableListOf<UUID>()
         val writes = mutableListOf<RecordedWrite>()
         val logs = mutableListOf<String>()
         val scheduled = linkedMapOf<Any, () -> Unit>()
-        var notificationsEnabled = false
         var mtuRequested = false
+        var mtuAttemptCount = 0
         var completedCount = 0
 
         override fun hasControlService(): Boolean = controlService
 
-        override fun enableControlNotifications() {
-            notificationsEnabled = true
+        override fun findControlNotifyUuids(): List<UUID> = notifyUuids
+
+        override fun enableNotificationCccd(serviceUuid: UUID, charUuid: UUID): Int {
+            val rc = cccdReturnCodes[charUuid]?.removeFirstOrNull() ?: 0
+            if (rc == 0) {
+                descriptorWrites += charUuid
+            }
+            return rc
         }
 
         override fun requestMtu(mtu: Int): Boolean {
-            mtuRequested = mtu == 512
-            return mtuRequested
+            mtuAttemptCount++
+            val accepted = mtuResponses?.removeFirstOrNull() ?: true
+            mtuRequested = accepted && mtu == 512
+            return accepted && mtu == 512
         }
 
         override fun hasCharacteristic(serviceUuid: UUID, charUuid: UUID): Boolean =
@@ -82,6 +94,12 @@ class LifeFitnessPluginTest {
         }
 
         companion object {
+            fun defaultNotifyUuids(): List<UUID> = listOf(
+                FtmsUuids.LF_CONSOLE_NOTIFICATION,
+                FtmsUuids.LF_CURRENT_STATE,
+                FtmsUuids.LF_WORKOUT_SUMMARY,
+            )
+
             fun defaultChars(): Set<UUID> = setOf(
                 FtmsUuids.LF_CLIENT_MESSAGE,
                 FtmsUuids.LF_PRESET_SUMMARY,
@@ -122,17 +140,28 @@ class LifeFitnessPluginTest {
     }
 
     @Test
-    fun loginStateMachine_executesFullHandshakeHappyPath() {
+    fun loginStateMachine_executesFullHandshakeHappyPath_withSerializedCccds() {
         val transport = FakeTransport()
         val profile = UserProfile(age = 28, male = true, targetKg = 70.0, heightCm = 175.0)
         val machine = LifeFitnessLoginStateMachine(transport, profile, Locale.SIMPLIFIED_CHINESE)
 
         machine.start()
-        assertTrue(transport.notificationsEnabled)
         assertTrue(transport.mtuRequested)
         assertEquals(LifeFitnessLoginStateMachine.State.REQUESTING_MTU, machine.state)
+        assertTrue(transport.descriptorWrites.isEmpty())
 
         machine.onMtuChanged(512, 0)
+        assertEquals(512, machine.negotiatedMtu)
+        assertEquals(LifeFitnessLoginStateMachine.State.ENABLING_NOTIFICATIONS, machine.state)
+        assertEquals(listOf(FtmsUuids.LF_CONSOLE_NOTIFICATION), transport.descriptorWrites)
+
+        machine.onDescriptorWrite(FtmsUuids.LF_CONSOLE_NOTIFICATION, 0)
+        assertEquals(listOf(FtmsUuids.LF_CONSOLE_NOTIFICATION, FtmsUuids.LF_CURRENT_STATE), transport.descriptorWrites)
+
+        machine.onDescriptorWrite(FtmsUuids.LF_CURRENT_STATE, 0)
+        assertEquals(FakeTransport.defaultNotifyUuids(), transport.descriptorWrites)
+
+        machine.onDescriptorWrite(FtmsUuids.LF_WORKOUT_SUMMARY, 0)
         assertEquals(LifeFitnessLoginStateMachine.State.SENDING_LOGIN_START, machine.state)
         assertEquals(FtmsUuids.LF_CLIENT_MESSAGE, transport.writes.last().charUuid)
         assertArrayEquals(byteArrayOf(0x01), transport.writes.last().payload)
@@ -183,8 +212,8 @@ class LifeFitnessPluginTest {
     }
 
     @Test
-    fun loginStateMachine_logsConsoleRejectionWithoutMarkingComplete() {
-        val transport = FakeTransport()
+    fun loginStateMachine_finishesImmediatelyWhenConsoleRejectsDuringConfirmAndComplete() {
+        val transport = FakeTransport(notifyUuids = emptyList())
         val profile = UserProfile(age = 28, male = true, targetKg = 70.0, heightCm = 175.0)
         val machine = LifeFitnessLoginStateMachine(transport, profile, Locale.US)
 
@@ -200,9 +229,59 @@ class LifeFitnessPluginTest {
 
         machine.onCharacteristicChanged(FtmsUuids.LF_CURRENT_STATE, byteArrayOf(0x04, 0x00))
         assertFalse(machine.gotComplete)
-        assertEquals(LifeFitnessLoginStateMachine.State.WAITING_LOGIN_COMPLETE, machine.state)
+        assertEquals(LifeFitnessLoginStateMachine.State.COMPLETED, machine.state)
+        assertEquals(1, transport.completedCount)
         assertTrue(transport.logs.any { "hex=0400" in it })
         assertTrue(transport.logs.any { "rejected" in it })
+
+        // Console rejection during WAITING_LOGIN_CONFIRM must abort immediately too
+        val earlyTransport = FakeTransport(notifyUuids = emptyList())
+        val earlyMachine = LifeFitnessLoginStateMachine(earlyTransport, profile, Locale.US)
+        earlyMachine.start()
+        earlyMachine.onMtuChanged(512, 0)
+        earlyMachine.onCharacteristicWrite(FtmsUuids.LF_CLIENT_MESSAGE, 0)
+        assertEquals(LifeFitnessLoginStateMachine.State.WAITING_LOGIN_CONFIRM, earlyMachine.state)
+        earlyMachine.onCharacteristicChanged(FtmsUuids.LF_CONSOLE_NOTIFICATION, byteArrayOf(0x04, 0x00))
+        assertEquals(LifeFitnessLoginStateMachine.State.COMPLETED, earlyMachine.state)
+        assertEquals(1, earlyTransport.completedCount)
+        assertEquals(1, earlyTransport.writes.size)
+    }
+
+    @Test
+    fun loginStateMachine_requestsMtu512EvenWithoutControl_andUpgradesOversizedWritesAtMtu23() {
+        val transport = FakeTransport(controlService = false)
+        val profile = UserProfile(age = 28, male = true, targetKg = 70.0, heightCm = 175.0)
+        val machine = LifeFitnessLoginStateMachine(transport, profile, Locale.US)
+
+        machine.start()
+        assertTrue(transport.mtuRequested)
+        assertTrue(transport.descriptorWrites.isEmpty())
+
+        // MTU remained 23 (status != 0): 32-byte EMAIL and HMAC must upgrade to WRITE_TYPE_DEFAULT
+        machine.onMtuChanged(23, 1)
+        assertEquals(23, machine.negotiatedMtu)
+        repeat(10) {
+            machine.onCharacteristicWrite(transport.writes.last().charUuid, 0)
+        }
+        assertEquals(LifeFitnessLoginStateMachine.State.COMPLETED, machine.state)
+        val emailWrite = transport.writes.first { it.charUuid == FtmsUuids.USER_EMAIL }
+        val hmacWrite = transport.writes.first { it.charUuid == FtmsUuids.USER_HMAC }
+        val ageWrite = transport.writes.first { it.charUuid == FtmsUuids.USER_AGE }
+        assertEquals(LifeFitnessLoginStateMachine.WRITE_TYPE_DEFAULT, emailWrite.writeType)
+        assertEquals(LifeFitnessLoginStateMachine.WRITE_TYPE_DEFAULT, hmacWrite.writeType)
+        assertEquals(LifeFitnessLoginStateMachine.WRITE_TYPE_DEFAULT, ageWrite.writeType)
+    }
+
+    @Test
+    fun loginStateMachine_skipsRequestMtuWhenInitialMtuCached() {
+        val transport = FakeTransport(notifyUuids = listOf(FtmsUuids.LF_CONSOLE_NOTIFICATION))
+        val profile = UserProfile(age = 28, male = true, targetKg = 70.0, heightCm = 175.0)
+        val machine = LifeFitnessLoginStateMachine(transport, profile, Locale.US, initialMtu = 512)
+
+        machine.start()
+        assertFalse(transport.mtuRequested)
+        assertEquals(LifeFitnessLoginStateMachine.State.ENABLING_NOTIFICATIONS, machine.state)
+        assertEquals(listOf(FtmsUuids.LF_CONSOLE_NOTIFICATION), transport.descriptorWrites)
     }
 
     @Test
@@ -228,7 +307,7 @@ class LifeFitnessPluginTest {
             FtmsUuids.LF_CLIENT_MESSAGE to ArrayDeque(listOf(201, 0, 0)),
             FtmsUuids.USER_EMAIL to ArrayDeque(listOf(201, 0)),
         )
-        val transport = FakeTransport(writeReturnCodes = codes)
+        val transport = FakeTransport(writeReturnCodes = codes, notifyUuids = emptyList())
         val profile = UserProfile(age = 28, male = true, targetKg = 70.0, heightCm = 175.0)
         val machine = LifeFitnessLoginStateMachine(transport, profile, Locale.SIMPLIFIED_CHINESE)
 
@@ -270,5 +349,51 @@ class LifeFitnessPluginTest {
         assertEquals(13, transport.writes.size)
         assertTrue(transport.logs.any { "login-start dispatch rc=201 attempt=0" in it })
         assertTrue(transport.logs.any { "user-data dispatch" in it && "rc=201 attempt=0" in it })
+    }
+
+    @Test
+    fun loginStateMachine_survivesExtendedBusy201RetriesOnRequiredControlCccd() {
+        // Simulate 6 consecutive rc=201 (ERROR_GATT_WRITE_REQUEST_BUSY) on LF_CONSOLE_NOTIFICATION CCCD
+        val busySequence = ArrayDeque(listOf(201, 201, 201, 201, 201, 201, 0))
+        val transport = FakeTransport(
+            notifyUuids = listOf(FtmsUuids.LF_CONSOLE_NOTIFICATION),
+            cccdReturnCodes = mutableMapOf(FtmsUuids.LF_CONSOLE_NOTIFICATION to busySequence),
+        )
+        val profile = UserProfile(age = 28, male = true, targetKg = 70.0, heightCm = 175.0)
+        val machine = LifeFitnessLoginStateMachine(transport, profile, Locale.US)
+
+        machine.start()
+        machine.onMtuChanged(512, 0)
+        repeat(6) {
+            assertTrue(transport.descriptorWrites.isEmpty())
+            transport.triggerNextTimeout()
+        }
+        assertEquals(listOf(FtmsUuids.LF_CONSOLE_NOTIFICATION), transport.descriptorWrites)
+        assertTrue(machine.hasInFlightGattOp())
+        machine.onDescriptorWrite(FtmsUuids.LF_CONSOLE_NOTIFICATION, 0)
+        assertEquals(LifeFitnessLoginStateMachine.State.SENDING_LOGIN_START, machine.state)
+    }
+
+    @Test
+    fun loginStateMachine_retriesRequestMtuFalseBeforeAdvancing() {
+        val transport = FakeTransport(
+            mtuResponses = ArrayDeque(listOf(false, false, true)),
+            notifyUuids = listOf(FtmsUuids.LF_CONSOLE_NOTIFICATION),
+        )
+        val profile = UserProfile(age = 28, male = true, targetKg = 70.0, heightCm = 175.0)
+        val machine = LifeFitnessLoginStateMachine(transport, profile, Locale.US)
+
+        machine.start()
+        assertEquals(1, transport.mtuAttemptCount)
+        assertEquals(LifeFitnessLoginStateMachine.State.REQUESTING_MTU, machine.state)
+
+        transport.triggerNextTimeout()
+        assertEquals(2, transport.mtuAttemptCount)
+        transport.triggerNextTimeout()
+        assertEquals(3, transport.mtuAttemptCount)
+        assertTrue(transport.mtuRequested)
+
+        machine.onMtuChanged(512, 0)
+        assertEquals(LifeFitnessLoginStateMachine.State.ENABLING_NOTIFICATIONS, machine.state)
     }
 }

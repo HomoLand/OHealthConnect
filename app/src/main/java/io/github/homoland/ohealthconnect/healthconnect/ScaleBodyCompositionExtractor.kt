@@ -16,7 +16,13 @@ internal data class ExtractedScaleSample(
     val bodyWaterMassKg: Double?,
     val bmrKcalPerDay: Double?,
     val deviceModel: String?,
-)
+) {
+    val hasCompanionMetrics: Boolean
+        get() = leanBodyMassKg != null ||
+            boneMassKg != null ||
+            bodyWaterMassKg != null ||
+            bmrKcalPerDay != null
+}
 
 internal object ScaleBodyCompositionExtractor {
     private const val CODE_BODY_FAT_PCT = 1

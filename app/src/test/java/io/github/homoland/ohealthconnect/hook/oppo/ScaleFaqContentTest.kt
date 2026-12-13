@@ -49,5 +49,14 @@ class ScaleFaqContentTest {
                 hasXiaomiScales = false,
             ),
         )
+
+        assertEquals(
+            "Check your paired body fat scale battery.",
+            ScaleFaqContent.rewriteNativeFaqText(
+                original = "Check Boohee Health Smart Bodyfat Scale battery.",
+                hasBridgedScales = true,
+                hasXiaomiScales = true,
+            ),
+        )
     }
 }

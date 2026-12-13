@@ -1,10 +1,14 @@
 package io.github.homoland.ohealthconnect.healthconnect
 
 import android.app.Activity
+import android.app.ActivityManager
+import android.app.PendingIntent
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
@@ -18,6 +22,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
@@ -36,12 +41,24 @@ import io.github.homoland.ohealthconnect.hook.oppo.HealthConnectHook
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 
 class HealthConnectBridgeActivity : Activity() {
     companion object {
         private const val REQ_HC_PERMS = 1042
         private const val ACTION_HEALTH_HOME_SETTINGS = "android.health.connect.action.HEALTH_HOME_SETTINGS"
         private const val ACTION_MANAGE_HEALTH_PERMISSIONS = "android.health.connect.action.MANAGE_HEALTH_PERMISSIONS"
+        internal const val LAUNCHER_ALIAS_SUFFIX = ".LauncherAlias"
+
+        internal fun isLauncherAliasEnabled(componentState: Int): Boolean =
+            componentState == PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+
+        internal fun nextLauncherAliasState(currentlyVisible: Boolean): Int =
+            if (currentlyVisible) {
+                PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+            } else {
+                PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+            }
     }
 
     private data class PermissionEntry(
@@ -85,8 +102,20 @@ class HealthConnectBridgeActivity : Activity() {
     private var syncStatus: SyncProgressSnapshot? = null
     private var activeRequestId: String? = null
     private var syncAckReceived: Boolean = false
-    private var requestSeq: Int = 0
     private var statusReceiverRegistered: Boolean = false
+    private var lastAutoSyncRequestMs: Long = 0L
+    private var lastRequestedPermissions: Set<String> = emptySet()
+
+    private val renderRunnable = Runnable {
+        if (!isFinishing && !isDestroyed) render()
+    }
+
+    private val companionPrefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (HealthConnectCompanionStore.isStatusPrefKey(key)) {
+            mainHandler.removeCallbacks(renderRunnable)
+            mainHandler.post(renderRunnable)
+        }
+    }
 
     private val ackTimeoutRunnable = Runnable {
         if (isFinishing || isDestroyed) return@Runnable
@@ -109,7 +138,27 @@ class HealthConnectBridgeActivity : Activity() {
     private val syncStatusReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action != HealthConnectSyncStatus.ACTION_HC_SYNC_STATUS) return
+            val expectedReqId = activeRequestId ?: return
             val incomingReqId = intent.getStringExtra(HealthConnectSyncStatus.EXTRA_REQUEST_ID)
+            if (incomingReqId != expectedReqId) return
+            @Suppress("DEPRECATION")
+            val hostProof = intent.getParcelableExtra<PendingIntent>(HealthConnectHook.EXTRA_HOST_PROOF)
+            val expectedHostUid = runCatching {
+                packageManager.getApplicationInfo(BridgeConstants.TARGET_PACKAGE, 0).uid
+            }.getOrNull() ?: return
+            val senderValid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                sentFromPackage == BridgeConstants.TARGET_PACKAGE && sentFromUid == expectedHostUid
+            } else {
+                true
+            }
+            if (!senderValid ||
+                expectedHostUid / 100000 != applicationInfo.uid / 100000 ||
+                hostProof == null ||
+                hostProof.creatorPackage != BridgeConstants.TARGET_PACKAGE ||
+                hostProof.creatorUid != expectedHostUid
+            ) {
+                return
+            }
             val snapshot = SyncProgressSnapshot(
                 state = intent.getStringExtra(HealthConnectSyncStatus.EXTRA_STATE)
                     ?: HealthConnectSyncStatus.STATE_DONE,
@@ -132,8 +181,6 @@ class HealthConnectBridgeActivity : Activity() {
                 failedStages = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_FAILED_STAGES, 0),
                 errorMessage = intent.getStringExtra(HealthConnectSyncStatus.EXTRA_ERROR_MESSAGE),
             )
-            if (activeRequestId != null && incomingReqId != activeRequestId) return
-
             mainHandler.removeCallbacks(ackTimeoutRunnable)
             syncAckReceived = true
             syncStatus = snapshot
@@ -157,6 +204,7 @@ class HealthConnectBridgeActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        applyExcludeFromRecents(HealthConnectCompanionStore.isExcludeFromRecents(this))
         val p = palette()
         val root = ScrollView(this).apply {
             setBackgroundColor(p.pageBg)
@@ -173,11 +221,40 @@ class HealthConnectBridgeActivity : Activity() {
         root.addView(contentLayout, MATCH_PARENT, WRAP_CONTENT)
         setContentView(root)
         applySystemBarsAppearance(dark = p.isDark)
-        render()
-    }
-
-    override fun onStart() {
-        super.onStart()
+        if (savedInstanceState != null) {
+            activeRequestId = savedInstanceState.getString("hc_req_id")
+            syncAckReceived = savedInstanceState.getBoolean("hc_ack", false)
+            lastAutoSyncRequestMs = savedInstanceState.getLong("hc_last_auto_ms", 0L)
+            lastRequestedPermissions = savedInstanceState.getStringArrayList("hc_req_perms")?.toSet().orEmpty()
+            val savedState = savedInstanceState.getString("hc_state")
+            if (savedState != null) {
+                syncStatus = SyncProgressSnapshot(
+                    state = savedState,
+                    step = savedInstanceState.getInt("hc_step", 0),
+                    totalSteps = savedInstanceState.getInt("hc_total_steps", HealthConnectSyncStatus.TOTAL_STEPS),
+                    stageLabel = savedInstanceState.getString("hc_stage").orEmpty(),
+                    fullBackfill = savedInstanceState.getBoolean("hc_full", false),
+                    hostWritten = savedInstanceState.getInt("hc_host_written", 0),
+                    companionWritten = savedInstanceState.getInt("hc_comp_written", 0),
+                    hrvCount = savedInstanceState.getInt("hc_hrv", 0),
+                    scaleHostCount = savedInstanceState.getInt("hc_scale_host", 0),
+                    spo2Count = savedInstanceState.getInt("hc_spo2", 0),
+                    hrCount = savedInstanceState.getInt("hc_hr", 0),
+                    distanceCount = savedInstanceState.getInt("hc_dist", 0),
+                    scaleCompanionCount = savedInstanceState.getInt("hc_scale_comp", 0),
+                    skinTempCount = savedInstanceState.getInt("hc_skin_temp", 0),
+                    failedStages = savedInstanceState.getInt("hc_failed", 0),
+                    errorMessage = savedInstanceState.getString("hc_err"),
+                )
+            }
+            if (activeRequestId != null) {
+                if (syncAckReceived) {
+                    mainHandler.postDelayed(stallTimeoutRunnable, 45_000L)
+                } else {
+                    mainHandler.postDelayed(ackTimeoutRunnable, 6_000L)
+                }
+            }
+        }
         if (Build.VERSION.SDK_INT >= 34 && !statusReceiverRegistered) {
             runCatching {
                 registerReceiver(
@@ -188,38 +265,63 @@ class HealthConnectBridgeActivity : Activity() {
                 statusReceiverRegistered = true
             }
         }
+        render()
     }
 
-    override fun onStop() {
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        activeRequestId?.let { outState.putString("hc_req_id", it) }
+        outState.putBoolean("hc_ack", syncAckReceived)
+        outState.putLong("hc_last_auto_ms", lastAutoSyncRequestMs)
+        if (lastRequestedPermissions.isNotEmpty()) {
+            outState.putStringArrayList("hc_req_perms", ArrayList(lastRequestedPermissions))
+        }
+        syncStatus?.let { snap ->
+            outState.putString("hc_state", snap.state)
+            outState.putInt("hc_step", snap.step)
+            outState.putInt("hc_total_steps", snap.totalSteps)
+            outState.putString("hc_stage", snap.stageLabel)
+            outState.putBoolean("hc_full", snap.fullBackfill)
+            outState.putInt("hc_host_written", snap.hostWritten)
+            outState.putInt("hc_comp_written", snap.companionWritten)
+            outState.putInt("hc_hrv", snap.hrvCount)
+            outState.putInt("hc_scale_host", snap.scaleHostCount)
+            outState.putInt("hc_spo2", snap.spo2Count)
+            outState.putInt("hc_hr", snap.hrCount)
+            outState.putInt("hc_dist", snap.distanceCount)
+            outState.putInt("hc_scale_comp", snap.scaleCompanionCount)
+            outState.putInt("hc_skin_temp", snap.skinTempCount)
+            outState.putInt("hc_failed", snap.failedStages)
+            snap.errorMessage?.let { outState.putString("hc_err", it) }
+        }
+    }
+
+    override fun onDestroy() {
         mainHandler.removeCallbacks(ackTimeoutRunnable)
         mainHandler.removeCallbacks(stallTimeoutRunnable)
+        mainHandler.removeCallbacks(renderRunnable)
         if (statusReceiverRegistered) {
             runCatching { unregisterReceiver(syncStatusReceiver) }
             statusReceiverRegistered = false
         }
+        super.onDestroy()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        HealthConnectCompanionStore.registerPrefsListener(this, companionPrefsListener)
+    }
+
+    override fun onStop() {
+        HealthConnectCompanionStore.unregisterPrefsListener(this, companionPrefsListener)
+        mainHandler.removeCallbacks(renderRunnable)
         super.onStop()
     }
 
     override fun onResume() {
         super.onResume()
-        HealthConnectCompanionWriter.flushAsync(this) { summary ->
-            runOnUiThread {
-                if (!isFinishing && !isDestroyed) {
-                    if (summary.insertedCount > 0 && syncStatus == null) {
-                        syncStatus = SyncProgressSnapshot(
-                            state = HealthConnectSyncStatus.STATE_DONE,
-                            companionWritten = summary.insertedCount,
-                            stageLabel = "同步完成",
-                        )
-                    }
-                    render()
-                }
-            }
-        }
-        if (hasAnyCompanionPermission() && syncStatus?.isRunning != true) {
-            requestHostSync(showFeedback = false)
-        }
-        render()
+        applyExcludeFromRecents(HealthConnectCompanionStore.isExcludeFromRecents(this))
+        refreshAndSync()
     }
 
     override fun onRequestPermissionsResult(
@@ -229,25 +331,55 @@ class HealthConnectBridgeActivity : Activity() {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_HC_PERMS) {
-            HealthConnectCompanionWriter.flushAsync(this) { summary ->
-                runOnUiThread {
-                    if (!isFinishing && !isDestroyed) {
-                        if (summary.insertedCount > 0 && syncStatus == null) {
-                            syncStatus = SyncProgressSnapshot(
-                                state = HealthConnectSyncStatus.STATE_DONE,
-                                companionWritten = summary.insertedCount,
-                                stageLabel = "同步完成",
-                            )
-                        }
-                        render()
+            val prevRequested = lastRequestedPermissions.ifEmpty { permissions.toSet() }
+            lastRequestedPermissions = emptySet()
+            val newlyGrantedAny = prevRequested.any {
+                checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED
+            }
+            if (prevRequested.isNotEmpty() && !newlyGrantedAny) {
+                openHealthConnectPermissions()
+            }
+            refreshAndSync()
+        }
+    }
+
+    private fun openHealthConnectPermissions() {
+        runCatching {
+            startActivity(
+                Intent(ACTION_MANAGE_HEALTH_PERMISSIONS)
+                    .putExtra(Intent.EXTRA_PACKAGE_NAME, packageName),
+            )
+        }.onFailure {
+            runCatching { startActivity(Intent(ACTION_HEALTH_HOME_SETTINGS)) }
+        }
+    }
+
+    private fun refreshAndSync() {
+        HealthConnectCompanionWriter.flushAsync(this) { summary ->
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    if (summary.insertedCount > 0 && syncStatus == null) {
+                        syncStatus = SyncProgressSnapshot(
+                            state = HealthConnectSyncStatus.STATE_DONE,
+                            companionWritten = summary.insertedCount,
+                            scaleCompanionCount = summary.scaleInsertedCount,
+                            skinTempCount = summary.skinTempInsertedCount,
+                            stageLabel = "同步完成",
+                        )
                     }
+                    render()
                 }
             }
-            if (hasAnyCompanionPermission() && syncStatus?.isRunning != true) {
-                requestHostSync(showFeedback = false)
-            }
-            render()
         }
+        val now = SystemClock.elapsedRealtime()
+        if (hasAnyCompanionPermission() &&
+            syncStatus?.isRunning != true &&
+            now - lastAutoSyncRequestMs >= 10_000L
+        ) {
+            lastAutoSyncRequestMs = now
+            requestHostSync(showFeedback = false)
+        }
+        render()
     }
 
     private fun applySystemBarsAppearance(dark: Boolean) {
@@ -260,6 +392,35 @@ class HealthConnectBridgeActivity : Activity() {
     private fun hasAnyCompanionPermission(): Boolean =
         Build.VERSION.SDK_INT >= 34 &&
             entries.any { Build.VERSION.SDK_INT >= it.minApi && checkSelfPermission(it.permission) == PackageManager.PERMISSION_GRANTED }
+
+    private fun launcherAliasComponent(): ComponentName =
+        ComponentName(packageName, "$packageName$LAUNCHER_ALIAS_SUFFIX")
+
+    private fun isLauncherIconVisible(): Boolean =
+        runCatching {
+            isLauncherAliasEnabled(packageManager.getComponentEnabledSetting(launcherAliasComponent()))
+        }.getOrDefault(false)
+
+    private fun toggleLauncherIcon() {
+        runCatching {
+            packageManager.setComponentEnabledSetting(
+                launcherAliasComponent(),
+                nextLauncherAliasState(isLauncherIconVisible()),
+                PackageManager.DONT_KILL_APP,
+            )
+        }
+        render()
+    }
+
+    private fun applyExcludeFromRecents(exclude: Boolean) {
+        runCatching {
+            val am = getSystemService(ActivityManager::class.java) ?: return
+            val targetTask = am.appTasks.firstOrNull {
+                runCatching { it.taskInfo.taskId == taskId }.getOrDefault(false)
+            } ?: return
+            targetTask.setExcludeFromRecents(exclude)
+        }
+    }
 
     private fun isIgnoringBatteryOptimizations(): Boolean =
         getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(packageName) == true
@@ -285,24 +446,40 @@ class HealthConnectBridgeActivity : Activity() {
         if (Build.VERSION.SDK_INT < 34) return
         if (showFeedback && syncStatus?.isRunning == true) return
 
-        val requestId = "${System.currentTimeMillis()}-${++requestSeq}"
-        runCatching {
-            sendBroadcast(
-                Intent(HealthConnectHook.ACTION_REQUEST_HC_SYNC)
-                    .setPackage(BridgeConstants.TARGET_PACKAGE)
-                    .putExtra(HealthConnectHook.EXTRA_FULL_BACKFILL, fullBackfill)
-                    .putExtra(HealthConnectHook.EXTRA_REQUEST_ID, requestId)
-                    .putExtra(HealthConnectHook.EXTRA_EMIT_STATUS, showFeedback),
-            )
-        }
-        if (showFeedback) {
+        val requestId = UUID.randomUUID().toString()
+        val callerProof = PendingIntent.getBroadcast(
+            this,
+            0,
+            Intent(HealthConnectHook.ACTION_CALLER_PROOF).setPackage(packageName),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        val dispatched = runCatching {
+            val syncIntent = Intent(HealthConnectHook.ACTION_REQUEST_HC_SYNC)
+                .setPackage(BridgeConstants.TARGET_PACKAGE)
+                .putExtra(HealthConnectHook.EXTRA_CALLER_PROOF, callerProof)
+                .putExtra(HealthConnectHook.EXTRA_FULL_BACKFILL, fullBackfill)
+                .putExtra(HealthConnectHook.EXTRA_REQUEST_ID, requestId)
+                .putExtra(HealthConnectHook.EXTRA_EMIT_STATUS, showFeedback)
+            val options = android.app.BroadcastOptions.makeBasic().setShareIdentityEnabled(true).toBundle()
+            sendBroadcast(syncIntent, null, options)
+        }.onFailure { err ->
+            if (showFeedback) {
+                mainHandler.removeCallbacks(ackTimeoutRunnable)
+                mainHandler.removeCallbacks(stallTimeoutRunnable)
+                activeRequestId = null
+                syncAckReceived = false
+                syncStatus = SyncProgressSnapshot.error("无法发送同步请求：${err.javaClass.simpleName}")
+                render()
+            }
+        }.isSuccess
+        if (showFeedback && dispatched) {
             mainHandler.removeCallbacks(ackTimeoutRunnable)
             mainHandler.removeCallbacks(stallTimeoutRunnable)
             activeRequestId = requestId
             syncAckReceived = false
             syncStatus = SyncProgressSnapshot.connecting(fullBackfill)
             render()
-            mainHandler.postDelayed(ackTimeoutRunnable, 3500L)
+            mainHandler.postDelayed(ackTimeoutRunnable, 6_000L)
         }
     }
 
@@ -464,7 +641,9 @@ class HealthConnectBridgeActivity : Activity() {
                         rippleColor = 0x33FFFFFF,
                         topMarginDp = 16,
                     ) {
-                        requestPermissions(ungranted.map { it.permission }.toTypedArray(), REQ_HC_PERMS)
+                        val toRequest = ungranted.map { it.permission }
+                        lastRequestedPermissions = toRequest.toSet()
+                        requestPermissions(toRequest.toTypedArray(), REQ_HC_PERMS)
                     },
                 )
             }
@@ -484,17 +663,67 @@ class HealthConnectBridgeActivity : Activity() {
                     alpha = if (isSyncing) 0.55f else 1f
                 },
             )
+        }
 
-            contentLayout.addView(sectionHeader("相关设置", "", p, topMarginDp = 22))
-            val settingsCard = cardContainer(p)
+        contentLayout.addView(sectionHeader("相关设置", "", p, topMarginDp = 22))
+        val settingsCard = cardContainer(p)
+        val launcherVisible = isLauncherIconVisible()
+        settingsCard.addView(
+            settingRow(
+                title = "显示桌面图标",
+                subtitle = if (launcherVisible) {
+                    "已在桌面显示图标，可前往系统应用详情开启后台运行与关联启动"
+                } else {
+                    "开启后在桌面显示图标，便于在 ColorOS 设置后台运行与关联启动"
+                },
+                p = p,
+                badgeText = if (launcherVisible) "已显示" else "已隐藏",
+                badgeTone = if (launcherVisible) BadgeTone.OK else BadgeTone.NEUTRAL,
+            ) {
+                toggleLauncherIcon()
+            },
+        )
+        val excludeFromRecents = HealthConnectCompanionStore.isExcludeFromRecents(this)
+        settingsCard.addView(hairlineDivider(p))
+        settingsCard.addView(
+            settingRow(
+                title = "从最近任务隐藏",
+                subtitle = if (excludeFromRecents) {
+                    "已隐藏，退出后不会出现在最近任务列表中，可避免误划清理"
+                } else {
+                    "开启后不显示在最近任务列表，避免误划清理（隐藏后无法下拉锁定）"
+                },
+                p = p,
+                badgeText = if (excludeFromRecents) "已隐藏" else "已显示",
+                badgeTone = if (excludeFromRecents) BadgeTone.OK else BadgeTone.NEUTRAL,
+            ) {
+                val next = !excludeFromRecents
+                HealthConnectCompanionStore.setExcludeFromRecents(this, next)
+                applyExcludeFromRecents(next)
+                render()
+            },
+        )
+        if (Build.VERSION.SDK_INT >= 34) {
+            val isSyncing = syncStatus?.isRunning == true
             val batteryIgnored = isIgnoringBatteryOptimizations()
+            val ipcBlocked = HealthConnectCompanionStore.lastBackgroundIpcBlockedMs(this) > 0L
+            settingsCard.addView(hairlineDivider(p))
             settingsCard.addView(
                 settingRow(
                     title = "允许后台运行",
-                    subtitle = if (batteryIgnored) "已允许忽略电池优化，点击可查看应用详情" else "直接申请忽略电池优化，便于后台自动同步",
+                    subtitle = when {
+                        ipcBlocked -> "近期后台同步被系统拦截，请点击前往应用详情开启「允许关联启动」与「允许完全后台行为」，并勿从最近任务划掉或强行停止"
+                        batteryIgnored -> "已允许忽略电池优化，点击可前往应用详情开启「允许关联启动」"
+                        !launcherVisible -> "申请忽略电池优化；若 ColorOS 未显示后台/关联启动项，请先开启上方「显示桌面图标」"
+                        else -> "直接申请忽略电池优化，便于后台自动同步"
+                    },
                     p = p,
-                    badgeText = if (batteryIgnored) "已允许" else "未允许",
-                    badgeOk = batteryIgnored,
+                    badgeText = when {
+                        ipcBlocked -> "关联启动受限"
+                        batteryIgnored -> "已允许"
+                        else -> "未允许"
+                    },
+                    badgeTone = if (batteryIgnored && !ipcBlocked) BadgeTone.OK else BadgeTone.WARN,
                 ) {
                     requestIgnoreBatteryOptimizations()
                 },
@@ -503,7 +732,7 @@ class HealthConnectBridgeActivity : Activity() {
             settingsCard.addView(
                 settingRow(
                     title = "同步历史数据",
-                    subtitle = "重新同步近 30 天 HRV、血氧、体脂秤与腕温数据",
+                    subtitle = "重新同步近 30 天 HRV、心率、血氧、距离、体脂秤与腕温数据",
                     p = p,
                 ) {
                     if (!isSyncing) requestHostSync(showFeedback = true, fullBackfill = true)
@@ -532,8 +761,8 @@ class HealthConnectBridgeActivity : Activity() {
                     }
                 },
             )
-            contentLayout.addView(settingsCard)
         }
+        contentLayout.addView(settingsCard)
     }
 
     private fun sectionHeader(title: String, trailing: String, p: Palette, topMarginDp: Int = 0): LinearLayout =
@@ -597,12 +826,14 @@ class HealthConnectBridgeActivity : Activity() {
         setOnClickListener { onClick() }
     }
 
+    private enum class BadgeTone { OK, WARN, NEUTRAL }
+
     private fun settingRow(
         title: String,
         subtitle: String,
         p: Palette,
         badgeText: String? = null,
-        badgeOk: Boolean = false,
+        badgeTone: BadgeTone = BadgeTone.NEUTRAL,
         onClick: () -> Unit,
     ): LinearLayout =
         LinearLayout(this).apply {
@@ -633,13 +864,18 @@ class HealthConnectBridgeActivity : Activity() {
             )
             addView(textCol)
             if (badgeText != null) {
+                val (fg, bg) = when (badgeTone) {
+                    BadgeTone.OK -> p.okFg to p.okBg
+                    BadgeTone.WARN -> p.warnFg to p.warnBg
+                    BadgeTone.NEUTRAL -> p.textSecondary to p.tonalBg
+                }
                 addView(
                     TextView(this@HealthConnectBridgeActivity).apply {
                         text = badgeText
-                        setTextColor(if (badgeOk) p.okFg else p.warnFg)
+                        setTextColor(fg)
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                        background = roundedRect(if (badgeOk) p.okBg else p.warnBg, dp(10).toFloat())
+                        background = roundedRect(bg, dp(10).toFloat())
                         setPadding(dp(10), dp(4), dp(10), dp(4))
                         layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
                             marginEnd = dp(8)

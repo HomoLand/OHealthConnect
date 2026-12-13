@@ -20,6 +20,7 @@ object FtmsUuids {
     val TRAINING_STATUS: UUID = sig16("2ad3")
     val FITNESS_MACHINE_CONTROL_POINT: UUID = sig16("2ad9")
     val FITNESS_MACHINE_STATUS: UUID = sig16("2ada")
+    val FTMS_EXT_NOTIFY_CHAR: UUID = UUID.fromString("8a998074-2202-4a82-9bf3-c9f3c2044955")
 
     val HRS_SERVICE: UUID = sig16("180d")
     val HR_MEASUREMENT: UUID = sig16("2a37")
@@ -52,20 +53,41 @@ object FtmsUuids {
 
     const val FTMS_GENERIC_MODEL = "FTMS_GENERIC"
     const val FTMS_GENERIC_NAME = "通用有氧器材 (FTMS)"
+    const val OPPO_TREADMILL_DEVICE_TYPE = 6
+    const val OPPO_TREADMILL_RUN_MODE = 10
+    val OPPO_TREADMILL_DEVICE_TYPES = setOf(OPPO_TREADMILL_DEVICE_TYPE, OPPO_TREADMILL_RUN_MODE)
 }
 
 enum class FtmsMachineType(
     val oppoSportMode: Int,
     val labelZh: String,
     val dataCharUuid: UUID?,
+    val advertBitMask: Int = 0,
+    val oppoFreqSeriesKey: String? = null,
 ) {
-    TREADMILL(21, "跑步机", FtmsUuids.TREADMILL_DATA),
-    CROSS_TRAINER(32, "椭圆机", FtmsUuids.CROSS_TRAINER_DATA),
-    ROWER(33, "划船机", FtmsUuids.ROWER_DATA),
-    INDOOR_BIKE(34, "动感单车", FtmsUuids.INDOOR_BIKE_DATA),
-    STEP_CLIMBER(232, "踏步机", FtmsUuids.STEP_CLIMBER_DATA),
-    STAIR_CLIMBER(232, "爬楼机", FtmsUuids.STAIR_CLIMBER_DATA),
-    UNKNOWN(21, "有氧器材", null),
+    TREADMILL(21, "跑步机", FtmsUuids.TREADMILL_DATA, advertBitMask = 0x0001),
+    CROSS_TRAINER(32, "椭圆机", FtmsUuids.CROSS_TRAINER_DATA, advertBitMask = 0x0002, oppoFreqSeriesKey = "ellipticalFreq"),
+    STEP_CLIMBER(232, "踏步机", FtmsUuids.STEP_CLIMBER_DATA, advertBitMask = 0x0004),
+    STAIR_CLIMBER(232, "爬楼机", FtmsUuids.STAIR_CLIMBER_DATA, advertBitMask = 0x0008),
+    ROWER(33, "划船机", FtmsUuids.ROWER_DATA, advertBitMask = 0x0010, oppoFreqSeriesKey = "rowingFreq"),
+    INDOOR_BIKE(34, "动感单车", FtmsUuids.INDOOR_BIKE_DATA, advertBitMask = 0x0020),
+    UNKNOWN(21, "有氧器材", null, advertBitMask = 0);
+
+    val isClimber: Boolean
+        get() = this == STAIR_CLIMBER || this == STEP_CLIMBER
+
+    val usesCadenceLabel: Boolean
+        get() = this == CROSS_TRAINER || this == INDOOR_BIKE || isClimber
+
+    companion object {
+        val dataTypes: List<FtmsMachineType> = entries.filter { it.dataCharUuid != null }
+
+        fun fromAdvertBitmap(bitmap: Int): FtmsMachineType? =
+            dataTypes.firstOrNull { (bitmap and it.advertBitMask) != 0 }
+
+        fun fromDataCharUuid(uuid: UUID): FtmsMachineType? =
+            dataTypes.firstOrNull { it.dataCharUuid == uuid }
+    }
 }
 
 enum class FtmsVendor {

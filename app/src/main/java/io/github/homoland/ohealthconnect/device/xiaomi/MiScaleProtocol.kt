@@ -41,7 +41,7 @@ internal object MiScaleProtocol {
             if (bytes.size >= 6 && bytes[0] == 1.toByte() && (MiBeaconProtocol.u16(bytes, 2) == 0 || MiBeaconProtocol.u16(bytes, 2) == 0xffff)) {
                 pending = byteArrayOf(); return emptyList()
             }
-            val size = if (v2 && bytes.size in setOf(13, 26)) 13 else 10
+            val size = if (v2) 13 else 10
             require(pending.size + bytes.size <= 2048) { "小米历史记录缓冲超限" }
             val combined = pending + bytes
             val result = mutableListOf<Reading>()

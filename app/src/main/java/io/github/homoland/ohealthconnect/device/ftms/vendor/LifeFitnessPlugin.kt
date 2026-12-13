@@ -3,14 +3,17 @@ package io.github.homoland.ohealthconnect.device.ftms.vendor
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
 import android.os.Handler
-import android.os.Looper
+import io.github.homoland.ohealthconnect.BridgeFormat
 import io.github.homoland.ohealthconnect.BridgeLog
 import io.github.homoland.ohealthconnect.device.UserProfile
 import io.github.homoland.ohealthconnect.device.ftms.FtmsUuids
 import java.security.MessageDigest
+import java.util.EnumSet
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 /** Pure byte encoder for Bluetooth SIG User Data & LFOpen2 characteristics used by Life Fitness consoles. */
@@ -73,7 +76,7 @@ object LifeFitnessUserDataCodec {
         return code.toByteArray(Charsets.UTF_8)
     }
 
-    fun toHex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
+    fun toHex(bytes: ByteArray): String = BridgeFormat.toHex(bytes)
 
     fun encodeClientMessage(code: Byte): ByteArray = byteArrayOf(code)
 
@@ -103,7 +106,8 @@ object LifeFitnessUserDataCodec {
 /** Injectable GATT transport abstraction so [LifeFitnessLoginStateMachine] runs deterministically in JVM tests. */
 interface LifeFitnessGattTransport {
     fun hasControlService(): Boolean
-    fun enableControlNotifications()
+    fun findControlNotifyUuids(): List<UUID>
+    fun enableNotificationCccd(serviceUuid: UUID, charUuid: UUID): Int
     fun requestMtu(mtu: Int): Boolean
     fun hasCharacteristic(serviceUuid: UUID, charUuid: UUID): Boolean
     fun writeCharacteristic(serviceUuid: UUID, charUuid: UUID, payload: ByteArray, writeType: Int): Int
@@ -115,17 +119,19 @@ interface LifeFitnessGattTransport {
 
 /**
  * Pure LFOpen2 login & user-data handshake state machine matching `com.lf.ble.lfopen2.workflows.LoginFlow`:
- * MTU 512 -> `CLIENT_MESSAGE(0x01)` -> console confirm `0x07` -> `fb694b91` user data + `PRESET_SUMMARY("[]")`
- * -> `CLIENT_MESSAGE(0x02)` -> console complete `0x04 0x01`.
+ * MTU 512 -> serialized 0x2902 CCCDs -> `CLIENT_MESSAGE(0x01)` -> console confirm `0x07` ->
+ * `fb694b91` user data + `PRESET_SUMMARY("[]")` -> `CLIENT_MESSAGE(0x02)` -> console complete `0x04 0x01`.
  */
 class LifeFitnessLoginStateMachine(
     private val transport: LifeFitnessGattTransport,
     private val profile: UserProfile,
     private val locale: Locale = Locale.getDefault(),
+    private val initialMtu: Int = 23,
 ) {
     enum class State {
         IDLE,
         REQUESTING_MTU,
+        ENABLING_NOTIFICATIONS,
         SENDING_LOGIN_START,
         WAITING_LOGIN_CONFIRM,
         SENDING_USER_DATA,
@@ -142,6 +148,7 @@ class LifeFitnessLoginStateMachine(
         val writeType: Int,
     )
 
+    @Volatile
     var state: State = State.IDLE
         private set
 
@@ -151,47 +158,127 @@ class LifeFitnessLoginStateMachine(
     var gotComplete: Boolean = false
         private set
 
+    var negotiatedMtu: Int = initialMtu.coerceAtLeast(23)
+        private set
+
+    enum class InFlightOp {
+        MTU,
+        DESCRIPTOR_WRITE,
+        CHAR_WRITE,
+    }
+
     private var hasControl: Boolean = false
+    private val cancelled = AtomicBoolean(false)
+
+    @Volatile
     private var pendingTimer: Any? = null
+
+    private val inFlightOps: EnumSet<InFlightOp> = EnumSet.noneOf(InFlightOp::class.java)
+    private val notifyQueue: ArrayDeque<UUID> = ArrayDeque()
+    private var expectedDescriptorUuid: UUID? = null
     private var userDataQueue: ArrayDeque<WriteOp> = ArrayDeque()
     private var expectedWriteUuid: UUID? = null
     private var currentUserOp: WriteOp? = null
 
-    fun isFinished(): Boolean = state == State.COMPLETED || state == State.CANCELLED
+    fun isFinished(): Boolean = cancelled.get() || state == State.COMPLETED || state == State.CANCELLED
+
+    fun hasInFlightGattOp(): Boolean = synchronized(inFlightOps) { inFlightOps.isNotEmpty() }
+
+    fun onSettlingGattCallback(
+        isMtu: Boolean = false,
+        isWrite: Boolean = false,
+        isDescriptorWrite: Boolean = false,
+    ) {
+        synchronized(inFlightOps) {
+            if (isMtu) inFlightOps.remove(InFlightOp.MTU)
+            if (isWrite) inFlightOps.remove(InFlightOp.CHAR_WRITE)
+            if (isDescriptorWrite) inFlightOps.remove(InFlightOp.DESCRIPTOR_WRITE)
+        }
+    }
+
+    fun requestCancel() {
+        cancelled.set(true)
+    }
 
     fun start() {
-        if (state != State.IDLE) return
+        if (cancelled.get() || state != State.IDLE) return
         hasControl = transport.hasControlService()
         userDataQueue = buildUserDataQueue(profile, includePresetSummary = hasControl)
-        if (!hasControl) {
-            beginUserDataStage()
-            return
-        }
-        transport.enableControlNotifications()
-        state = State.REQUESTING_MTU
-        armTimeout(MTU_TIMEOUT_MS) {
-            if (state == State.REQUESTING_MTU) {
-                beginLoginStart()
+        val afterMtu = {
+            if (!cancelled.get()) {
+                if (hasControl) {
+                    beginEnablingNotifications()
+                } else {
+                    beginUserDataStage()
+                }
             }
         }
-        if (!transport.requestMtu(TARGET_MTU)) {
+        if (negotiatedMtu > 23) {
+            transport.log("ftms life-fitness reusing cached mtu=$negotiatedMtu")
+            afterMtu()
+            return
+        }
+        beginMtuRequest(attempt = 0, afterMtu = afterMtu)
+    }
+
+    private fun beginMtuRequest(attempt: Int, afterMtu: () -> Unit) {
+        if (isFinished()) return
+        state = State.REQUESTING_MTU
+        armTimeout(MTU_TIMEOUT_MS) {
+            if (!cancelled.get() && state == State.REQUESTING_MTU) {
+                afterMtu()
+            }
+        }
+        if (transport.requestMtu(TARGET_MTU)) {
+            synchronized(inFlightOps) { inFlightOps.add(InFlightOp.MTU) }
+        } else {
             cancelTimer()
-            armTimeout(SHORT_STEP_MS) {
-                if (state == State.REQUESTING_MTU) {
-                    beginLoginStart()
+            if (attempt < MAX_MTU_RETRIES) {
+                transport.log("ftms life-fitness requestMtu=false attempt=$attempt; retrying")
+                armTimeout(MTU_RETRY_DELAY_MS) {
+                    if (!cancelled.get() && state == State.REQUESTING_MTU) {
+                        beginMtuRequest(attempt + 1, afterMtu)
+                    }
+                }
+            } else {
+                armTimeout(SHORT_STEP_MS) {
+                    if (!cancelled.get() && state == State.REQUESTING_MTU) {
+                        afterMtu()
+                    }
                 }
             }
         }
     }
 
     fun onMtuChanged(mtu: Int, status: Int) {
-        if (state != State.REQUESTING_MTU) return
+        synchronized(inFlightOps) { inFlightOps.remove(InFlightOp.MTU) }
+        if (mtu > 23 && status == 0) {
+            negotiatedMtu = mtu
+        }
+        if (cancelled.get() || state != State.REQUESTING_MTU) return
         cancelTimer()
         transport.log("ftms life-fitness mtu=$mtu status=$status")
-        beginLoginStart()
+        if (hasControl) {
+            beginEnablingNotifications()
+        } else {
+            beginUserDataStage()
+        }
+    }
+
+    fun onDescriptorWrite(charUuid: UUID?, status: Int) {
+        synchronized(inFlightOps) { inFlightOps.remove(InFlightOp.DESCRIPTOR_WRITE) }
+        if (cancelled.get() || state != State.ENABLING_NOTIFICATIONS) return
+        if (expectedDescriptorUuid != null && charUuid != null && charUuid != expectedDescriptorUuid) return
+        cancelTimer()
+        if (status != 0) {
+            transport.log("ftms life-fitness cccd write uuid=${expectedDescriptorUuid?.toString()?.take(8)} status=$status")
+        }
+        expectedDescriptorUuid = null
+        sendNextNotificationCccd()
     }
 
     fun onCharacteristicWrite(charUuid: UUID?, status: Int) {
+        synchronized(inFlightOps) { inFlightOps.remove(InFlightOp.CHAR_WRITE) }
         if (isFinished()) return
         when (state) {
             State.SENDING_LOGIN_START -> {
@@ -206,6 +293,9 @@ class LifeFitnessLoginStateMachine(
             State.SENDING_USER_DATA -> {
                 if (expectedWriteUuid != null && charUuid != null && charUuid != expectedWriteUuid) return
                 cancelTimer()
+                if (status != 0) {
+                    transport.log("ftms life-fitness user-data write uuid=${expectedWriteUuid?.toString()?.take(8)} status=$status")
+                }
                 expectedWriteUuid = null
                 currentUserOp = null
                 sendNextUserData()
@@ -247,18 +337,99 @@ class LifeFitnessLoginStateMachine(
                     finish()
                 }
             } else if (value[1] == 0x00.toByte()) {
-                transport.log("ftms life-fitness login rejected by console (0400)")
+                transport.log("ftms life-fitness login rejected by console (0400) at state=$state")
+                if (state == State.SENDING_LOGIN_START ||
+                    state == State.WAITING_LOGIN_CONFIRM ||
+                    state == State.SENDING_USER_DATA ||
+                    state == State.SENDING_DATA_COMPLETE ||
+                    state == State.WAITING_LOGIN_COMPLETE
+                ) {
+                    cancelTimer()
+                    finish()
+                }
             }
         }
     }
 
     fun cancel() {
-        if (isFinished()) return
+        cancelled.set(true)
+        if (state == State.COMPLETED || state == State.CANCELLED) {
+            cancelTimer()
+            return
+        }
         cancelTimer()
         state = State.CANCELLED
     }
 
+    private fun retryLimitForCode(rc: Int): Int =
+        if (rc == BUSY_STATUS_CODE) MAX_BUSY_RETRIES else MAX_WRITE_RETRIES
+
+    private fun retryDelayForCode(rc: Int): Long =
+        if (rc == BUSY_STATUS_CODE) BUSY_RETRY_DELAY_MS else RETRY_FALLBACK_MS
+
+    private fun isRequiredControlCccd(charUuid: UUID): Boolean =
+        charUuid == FtmsUuids.LF_CONSOLE_NOTIFICATION || charUuid == FtmsUuids.LF_CURRENT_STATE
+
+    private fun beginEnablingNotifications() {
+        if (isFinished()) return
+        notifyQueue.clear()
+        expectedDescriptorUuid = null
+        notifyQueue.addAll(transport.findControlNotifyUuids())
+        if (notifyQueue.isEmpty()) {
+            beginLoginStart()
+            return
+        }
+        state = State.ENABLING_NOTIFICATIONS
+        sendNextNotificationCccd()
+    }
+
+    private fun sendNextNotificationCccd() {
+        if (isFinished() || state != State.ENABLING_NOTIFICATIONS) return
+        if (notifyQueue.isEmpty()) {
+            expectedDescriptorUuid = null
+            beginLoginStart()
+            return
+        }
+        val uuid = notifyQueue.removeFirst()
+        dispatchNotificationCccd(uuid, attempt = 0)
+    }
+
+    private fun dispatchNotificationCccd(charUuid: UUID, attempt: Int) {
+        if (isFinished() || state != State.ENABLING_NOTIFICATIONS) return
+        expectedDescriptorUuid = charUuid
+        armTimeout(CCCD_WRITE_TIMEOUT_MS) {
+            if (!cancelled.get() && state == State.ENABLING_NOTIFICATIONS && expectedDescriptorUuid == charUuid) {
+                transport.log("ftms life-fitness cccd timeout uuid=${charUuid.toString().take(8)}")
+                expectedDescriptorUuid = null
+                sendNextNotificationCccd()
+            }
+        }
+        val rc = transport.enableNotificationCccd(FtmsUuids.LIFE_FITNESS_CONTROL_SERVICE, charUuid)
+        if (rc == 0) {
+            synchronized(inFlightOps) { inFlightOps.add(InFlightOp.DESCRIPTOR_WRITE) }
+        } else {
+            transport.log("ftms life-fitness cccd dispatch uuid=${charUuid.toString().take(8)} rc=$rc attempt=$attempt")
+            cancelTimer()
+            val maxRetries = retryLimitForCode(rc)
+            val delayMs = retryDelayForCode(rc)
+            armTimeout(delayMs) {
+                if (!cancelled.get() && state == State.ENABLING_NOTIFICATIONS && expectedDescriptorUuid == charUuid) {
+                    if (attempt < maxRetries) {
+                        dispatchNotificationCccd(charUuid, attempt + 1)
+                    } else {
+                        if (isRequiredControlCccd(charUuid)) {
+                            transport.log("ftms life-fitness required control cccd exhausted uuid=${charUuid.toString().take(8)} rc=$rc")
+                        }
+                        expectedDescriptorUuid = null
+                        sendNextNotificationCccd()
+                    }
+                }
+            }
+        }
+    }
+
     private fun beginLoginStart(attempt: Int = 0) {
+        if (isFinished()) return
         state = State.SENDING_LOGIN_START
         if (!transport.hasControlService() ||
             !transport.hasCharacteristic(FtmsUuids.LIFE_FITNESS_CONTROL_SERVICE, FtmsUuids.LF_CLIENT_MESSAGE)
@@ -268,7 +439,7 @@ class LifeFitnessLoginStateMachine(
         }
         val payload = LifeFitnessUserDataCodec.encodeClientMessage(LifeFitnessUserDataCodec.CLIENT_MSG_START_LOGIN)
         armTimeout(CONTROL_WRITE_TIMEOUT_MS) {
-            if (state == State.SENDING_LOGIN_START) {
+            if (!cancelled.get() && state == State.SENDING_LOGIN_START) {
                 enterWaitingConfirm()
             }
         }
@@ -278,12 +449,16 @@ class LifeFitnessLoginStateMachine(
             payload,
             WRITE_TYPE_DEFAULT,
         )
-        if (rc != 0) {
+        if (rc == 0) {
+            synchronized(inFlightOps) { inFlightOps.add(InFlightOp.CHAR_WRITE) }
+        } else {
             transport.log("ftms life-fitness login-start dispatch rc=$rc attempt=$attempt")
             cancelTimer()
-            armTimeout(RETRY_FALLBACK_MS) {
-                if (state == State.SENDING_LOGIN_START) {
-                    if (attempt < MAX_WRITE_RETRIES) {
+            val maxRetries = retryLimitForCode(rc)
+            val delayMs = retryDelayForCode(rc)
+            armTimeout(delayMs) {
+                if (!cancelled.get() && state == State.SENDING_LOGIN_START) {
+                    if (attempt < maxRetries) {
                         beginLoginStart(attempt + 1)
                     } else {
                         enterWaitingConfirm()
@@ -294,13 +469,14 @@ class LifeFitnessLoginStateMachine(
     }
 
     private fun enterWaitingConfirm() {
+        if (isFinished()) return
         if (gotConfirm) {
             beginUserDataStage()
             return
         }
         state = State.WAITING_LOGIN_CONFIRM
         armTimeout(NOTIFY_TIMEOUT_MS) {
-            if (state == State.WAITING_LOGIN_CONFIRM) {
+            if (!cancelled.get() && state == State.WAITING_LOGIN_CONFIRM) {
                 transport.log("ftms life-fitness login-confirm timeout; continuing")
                 beginUserDataStage()
             }
@@ -308,11 +484,13 @@ class LifeFitnessLoginStateMachine(
     }
 
     private fun beginUserDataStage() {
+        if (isFinished()) return
         state = State.SENDING_USER_DATA
         sendNextUserData()
     }
 
     private fun sendNextUserData() {
+        if (isFinished() || state != State.SENDING_USER_DATA) return
         while (userDataQueue.isNotEmpty()) {
             val op = userDataQueue.removeFirst()
             if (!transport.hasCharacteristic(op.serviceUuid, op.charUuid)) continue
@@ -327,22 +505,33 @@ class LifeFitnessLoginStateMachine(
     }
 
     private fun dispatchUserDataOp(op: WriteOp, attempt: Int) {
+        if (isFinished() || state != State.SENDING_USER_DATA) return
         currentUserOp = op
         expectedWriteUuid = op.charUuid
+        val maxAttrPayload = (negotiatedMtu - 3).coerceAtLeast(20)
+        val safeWriteType = if (op.writeType == WRITE_TYPE_NO_RESPONSE && op.payload.size > maxAttrPayload) {
+            WRITE_TYPE_DEFAULT
+        } else {
+            op.writeType
+        }
         armTimeout(USER_DATA_WRITE_TIMEOUT_MS) {
-            if (state == State.SENDING_USER_DATA && currentUserOp === op) {
+            if (!cancelled.get() && state == State.SENDING_USER_DATA && currentUserOp === op) {
                 expectedWriteUuid = null
                 currentUserOp = null
                 sendNextUserData()
             }
         }
-        val rc = transport.writeCharacteristic(op.serviceUuid, op.charUuid, op.payload, op.writeType)
-        if (rc != 0) {
+        val rc = transport.writeCharacteristic(op.serviceUuid, op.charUuid, op.payload, safeWriteType)
+        if (rc == 0) {
+            synchronized(inFlightOps) { inFlightOps.add(InFlightOp.CHAR_WRITE) }
+        } else {
             transport.log("ftms life-fitness user-data dispatch uuid=${op.charUuid.toString().take(8)} rc=$rc attempt=$attempt")
             cancelTimer()
-            armTimeout(RETRY_FALLBACK_MS) {
-                if (state == State.SENDING_USER_DATA && currentUserOp === op) {
-                    if (attempt < MAX_WRITE_RETRIES) {
+            val maxRetries = retryLimitForCode(rc)
+            val delayMs = retryDelayForCode(rc)
+            armTimeout(delayMs) {
+                if (!cancelled.get() && state == State.SENDING_USER_DATA && currentUserOp === op) {
+                    if (attempt < maxRetries) {
                         dispatchUserDataOp(op, attempt + 1)
                     } else {
                         expectedWriteUuid = null
@@ -355,6 +544,7 @@ class LifeFitnessLoginStateMachine(
     }
 
     private fun beginDataComplete(attempt: Int = 0) {
+        if (isFinished()) return
         state = State.SENDING_DATA_COMPLETE
         if (!transport.hasCharacteristic(FtmsUuids.LIFE_FITNESS_CONTROL_SERVICE, FtmsUuids.LF_CLIENT_MESSAGE)) {
             finish()
@@ -362,7 +552,7 @@ class LifeFitnessLoginStateMachine(
         }
         val payload = LifeFitnessUserDataCodec.encodeClientMessage(LifeFitnessUserDataCodec.CLIENT_MSG_DATA_COMPLETE)
         armTimeout(CONTROL_WRITE_TIMEOUT_MS) {
-            if (state == State.SENDING_DATA_COMPLETE) {
+            if (!cancelled.get() && state == State.SENDING_DATA_COMPLETE) {
                 enterWaitingComplete()
             }
         }
@@ -372,12 +562,16 @@ class LifeFitnessLoginStateMachine(
             payload,
             WRITE_TYPE_DEFAULT,
         )
-        if (rc != 0) {
+        if (rc == 0) {
+            synchronized(inFlightOps) { inFlightOps.add(InFlightOp.CHAR_WRITE) }
+        } else {
             transport.log("ftms life-fitness data-complete dispatch rc=$rc attempt=$attempt")
             cancelTimer()
-            armTimeout(RETRY_FALLBACK_MS) {
-                if (state == State.SENDING_DATA_COMPLETE) {
-                    if (attempt < MAX_WRITE_RETRIES) {
+            val maxRetries = retryLimitForCode(rc)
+            val delayMs = retryDelayForCode(rc)
+            armTimeout(delayMs) {
+                if (!cancelled.get() && state == State.SENDING_DATA_COMPLETE) {
+                    if (attempt < maxRetries) {
                         beginDataComplete(attempt + 1)
                     } else {
                         enterWaitingComplete()
@@ -388,13 +582,14 @@ class LifeFitnessLoginStateMachine(
     }
 
     private fun enterWaitingComplete() {
+        if (isFinished()) return
         if (gotComplete) {
             finish()
             return
         }
         state = State.WAITING_LOGIN_COMPLETE
         armTimeout(NOTIFY_TIMEOUT_MS) {
-            if (state == State.WAITING_LOGIN_COMPLETE) {
+            if (!cancelled.get() && state == State.WAITING_LOGIN_COMPLETE) {
                 transport.log("ftms life-fitness login-complete timeout; subscribing FTMS")
                 finish()
             }
@@ -405,20 +600,27 @@ class LifeFitnessLoginStateMachine(
         if (isFinished()) return
         cancelTimer()
         state = State.COMPLETED
+        if (cancelled.get()) return
         transport.log("ftms life-fitness handshake finished (confirm=$gotConfirm complete=$gotComplete)")
         transport.notifyComplete()
     }
 
     private fun armTimeout(delayMs: Long, action: () -> Unit) {
         cancelTimer()
+        if (isFinished()) return
         lateinit var token: Any
         token = transport.scheduleTimeout(delayMs) {
             if (pendingTimer === token) {
                 pendingTimer = null
             }
-            action()
+            if (!cancelled.get()) {
+                action()
+            }
         }
         pendingTimer = token
+        if (cancelled.get()) {
+            cancelTimer()
+        }
     }
 
     private fun cancelTimer() {
@@ -433,61 +635,61 @@ class LifeFitnessLoginStateMachine(
             FtmsUuids.LIFE_FITNESS_SERVICE,
             FtmsUuids.USER_FIRST_NAME,
             LifeFitnessUserDataCodec.encodeText(LifeFitnessUserDataCodec.DEFAULT_FIRST_NAME),
-            WRITE_TYPE_NO_RESPONSE,
+            WRITE_TYPE_DEFAULT,
         )
         queue += WriteOp(
             FtmsUuids.LIFE_FITNESS_SERVICE,
             FtmsUuids.USER_LAST_NAME,
             LifeFitnessUserDataCodec.encodeText(LifeFitnessUserDataCodec.DEFAULT_LAST_NAME),
-            WRITE_TYPE_NO_RESPONSE,
+            WRITE_TYPE_DEFAULT,
         )
         queue += WriteOp(
             FtmsUuids.LIFE_FITNESS_SERVICE,
             FtmsUuids.USER_EMAIL,
             LifeFitnessUserDataCodec.encodeText(LifeFitnessUserDataCodec.DEFAULT_EMAIL),
-            WRITE_TYPE_NO_RESPONSE,
+            WRITE_TYPE_DEFAULT,
         )
         queue += WriteOp(
             FtmsUuids.LIFE_FITNESS_SERVICE,
             FtmsUuids.USER_AGE,
             LifeFitnessUserDataCodec.encodeAge(profile.age),
-            WRITE_TYPE_NO_RESPONSE,
+            WRITE_TYPE_DEFAULT,
         )
         queue += WriteOp(
             FtmsUuids.LIFE_FITNESS_SERVICE,
             FtmsUuids.USER_GENDER,
             LifeFitnessUserDataCodec.encodeGender(profile.male),
-            WRITE_TYPE_NO_RESPONSE,
+            WRITE_TYPE_DEFAULT,
         )
         queue += WriteOp(
             FtmsUuids.LIFE_FITNESS_SERVICE,
             FtmsUuids.USER_LANGUAGE,
             LifeFitnessUserDataCodec.encodeLanguage(locale),
-            WRITE_TYPE_NO_RESPONSE,
+            WRITE_TYPE_DEFAULT,
         )
         queue += WriteOp(
             FtmsUuids.LIFE_FITNESS_SERVICE,
             FtmsUuids.USER_HMAC,
             LifeFitnessUserDataCodec.encodeText(LifeFitnessUserDataCodec.DEFAULT_HMAC_TOKEN),
-            WRITE_TYPE_NO_RESPONSE,
+            WRITE_TYPE_DEFAULT,
         )
         queue += WriteOp(
             FtmsUuids.LIFE_FITNESS_SERVICE,
             FtmsUuids.USER_MEASUREMENT_UNIT,
             LifeFitnessUserDataCodec.encodeUnitMetric(),
-            WRITE_TYPE_NO_RESPONSE,
+            WRITE_TYPE_DEFAULT,
         )
         queue += WriteOp(
             FtmsUuids.LIFE_FITNESS_SERVICE,
             FtmsUuids.USER_WEIGHT,
             LifeFitnessUserDataCodec.encodeWeight(profile.targetKg),
-            WRITE_TYPE_NO_RESPONSE,
+            WRITE_TYPE_DEFAULT,
         )
         queue += WriteOp(
             FtmsUuids.LIFE_FITNESS_SERVICE,
             FtmsUuids.USER_HEIGHT,
             LifeFitnessUserDataCodec.encodeHeight(profile.heightCm),
-            WRITE_TYPE_NO_RESPONSE,
+            WRITE_TYPE_DEFAULT,
         )
         if (includePresetSummary) {
             queue += WriteOp(
@@ -503,144 +705,181 @@ class LifeFitnessLoginStateMachine(
     companion object {
         const val WRITE_TYPE_NO_RESPONSE = 1
         const val WRITE_TYPE_DEFAULT = 2
+        const val BUSY_STATUS_CODE = 201
         const val TARGET_MTU = 512
-        const val MTU_TIMEOUT_MS = 800L
-        const val CONTROL_WRITE_TIMEOUT_MS = 600L
-        const val USER_DATA_WRITE_TIMEOUT_MS = 400L
+        const val MTU_TIMEOUT_MS = 2000L
+        const val CCCD_WRITE_TIMEOUT_MS = 1000L
+        const val CONTROL_WRITE_TIMEOUT_MS = 1500L
+        const val USER_DATA_WRITE_TIMEOUT_MS = 1200L
         const val NOTIFY_TIMEOUT_MS = 2500L
         const val SHORT_STEP_MS = 50L
+        const val MTU_RETRY_DELAY_MS = 150L
+        const val MAX_MTU_RETRIES = 2
         const val RETRY_FALLBACK_MS = 100L
         const val MAX_WRITE_RETRIES = 2
+        const val BUSY_RETRY_DELAY_MS = 150L
+        const val MAX_BUSY_RETRIES = 12
     }
 }
 
-/** Coordinates LFOpen2 console login & User Data sync for Life Fitness consoles (`fb694b90` / `fb694b91`). */
+/** Provides LFOpen2 console login & User Data sync for Life Fitness consoles (`fb694b90` / `fb694b91`). */
 @SuppressLint("MissingPermission")
-object LifeFitnessPlugin : FtmsVendorPlugin {
+object LifeFitnessPlugin : FtmsGattHandshakeProvider {
     private val DEFAULT_PROFILE = UserProfile(age = 30, male = true, targetKg = 70.0, heightCm = 175.0)
-    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
 
-    @Volatile
-    private var activeGatt: BluetoothGatt? = null
-
-    @Volatile
-    private var activeMachine: LifeFitnessLoginStateMachine? = null
+    override val name: String = "life-fitness"
 
     override fun matches(gatt: BluetoothGatt): Boolean =
         gatt.getService(FtmsUuids.LIFE_FITNESS_CONTROL_SERVICE) != null ||
             gatt.getService(FtmsUuids.LIFE_FITNESS_SERVICE) != null
 
-    override fun onConnected(gatt: BluetoothGatt, profile: UserProfile?) {
-        startHandshake(gatt, profile) {}
-    }
+    override fun needsUserProfile(): Boolean = true
 
-    fun startHandshake(
+    private val CONTROL_NOTIFY_ORDER = listOf(
+        FtmsUuids.LF_CONSOLE_NOTIFICATION,
+        FtmsUuids.LF_CURRENT_STATE,
+        FtmsUuids.LF_WORKOUT_SUMMARY,
+        FtmsUuids.LF_CLIENT_MESSAGE,
+    )
+
+    private val OWNED_WRITE_UUIDS = setOf(
+        FtmsUuids.LF_CLIENT_MESSAGE,
+        FtmsUuids.LF_PRESET_SUMMARY,
+        FtmsUuids.USER_FIRST_NAME,
+        FtmsUuids.USER_LAST_NAME,
+        FtmsUuids.USER_EMAIL,
+        FtmsUuids.USER_AGE,
+        FtmsUuids.USER_GENDER,
+        FtmsUuids.USER_LANGUAGE,
+        FtmsUuids.USER_HMAC,
+        FtmsUuids.USER_MEASUREMENT_UNIT,
+        FtmsUuids.USER_WEIGHT,
+        FtmsUuids.USER_HEIGHT,
+    )
+
+    private val OWNED_DESCRIPTOR_WRITE_UUIDS = CONTROL_NOTIFY_ORDER.toSet()
+
+    override fun createSession(
         gatt: BluetoothGatt,
+        handler: Handler,
         profile: UserProfile?,
+        isGattAlive: () -> Boolean,
+        initialMtu: Int,
         onComplete: () -> Unit,
-    ) {
-        if (!matches(gatt)) {
-            onComplete()
-            return
-        }
+    ): FtmsGattHandshakeSession {
         val effectiveProfile = profile ?: DEFAULT_PROFILE
-        runOnMain {
-            activeMachine?.cancel()
-            activeGatt = gatt
-            val transport = AndroidGattTransport(gatt, mainHandler) {
-                if (activeGatt === gatt) {
-                    activeMachine = null
-                    activeGatt = null
-                }
-                onComplete()
-            }
-            val machine = LifeFitnessLoginStateMachine(transport, effectiveProfile)
-            activeMachine = machine
-            BridgeLog.i("ftms life-fitness handshake started")
-            machine.start()
-        }
-    }
+        val transport = AndroidGattTransport(gatt, handler, isGattAlive, onComplete)
+        val machine = LifeFitnessLoginStateMachine(transport, effectiveProfile, initialMtu = initialMtu)
+        return object : FtmsGattHandshakeSession {
+            override val handlesWrite: Boolean = true
+            override val handlesDescriptorWrite: Boolean = true
 
-    fun onMtuChanged(gatt: BluetoothGatt?, mtu: Int, status: Int): Boolean {
-        val machine = activeMachine ?: return false
-        if (gatt == null || gatt !== activeGatt || machine.isFinished()) return false
-        runOnMain {
-            if (activeGatt === gatt && activeMachine === machine) {
+            override fun ownsWriteUuid(charUuid: UUID?): Boolean = charUuid in OWNED_WRITE_UUIDS
+            override fun ownsDescriptorWriteUuid(charUuid: UUID?): Boolean = charUuid in OWNED_DESCRIPTOR_WRITE_UUIDS
+
+            override fun start() {
+                BridgeLog.i("ftms life-fitness handshake started")
+                machine.start()
+            }
+
+            override fun onMtuChanged(mtu: Int, status: Int): Boolean {
                 machine.onMtuChanged(mtu, status)
+                return true
             }
-        }
-        return true
-    }
 
-    fun onCharacteristicWrite(gatt: BluetoothGatt?, charUuid: UUID?, status: Int): Boolean {
-        val machine = activeMachine ?: return false
-        if (gatt == null || gatt !== activeGatt || machine.isFinished()) return false
-        runOnMain {
-            if (activeGatt === gatt && activeMachine === machine) {
+            override fun onCharacteristicWrite(charUuid: UUID?, status: Int): Boolean {
                 machine.onCharacteristicWrite(charUuid, status)
+                return true
             }
-        }
-        return true
-    }
 
-    fun onCharacteristicChanged(gatt: BluetoothGatt?, charUuid: UUID?, value: ByteArray?) {
-        val machine = activeMachine ?: return
-        if (gatt == null || charUuid == null || value == null || gatt !== activeGatt || machine.isFinished()) {
-            return
-        }
-        val copy = value.clone()
-        runOnMain {
-            if (activeGatt === gatt && activeMachine === machine) {
-                machine.onCharacteristicChanged(charUuid, copy)
+            override fun onDescriptorWrite(charUuid: UUID?, status: Int): Boolean {
+                machine.onDescriptorWrite(charUuid, status)
+                return true
             }
-        }
-    }
 
-    fun cancel(gatt: BluetoothGatt? = null) {
-        runOnMain {
-            if (gatt == null || gatt === activeGatt) {
-                activeMachine?.cancel()
-                activeMachine = null
-                activeGatt = null
+            override fun onCharacteristicChanged(charUuid: UUID, value: ByteArray) {
+                machine.onCharacteristicChanged(charUuid, value)
             }
-        }
-    }
 
-    private fun runOnMain(block: () -> Unit) {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            block()
-        } else {
-            mainHandler.post(block)
+            override fun requestCancel() {
+                transport.markCancelled()
+                machine.requestCancel()
+            }
+
+            override fun hasInFlightGattOp(): Boolean = machine.hasInFlightGattOp()
+
+            override fun onSettlingGattCallback(
+                isMtu: Boolean,
+                isRead: Boolean,
+                isWrite: Boolean,
+                isDescriptorWrite: Boolean,
+            ) {
+                machine.onSettlingGattCallback(
+                    isMtu = isMtu,
+                    isWrite = isWrite,
+                    isDescriptorWrite = isDescriptorWrite,
+                )
+            }
+
+            override fun cancel() {
+                transport.markCancelled()
+                machine.cancel()
+            }
+
+            override fun isFinished(): Boolean = machine.isFinished()
         }
     }
 
     private class AndroidGattTransport(
         private val gatt: BluetoothGatt,
         private val handler: Handler,
+        private val isGattAlive: () -> Boolean,
         private val onDone: () -> Unit,
     ) : LifeFitnessGattTransport {
-        override fun hasControlService(): Boolean =
-            gatt.getService(FtmsUuids.LIFE_FITNESS_CONTROL_SERVICE) != null
+        @Volatile
+        private var cancelled = false
 
-        override fun enableControlNotifications() {
-            val service = gatt.getService(FtmsUuids.LIFE_FITNESS_CONTROL_SERVICE) ?: return
-            val notifyUuids = listOf(
-                FtmsUuids.LF_CURRENT_STATE,
-                FtmsUuids.LF_WORKOUT_SUMMARY,
-                FtmsUuids.LF_CLIENT_MESSAGE,
-                FtmsUuids.LF_CONSOLE_NOTIFICATION,
-            )
-            for (uuid in notifyUuids) {
-                val char = service.getCharacteristic(uuid) ?: continue
-                runCatching { gatt.setCharacteristicNotification(char, true) }
+        fun markCancelled() {
+            cancelled = true
+        }
+
+        override fun hasControlService(): Boolean =
+            !cancelled && gatt.getService(FtmsUuids.LIFE_FITNESS_CONTROL_SERVICE) != null
+
+        override fun findControlNotifyUuids(): List<UUID> {
+            val service = gatt.getService(FtmsUuids.LIFE_FITNESS_CONTROL_SERVICE) ?: return emptyList()
+            return CONTROL_NOTIFY_ORDER.filter { uuid ->
+                val char = service.getCharacteristic(uuid) ?: return@filter false
+                val supportsNotify = (char.properties and
+                    (BluetoothGattCharacteristic.PROPERTY_NOTIFY or BluetoothGattCharacteristic.PROPERTY_INDICATE)) != 0
+                supportsNotify && char.getDescriptor(FtmsUuids.CCCD) != null
             }
         }
 
-        override fun requestMtu(mtu: Int): Boolean =
-            runCatching { gatt.requestMtu(mtu) }.getOrDefault(false)
+        override fun enableNotificationCccd(serviceUuid: UUID, charUuid: UUID): Int {
+            if (cancelled || !isGattAlive()) return -2
+            val char = gatt.getService(serviceUuid)?.getCharacteristic(charUuid) ?: return -1
+            val cccd = char.getDescriptor(FtmsUuids.CCCD) ?: return -1
+            val value = if ((char.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0) {
+                BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            } else {
+                BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+            }
+            return runCatching {
+                if (!gatt.setCharacteristicNotification(char, true)) return@runCatching -1
+                gatt.writeDescriptor(cccd, value)
+            }.onFailure { err ->
+                BridgeLog.i("ftms life-fitness cccd write failed: ${err.javaClass.simpleName}")
+            }.getOrDefault(-1)
+        }
+
+        override fun requestMtu(mtu: Int): Boolean {
+            if (cancelled || !isGattAlive()) return false
+            return runCatching { gatt.requestMtu(mtu) }.getOrDefault(false)
+        }
 
         override fun hasCharacteristic(serviceUuid: UUID, charUuid: UUID): Boolean =
-            gatt.getService(serviceUuid)?.getCharacteristic(charUuid) != null
+            !cancelled && gatt.getService(serviceUuid)?.getCharacteristic(charUuid) != null
 
         override fun writeCharacteristic(
             serviceUuid: UUID,
@@ -648,17 +887,25 @@ object LifeFitnessPlugin : FtmsVendorPlugin {
             payload: ByteArray,
             writeType: Int,
         ): Int {
+            if (cancelled || !isGattAlive()) return -2
             val char = gatt.getService(serviceUuid)?.getCharacteristic(charUuid) ?: return -1
             val effectiveType = when {
+                writeType == BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT &&
+                    (char.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0 ->
+                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                 writeType == BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE &&
                     (char.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0 ->
                     BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
                 (char.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0 ->
                     BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                (char.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0 ->
+                    BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
                 else -> writeType
             }
             return runCatching {
                 gatt.writeCharacteristic(char, payload, effectiveType)
+            }.onFailure { err ->
+                BridgeLog.i("ftms life-fitness char write failed: ${err.javaClass.simpleName}")
             }.getOrDefault(-1)
         }
 

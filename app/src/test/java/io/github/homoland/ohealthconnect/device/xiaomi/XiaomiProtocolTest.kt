@@ -191,4 +191,21 @@ class XiaomiProtocolTest {
         assertEquals(74, rec.heartRateBpm)
     }
 
+    @Test fun v2HistoryDecodesThirtyNineByteThreeRecordPacketAndMalformedHugeVarintDoesNotOverflow() {
+        val single = MiHomeSessionCodec.hex("0022ea070a090c1e00f401b036")
+        val threeRecords = single + single + single
+        val history = MiScaleProtocol.History(true)
+        val parsed = history.feed(threeRecords, 0L)
+        assertEquals(3, parsed.size)
+        parsed.forEach {
+            assertTrue(it.stable)
+            assertEquals(70.0, it.record.weightKg, 0.0001)
+            assertEquals(500, it.record.resistanceOhm)
+        }
+
+        // Field 10 wireType 2 (tag 0x52), varint length = 0x7FFFFFFF (FF FF FF FF 07) + 2 trailing bytes
+        val malformed = byteArrayOf(0x52, 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0x07, 0x01, 0x02)
+        assertNull(EcoProtoCodec.decodeHistoryEvent(malformed))
+        assertNull(EcoProtoCodec.decodeHistoryRecord(malformed))
+    }
 }

@@ -79,8 +79,8 @@ class FtmsRealCaptureReplayTest {
         for (sec in 1..300) {
             val nowMs = baseMs + sec * 1000L
             // Simulate pause during sec 121..130 via 0x2ADA pause/resume
-            if (sec == 121) agg.onStatusPaused(true)
-            if (sec == 131) agg.onStatusPaused(false)
+            if (sec == 121) agg.onStatusPaused(true, nowMs)
+            if (sec == 131) agg.onStatusPaused(false, nowMs)
 
             val paused = sec in 121..130
             val speedKmhX100 = if (paused) 0 else 900 // 9.00 km/h (2.5 m/s)
@@ -233,5 +233,111 @@ class FtmsRealCaptureReplayTest {
             0x90.toByte(), 0x01, 0x05,
             (elapsedSec and 0xFF).toByte(), ((elapsedSec ushr 8) and 0xFF).toByte(),
         )
+    }
+
+    @Test
+    fun replayLifeFitnessCapturedGattHandshake_matchesExactTenCharOrderAndAggregatorPauseReconnect() {
+        val capturedWriteOrder = mutableListOf<java.util.UUID>()
+        var completed = 0
+        val tenUserDataChars = listOf(
+            FtmsUuids.USER_FIRST_NAME,
+            FtmsUuids.USER_LAST_NAME,
+            FtmsUuids.USER_EMAIL,
+            FtmsUuids.USER_AGE,
+            FtmsUuids.USER_GENDER,
+            FtmsUuids.USER_LANGUAGE,
+            FtmsUuids.USER_HMAC,
+            FtmsUuids.USER_MEASUREMENT_UNIT,
+            FtmsUuids.USER_WEIGHT,
+            FtmsUuids.USER_HEIGHT,
+        )
+        val presentChars = tenUserDataChars.toSet() + FtmsUuids.LF_PRESET_SUMMARY + FtmsUuids.LF_CLIENT_MESSAGE
+        val capturedNotifyCccds = mutableListOf<java.util.UUID>()
+        val transport = object : io.github.homoland.ohealthconnect.device.ftms.vendor.LifeFitnessGattTransport {
+            override fun hasControlService(): Boolean = true
+            override fun findControlNotifyUuids(): List<java.util.UUID> = listOf(
+                FtmsUuids.LF_CONSOLE_NOTIFICATION,
+                FtmsUuids.LF_CURRENT_STATE,
+            )
+            override fun enableNotificationCccd(serviceUuid: java.util.UUID, charUuid: java.util.UUID): Int {
+                capturedNotifyCccds += charUuid
+                return 0
+            }
+            override fun requestMtu(mtu: Int): Boolean = mtu == 512
+            override fun hasCharacteristic(serviceUuid: java.util.UUID, charUuid: java.util.UUID): Boolean = charUuid in presentChars
+            override fun writeCharacteristic(serviceUuid: java.util.UUID, charUuid: java.util.UUID, payload: ByteArray, writeType: Int): Int {
+                capturedWriteOrder += charUuid
+                return 0
+            }
+            override fun scheduleTimeout(delayMs: Long, action: () -> Unit): Any = Any()
+            override fun cancelTimeout(token: Any) {}
+            override fun log(message: String) {}
+            override fun notifyComplete() { completed++ }
+        }
+        val machine = io.github.homoland.ohealthconnect.device.ftms.vendor.LifeFitnessLoginStateMachine(
+            transport = transport,
+            profile = io.github.homoland.ohealthconnect.device.UserProfile(age = 28, male = true, targetKg = 70.0, heightCm = 175.0),
+            locale = java.util.Locale.US,
+        )
+        machine.start()
+        machine.onMtuChanged(512, 0)
+        assertEquals(listOf(FtmsUuids.LF_CONSOLE_NOTIFICATION), capturedNotifyCccds)
+        machine.onDescriptorWrite(FtmsUuids.LF_CONSOLE_NOTIFICATION, 0)
+        assertEquals(listOf(FtmsUuids.LF_CONSOLE_NOTIFICATION, FtmsUuids.LF_CURRENT_STATE), capturedNotifyCccds)
+        machine.onDescriptorWrite(FtmsUuids.LF_CURRENT_STATE, 0)
+        assertEquals(listOf(FtmsUuids.LF_CLIENT_MESSAGE), capturedWriteOrder)
+        machine.onCharacteristicWrite(FtmsUuids.LF_CLIENT_MESSAGE, 0)
+        machine.onCharacteristicChanged(FtmsUuids.LF_CURRENT_STATE, byteArrayOf(0x07))
+        repeat(11) {
+            machine.onCharacteristicWrite(capturedWriteOrder.last(), 0)
+        }
+        assertEquals(
+            listOf(FtmsUuids.LF_CLIENT_MESSAGE) + tenUserDataChars + FtmsUuids.LF_PRESET_SUMMARY + FtmsUuids.LF_CLIENT_MESSAGE,
+            capturedWriteOrder,
+        )
+        machine.onCharacteristicWrite(FtmsUuids.LF_CLIENT_MESSAGE, 0)
+        machine.onCharacteristicChanged(FtmsUuids.LF_CONSOLE_NOTIFICATION, byteArrayOf(0x04, 0x01))
+        assertEquals(1, completed)
+        assertTrue(machine.gotComplete)
+
+        // Aggregator: Watch HR priority > Machine HR, strict pause freezes motion/pace/series, reconnect elevation accumulates
+        val baseMs = 1_700_000_000_000L
+        val agg = FtmsSampleAggregator("02:AA:BB:CC:00:08", FtmsMachineType.TREADMILL, baseMs)
+        var lastSnap: AggregatedRunSnapshot? = null
+        for (sec in 1..20) {
+            val frame = buildTreadmillFrame(speedKmhX100 = 900, inclinePct10 = 50, posElev01m = sec * 2, elapsedSec = sec)
+            agg.onMachineHr(145, baseMs + sec * 1000L)
+            lastSnap = agg.ingest(FtmsPayloadDecoder.decodeTreadmillData(frame)!!, watchHrBpm = 152, nowMs = baseMs + sec * 1000L)
+        }
+        assertEquals(152, lastSnap!!.heartRateBpm)
+        val prePauseDist = lastSnap.totalDistanceMeters
+        val prePauseSteps = lastSnap.stepCount
+        val prePauseClimb = agg.snapshotSummary().totalClimbMeters
+        assertTrue(prePauseClimb >= 4)
+
+        agg.onStatusPaused(true, baseMs + 20_500L)
+        val pausePacePointsBefore = agg.snapshotSummary().paceSeries.size
+        for (sec in 21..30) {
+            val pausedFrame = buildTreadmillFrame(speedKmhX100 = 0, inclinePct10 = 50, posElev01m = 40, elapsedSec = sec)
+            val pausedSplit = buildTreadmillSplitEnergyFrame(energyKcal = 10, elapsedSec = sec)
+            agg.ingest(FtmsPayloadDecoder.decodeTreadmillData(pausedFrame)!!, watchHrBpm = 140, nowMs = baseMs + sec * 1000L)
+            lastSnap = agg.ingest(FtmsPayloadDecoder.decodeTreadmillData(pausedSplit)!!, watchHrBpm = 140, nowMs = baseMs + sec * 1000L + 100L)
+            assertTrue(lastSnap.isPaused)
+            assertEquals(0, lastSnap.speedKmhX100)
+        }
+        assertEquals(prePauseDist, lastSnap!!.totalDistanceMeters)
+        assertEquals(prePauseSteps, lastSnap.stepCount)
+        assertEquals(pausePacePointsBefore, agg.snapshotSummary().paceSeries.size)
+
+        // Reconnect: machine elevation counter resets to 0 then climbs +3.0m while moving again
+        agg.onStatusPaused(false, baseMs + 30_500L)
+        agg.onReconnected()
+        for (sec in 31..41) {
+            val reconnectFrame = buildTreadmillFrame(speedKmhX100 = 900, inclinePct10 = 50, posElev01m = (sec - 31) * 3, elapsedSec = sec)
+            lastSnap = agg.ingest(FtmsPayloadDecoder.decodeTreadmillData(reconnectFrame)!!, watchHrBpm = 156, nowMs = baseMs + sec * 1000L)
+        }
+        assertFalse(lastSnap!!.isPaused)
+        assertTrue(lastSnap.totalDistanceMeters > prePauseDist)
+        assertEquals(prePauseClimb + 3, agg.snapshotSummary().totalClimbMeters)
     }
 }

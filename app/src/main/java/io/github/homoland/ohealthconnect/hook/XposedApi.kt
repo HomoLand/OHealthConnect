@@ -11,7 +11,10 @@ internal object XposedApi {
 
     fun hookAll(clazz: Class<*>, name: String, handler: (XposedInterface.Chain) -> Any?): Int {
         val m = checkNotNull(module) { "XposedModule not initialized" }
-        val methods = clazz.declaredMethods.filter { it.name == name }
+        val concrete = clazz.declaredMethods.filter {
+            it.name == name && !java.lang.reflect.Modifier.isAbstract(it.modifiers)
+        }
+        val methods = concrete.filter { !it.isBridge && !it.isSynthetic }.ifEmpty { concrete }
         check(methods.isNotEmpty()) { "Missing method ${clazz.name}.$name" }
         methods.forEach { method ->
             m.hook(method).intercept { chain -> handler(chain) }

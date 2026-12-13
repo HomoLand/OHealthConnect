@@ -79,9 +79,12 @@ internal class Ms3001GattSession(
     private var cancelScanTimeout: (() -> Unit)? = null
     private var cancelAuthTimeout: (() -> Unit)? = null
     private var cancelSessionTimeout: (() -> Unit)? = null
+    private var cancelMtuTimer: (() -> Unit)? = null
+    private var cancelKeepAliveResetTimer: (() -> Unit)? = null
     private var activeScanner: BluetoothLeScanner? = null
     private var activeScanCallback: ScanCallback? = null
     private var retryCount = 0
+    private var consecutiveKeepAliveFailures = 0
 
     fun connect() {
         check(Looper.myLooper() == main.looper)
@@ -127,9 +130,13 @@ internal class Ms3001GattSession(
         this.handoffPending = false
         this.delivered = false
         this.lockLogged = false
+        this.retryCount = 0
+        this.consecutiveKeepAliveFailures = 0
         this.pendingLockWeightKg = null
         cancelPendingLock?.invoke()
         cancelPendingLock = null
+        cancelKeepAliveResetTimer?.invoke()
+        cancelKeepAliveResetTimer = null
         armSessionTimeout()
         if (connected) {
             main.post { if (active && connected) this.onConnected(true) }
@@ -252,6 +259,8 @@ internal class Ms3001GattSession(
         if (!active) return
         cancelAuthTimeout?.invoke()
         cancelAuthTimeout = null
+        cancelMtuTimer?.invoke()
+        cancelMtuTimer = null
         cancelSyncTimer?.invoke()
         cancelSyncTimer = null
         mtuSettled = false
@@ -276,6 +285,12 @@ internal class Ms3001GattSession(
         if (old != null) {
             runCatching { old.disconnect() }
             runCatching { old.close() }
+        }
+
+        val btAdapter = context.getSystemService(BluetoothManager::class.java)?.adapter
+        if (btAdapter == null || !btAdapter.isEnabled) {
+            fail(IllegalStateException("请开启蓝牙后重新测量"))
+            return
         }
 
         val newGatt = target.connectGatt(context, autoConnect, callbacks, BluetoothDevice.TRANSPORT_LE)
@@ -314,20 +329,33 @@ internal class Ms3001GattSession(
                     runCatching { gatt.disconnect() }
                     runCatching { gatt.close() }
                     if (wasConnected) onConnected(false)
-                    schedule(RETRY_DELAY_MS) { connectGattInternal(device, autoConnect = true) }
-                } else if (!connected && authStage != AuthStage.AUTHENTICATED && retryCount < MAX_CONNECT_RETRIES) {
+                    val btAdapter = context.getSystemService(BluetoothManager::class.java)?.adapter
+                    if (btAdapter == null || !btAdapter.isEnabled) {
+                        fail(IllegalStateException("蓝牙已关闭"))
+                        return@dispatch
+                    }
+                    consecutiveKeepAliveFailures++
+                    val shift = (consecutiveKeepAliveFailures - 1).coerceIn(0, 6)
+                    val delayMs = (RETRY_DELAY_MS * (1L shl shift)).coerceAtMost(30_000L)
+                    schedule(delayMs) { connectGattInternal(device, autoConnect = true) }
+                } else if (!delivered && retryCount < MAX_CONNECT_RETRIES) {
                     retryCount++
-                    BridgeLog.i("MS3001 pre-auth GATT disconnect (status=$status, state=$newState), retrying ($retryCount/$MAX_CONNECT_RETRIES)")
+                    val prevWasConnected = connected
+                    connected = false
+                    BridgeLog.i("MS3001 GATT disconnect (status=$status, state=$newState), retrying ($retryCount/$MAX_CONNECT_RETRIES)")
                     servicesConfigured = false
                     lockLogged = false
                     cancelAuthTimeout?.invoke()
                     cancelAuthTimeout = null
+                    cancelMtuTimer?.invoke()
+                    cancelMtuTimer = null
                     cancelSyncTimer?.invoke()
                     cancelSyncTimer = null
                     this@Ms3001GattSession.gatt = null
                     queue.reset()
                     runCatching { gatt.disconnect() }
                     runCatching { gatt.close() }
+                    if (prevWasConnected) onConnected(false)
                     schedule(RETRY_DELAY_MS) { connectGattInternal(device, autoConnect = true) }
                 } else {
                     fail(IllegalStateException("小米八电极蓝牙连接断开（$status）"))
@@ -347,6 +375,8 @@ internal class Ms3001GattSession(
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) = dispatch {
             if (gatt !== this@Ms3001GattSession.gatt) return@dispatch
+            cancelMtuTimer?.invoke()
+            cancelMtuTimer = null
             if (!mtuSettled) {
                 mtuSettled = true
                 if (status == BluetoothGatt.GATT_SUCCESS && mtu > 23) resolvedMtu = mtu
@@ -411,8 +441,9 @@ internal class Ms3001GattSession(
             readVersionAndSubscribe(gatt)
             return
         }
-        schedule(2_000L) {
-            if (!mtuSettled) {
+        cancelMtuTimer?.invoke()
+        cancelMtuTimer = schedule(2_000L) {
+            if (gatt === this@Ms3001GattSession.gatt && !mtuSettled) {
                 mtuSettled = true
                 readVersionAndSubscribe(gatt)
             }
@@ -498,10 +529,15 @@ internal class Ms3001GattSession(
         when (uuid) {
             CHAR_PROTO_TX -> txChannel?.onTxNotify(data)
             CHAR_PROTO_RX -> {
-                rxChannel?.onRxNotify(data)
+                val channel = rxChannel
+                channel?.onRxNotify(data)
                 if (active) {
                     cancelSyncTimer?.invoke()
-                    cancelSyncTimer = schedule(2_500L) { rxChannel?.requestMissingSync() }
+                    cancelSyncTimer = if (channel?.hasPendingFrames == true) {
+                        schedule(2_500L) { rxChannel?.requestMissingSync() }
+                    } else {
+                        null
+                    }
                 }
             }
         }
@@ -590,6 +626,7 @@ internal class Ms3001GattSession(
                     return
                 }
                 authStage = AuthStage.AUTHENTICATED
+                consecutiveKeepAliveFailures = 0
                 connected = true
                 cancelAuthTimeout?.invoke()
                 cancelAuthTimeout = null
@@ -681,7 +718,8 @@ internal class Ms3001GattSession(
         BridgeLog.i("MS3001 Eco BLE delivered measurement (eightElectrode=${record.eightElectrode != null})")
         final(record)
         if (keepAliveMode) {
-            schedule(5_000L) {
+            cancelKeepAliveResetTimer?.invoke()
+            cancelKeepAliveResetTimer = schedule(5_000L) {
                 delivered = false
                 lockLogged = false
                 pendingLockWeightKg = null
@@ -721,6 +759,10 @@ internal class Ms3001GattSession(
         cancelAuthTimeout = null
         cancelSessionTimeout?.invoke()
         cancelSessionTimeout = null
+        cancelMtuTimer?.invoke()
+        cancelMtuTimer = null
+        cancelKeepAliveResetTimer?.invoke()
+        cancelKeepAliveResetTimer = null
         cancelPendingLock?.invoke()
         cancelPendingLock = null
         cancelSyncTimer?.invoke()

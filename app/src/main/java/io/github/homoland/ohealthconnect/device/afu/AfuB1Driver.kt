@@ -5,13 +5,13 @@ import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.os.Looper
 import io.github.homoland.ohealthconnect.BridgeConstants
+import io.github.homoland.ohealthconnect.BridgeFormat
 import io.github.homoland.ohealthconnect.device.*
-import java.util.Locale
 
 object AfuB1Driver : HistoryDeviceDriver {
     override val model = BridgeConstants.AFU_MODEL
     private val sessions = java.util.concurrent.ConcurrentHashMap<String, AfuGattSession>()
-    private fun key(mac: String) = mac.uppercase(Locale.ROOT)
+    private fun key(mac: String) = BridgeFormat.normalizeMacKey(mac)
     override fun scan(context: Context, timeoutMs: Long, onDevice: (BridgeDevice) -> Unit, onTimeout: () -> Unit, onError: (Throwable) -> Unit) =
         AfuBleScanner().scan(context, timeoutMs, onDevice, onTimeout, onError)
     override fun verifyForBind(context: Context, mac: String, onSuccess: () -> Unit, onError: (Throwable) -> Unit) =
@@ -32,8 +32,9 @@ object AfuB1Driver : HistoryDeviceDriver {
         try {
             val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter ?: error("Bluetooth adapter unavailable")
             check(adapter.isEnabled) { "Bluetooth is disabled" }
+            val normalizedMac = BridgeFormat.normalizeMac(mac) ?: error("Invalid scale MAC address")
             lateinit var session: AfuGattSession
-            session = AfuGattSession(context, adapter.getRemoteDevice(mac), mode, profile, onBind, onLive, onFinal, onHistory,
+            session = AfuGattSession(context, adapter.getRemoteDevice(normalizedMac), mode, profile, onBind, onLive, onFinal, onHistory,
                 onConnected, onError, { sessions.remove(key(mac), session) })
             sessions[key(mac)] = session
             session.connect()

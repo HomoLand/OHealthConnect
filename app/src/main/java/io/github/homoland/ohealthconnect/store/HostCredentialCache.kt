@@ -3,12 +3,12 @@ package io.github.homoland.ohealthconnect.store
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import io.github.homoland.ohealthconnect.BridgeFormat
 import io.github.homoland.ohealthconnect.xiaomi.EcoCredentialResult
 import org.json.JSONObject
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.util.Base64
-import java.util.Locale
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -27,7 +27,7 @@ internal class HostCredentialCache(
 
     private fun storageKey(kind: String, account: String, mac: String): String =
         MessageDigest.getInstance("SHA-256")
-            .digest("$kind:$account:${mac.uppercase(Locale.ROOT)}".toByteArray(Charsets.UTF_8))
+            .digest("$kind:$account:${BridgeFormat.normalizeMacKey(mac)}".toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
 
     private fun secret(): SecretKey = synchronized(keyLock) {
@@ -83,14 +83,22 @@ internal class HostCredentialCache(
             } finally {
                 bytes.fill(0)
             }
-        } catch (_: Exception) {
-            prefs.edit().remove(key).commit()
+        } catch (err: Exception) {
+            if (isPermanentCryptoError(err)) {
+                prefs.edit().remove(key).commit()
+            }
             null
         }
     }
 
-    @Synchronized
-    fun putEco(account: String, mac: String, credential: EcoCredentialResult) {
+    private fun isPermanentCryptoError(err: Throwable): Boolean =
+        err is IllegalArgumentException ||
+            err is org.json.JSONException ||
+            err is javax.crypto.AEADBadTagException ||
+            err is javax.crypto.IllegalBlockSizeException ||
+            err is javax.crypto.BadPaddingException
+
+    fun putEco(account: String, mac: String, credential: EcoCredentialResult) = synchronized(storeLock) {
         val obj = JSONObject()
             .put("token", Base64.getEncoder().encodeToString(credential.token))
             .put("userId", credential.userId)
@@ -105,8 +113,7 @@ internal class HostCredentialCache(
         encryptAndPut(storageKey(KIND_ECO, account, mac), obj)
     }
 
-    @Synchronized
-    fun getEco(account: String, mac: String): EcoCredentialResult? {
+    fun getEco(account: String, mac: String): EcoCredentialResult? = synchronized(storeLock) {
         val key = storageKey(KIND_ECO, account, mac)
         val json = getAndDecrypt(key) ?: return null
         return try {
@@ -126,14 +133,15 @@ internal class HostCredentialCache(
             EcoCredentialResult(token.copyOf(), userId, isOwner, did, chipseaLibPath, fallbackToken).also {
                 token.fill(0)
             }
-        } catch (_: Exception) {
-            prefs.edit().remove(key).commit()
+        } catch (err: Exception) {
+            if (isPermanentCryptoError(err)) {
+                prefs.edit().remove(key).commit()
+            }
             null
         }
     }
 
-    @Synchronized
-    fun putBeaconKey(account: String, mac: String, model: String, keyBytes: ByteArray) {
+    fun putBeaconKey(account: String, mac: String, model: String, keyBytes: ByteArray) = synchronized(storeLock) {
         require(keyBytes.size == 16)
         val obj = JSONObject()
             .put("model", model)
@@ -141,8 +149,7 @@ internal class HostCredentialCache(
         encryptAndPut(storageKey(KIND_BEACON, account, mac), obj)
     }
 
-    @Synchronized
-    fun getBeaconKey(account: String, mac: String, model: String): ByteArray? {
+    fun getBeaconKey(account: String, mac: String, model: String): ByteArray? = synchronized(storeLock) {
         val storageKey = storageKey(KIND_BEACON, account, mac)
         val json = getAndDecrypt(storageKey) ?: return null
         return try {
@@ -154,14 +161,15 @@ internal class HostCredentialCache(
                 return null
             }
             keyBytes
-        } catch (_: Exception) {
-            prefs.edit().remove(storageKey).commit()
+        } catch (err: Exception) {
+            if (isPermanentCryptoError(err)) {
+                prefs.edit().remove(storageKey).commit()
+            }
             null
         }
     }
 
-    @Synchronized
-    fun remove(account: String, mac: String) {
+    fun remove(account: String, mac: String) = synchronized(storeLock) {
         prefs.edit()
             .remove(storageKey(KIND_ECO, account, mac))
             .remove(storageKey(KIND_BEACON, account, mac))
@@ -174,6 +182,7 @@ internal class HostCredentialCache(
         private const val KIND_ECO = "eco"
         private const val KIND_BEACON = "beacon"
         private val keyLock = Any()
+        private val storeLock = Any()
 
         fun putEco(context: Context, account: String, mac: String, credential: EcoCredentialResult) =
             HostCredentialCache(context).putEco(account, mac, credential)

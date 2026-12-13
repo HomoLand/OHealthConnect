@@ -72,6 +72,12 @@ class MiFitnessRootReaderTest {
             scalePrefsMmkv = mmkvBody,
         )!!
         assertArrayEquals(MiHomeSessionCodec.hex(sampleToken), fromMmkv.token)
+
+        val dottedMmkv = buildMmkvEntry("scale_auth_key__blt.3.abc123_40004", sampleToken)
+        assertEquals("40004", MiFitnessRootReader.extractAnyScalePrefsUserId(emptyMap(), dottedMmkv))
+
+        val colonMmkv = buildMmkvEntry("scale_auth_key__AA:BB:CC:DD_50005", sampleToken)
+        assertEquals("50005", MiFitnessRootReader.extractAnyScalePrefsUserId(emptyMap(), colonMmkv))
     }
 
     @Test

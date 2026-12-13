@@ -1,41 +1,74 @@
 package io.github.homoland.ohealthconnect.hook.ftms
 
+import android.annotation.SuppressLint
 import android.app.Activity
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import io.github.homoland.ohealthconnect.BridgeLog
 import io.github.homoland.ohealthconnect.device.ftms.FtmsAdvertInfo
 import io.github.homoland.ohealthconnect.device.ftms.FtmsAdvertParser
 import io.github.homoland.ohealthconnect.device.ftms.FtmsMachineType
+import io.github.homoland.ohealthconnect.device.ftms.FtmsQrResolver
 import io.github.homoland.ohealthconnect.device.ftms.FtmsQrTarget
 import io.github.homoland.ohealthconnect.device.ftms.FtmsSampleAggregator
 import io.github.homoland.ohealthconnect.device.ftms.FtmsSessionSummary
+import io.github.homoland.ohealthconnect.device.ftms.FtmsUuids
 import io.github.homoland.ohealthconnect.hook.oppo.OppoHostContract
 import java.security.MessageDigest
+import java.util.Collections
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /** Coordinates ephemeral scan selections, active FTMS workout aggregators, and post-stop persistence summaries. */
 object FtmsSessionRuntime {
     private const val SNAPSHOT_TTL_MS = 5 * 60_000L
+    private const val QR_TARGET_TTL_MS = 10 * 60_000L
+    private const val DISCOVERY_TTL_MS = 30 * 60_000L
+    private const val MAX_PENDING_QR_TARGETS = 32
+    private const val MAX_QR_TARGETS = 32
+    private const val MAX_DISCOVERED = 128
+    private const val QR_SCAN_TIMEOUT_MS = 8_000L
+    private const val PENDING_QR_PREFIX = "QR_SCAN_"
+
+    interface QrScanHandle {
+        fun cancel()
+    }
 
     private data class SnapshotEntry(val summary: FtmsSessionSummary, val createdAtMs: Long)
+    private data class PendingQrEntry(val target: FtmsQrTarget, val createdAtMs: Long)
+    private data class QrTargetEntry(val target: FtmsQrTarget, val createdAtMs: Long)
 
     private val discovered = ConcurrentHashMap<String, FtmsAdvertInfo>()
+    private val discoveredAtMs = ConcurrentHashMap<String, Long>()
     private val selectedTypes = ConcurrentHashMap<String, FtmsMachineType>()
+    private val qrSelectedMacs = ConcurrentHashMap.newKeySet<String>()
+    private val qrTargetsByMac = ConcurrentHashMap<String, QrTargetEntry>()
+    private val pendingQrTargets = ConcurrentHashMap<String, PendingQrEntry>()
+    private val consumedQrFallbackMacs = Collections.synchronizedSet(mutableSetOf<String>())
     private val completedSnapshots = ConcurrentHashMap<String, SnapshotEntry>()
+    private val activeQrScanHandle = AtomicReference<QrScanHandle?>(null)
 
     @Volatile
     private var activeAggregator: FtmsSampleAggregator? = null
 
-    @Volatile
-    private var lastSummary: SnapshotEntry? = null
-
     fun onDiscovered(info: FtmsAdvertInfo) {
+        val now = System.currentTimeMillis()
         discovered[info.mac] = info
+        discoveredAtMs[info.mac] = now
         if (info.machineType != FtmsMachineType.UNKNOWN) {
             selectedTypes[info.mac] = info.machineType
         }
+        pruneDiscoveryMaps(now)
     }
 
     fun isDiscovered(mac: String?): Boolean {
@@ -51,23 +84,252 @@ object FtmsSessionRuntime {
 
     fun selectDevice(mac: String, info: FtmsAdvertInfo) {
         val norm = FtmsAdvertParser.normalizeMac(mac) ?: return
+        val now = System.currentTimeMillis()
         discovered[norm] = info
+        discoveredAtMs[norm] = now
         if (info.machineType != FtmsMachineType.UNKNOWN) {
             selectedTypes[norm] = info.machineType
         }
+        pruneDiscoveryMaps(now)
     }
 
     fun selectQrTarget(target: FtmsQrTarget) {
-        selectedTypes[target.mac] = target.machineTypeHint ?: FtmsMachineType.UNKNOWN
+        val rawMac = target.mac ?: return
+        val norm = FtmsAdvertParser.normalizeMac(rawMac) ?: rawMac.uppercase(Locale.US)
+        val now = System.currentTimeMillis()
+        qrSelectedMacs.add(norm)
+        qrTargetsByMac[norm] = QrTargetEntry(target, now)
+        consumedQrFallbackMacs.remove(norm)
+        val hint = target.machineTypeHint
+        if (hint != null && hint != FtmsMachineType.UNKNOWN) {
+            selectedTypes[norm] = hint
+        }
+        pruneDiscoveryMaps(now)
+    }
+
+    fun registerPendingQrTarget(target: FtmsQrTarget): String {
+        val now = System.currentTimeMillis()
+        prunePendingQrTargets(now)
+        val key = PENDING_QR_PREFIX + UUID.randomUUID().toString().replace("-", "").take(12).uppercase(Locale.US)
+        pendingQrTargets[key] = PendingQrEntry(target, now)
+        prunePendingQrTargets(now)
+        return key
+    }
+
+    fun consumePendingQrTarget(key: String?): FtmsQrTarget? {
+        val trimmed = key?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val now = System.currentTimeMillis()
+        val entry = pendingQrTargets.remove(trimmed)
+        prunePendingQrTargets(now)
+        return entry?.takeIf { now - it.createdAtMs <= QR_TARGET_TTL_MS }?.target
+    }
+
+    fun hasPendingQrTarget(key: String?): Boolean {
+        val trimmed = key?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        val now = System.currentTimeMillis()
+        prunePendingQrTargets(now)
+        return pendingQrTargets[trimmed]?.let { now - it.createdAtMs <= QR_TARGET_TTL_MS } == true
+    }
+
+    fun isPendingQrToken(mac: String?): Boolean =
+        mac?.trim()?.startsWith(PENDING_QR_PREFIX) == true
+
+    /** Returns a valid resolved MAC from [managerMac] when [currentMac] is blank, a QR_SCAN token, or stale. */
+    fun resolveEffectiveMac(currentMac: String?, managerMac: String?): String? {
+        val normManager = FtmsAdvertParser.normalizeMac(managerMac)
+        if (normManager != null && (
+                currentMac.isNullOrBlank() ||
+                    isPendingQrToken(currentMac) ||
+                    !currentMac.equals(normManager, ignoreCase = true)
+                )
+        ) {
+            return normManager
+        }
+        return currentMac
+    }
+
+    fun cancelActiveQrScan() {
+        activeQrScanHandle.getAndSet(null)?.cancel()
+    }
+
+    fun consumeQrFallbackTarget(mac: String?): FtmsQrTarget? {
+        val norm = FtmsAdvertParser.normalizeMac(mac) ?: mac?.uppercase(Locale.US) ?: return null
+        val now = System.currentTimeMillis()
+        pruneDiscoveryMaps(now)
+        val entry = qrTargetsByMac[norm] ?: return null
+        if (now - entry.createdAtMs > DISCOVERY_TTL_MS) {
+            qrTargetsByMac.remove(norm, entry)
+            return null
+        }
+        if (!consumedQrFallbackMacs.add(norm)) return null
+        return entry.target
+    }
+
+    fun findDiscoveredMatchForQr(target: FtmsQrTarget, excludeMac: String? = null): FtmsAdvertInfo? {
+        val normExclude = FtmsAdvertParser.normalizeMac(excludeMac) ?: excludeMac?.uppercase(Locale.US)
+        return sortedDiscovered().firstOrNull { advert ->
+            if (normExclude != null && advert.mac.equals(normExclude, ignoreCase = true)) {
+                return@firstOrNull false
+            }
+            (target.mac != null && advert.mac.equals(target.mac, ignoreCase = true)) ||
+                FtmsQrResolver.matchesDeviceName(advert.rawName, target)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun scanAndConnectQrTarget(
+        context: Context,
+        target: FtmsQrTarget,
+        skipCache: Boolean = false,
+        excludeMac: String? = null,
+        onFoundMac: ((String) -> Unit)? = null,
+        onNotFound: (() -> Unit)? = null,
+    ): QrScanHandle {
+        cancelActiveQrScan()
+        val mainHandler = Handler(Looper.getMainLooper())
+        val finished = AtomicBoolean(false)
+        val normExclude = FtmsAdvertParser.normalizeMac(excludeMac) ?: excludeMac?.uppercase(Locale.US)
+
+        if (!skipCache) {
+            val cachedMatch = findDiscoveredMatchForQr(target, normExclude)
+            if (cachedMatch != null) {
+                selectQrResolvedAdvert(cachedMatch, target)
+                val cachedHandle = object : QrScanHandle {
+                    override fun cancel() {
+                        finished.set(true)
+                    }
+                }
+                activeQrScanHandle.set(cachedHandle)
+                mainHandler.post {
+                    if (finished.compareAndSet(false, true)) {
+                        activeQrScanHandle.compareAndSet(cachedHandle, null)
+                        if (onFoundMac != null) {
+                            onFoundMac(cachedMatch.mac)
+                        } else {
+                            launchTreadmillConnection(context, cachedMatch.mac)
+                        }
+                    }
+                }
+                return cachedHandle
+            }
+        }
+
+        val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
+            ?: @Suppress("DEPRECATION") BluetoothAdapter.getDefaultAdapter()
+        val scanner = if (adapter != null && adapter.isEnabled) adapter.bluetoothLeScanner else null
+        if (scanner == null) {
+            BridgeLog.i("ftms qr ble scan fallback unavailable (bt off or no scanner)")
+            val noopHandle = object : QrScanHandle {
+                override fun cancel() {
+                    finished.set(true)
+                }
+            }
+            mainHandler.post {
+                if (finished.compareAndSet(false, true)) {
+                    onNotFound?.invoke()
+                }
+            }
+            return noopHandle
+        }
+
+        lateinit var callback: ScanCallback
+        lateinit var handle: QrScanHandle
+        val timeoutRunnable = Runnable {
+            if (finished.compareAndSet(false, true)) {
+                activeQrScanHandle.compareAndSet(handle, null)
+                runCatching { scanner.stopScan(callback) }
+                BridgeLog.i("ftms qr ble scan fallback timed out")
+                onNotFound?.invoke()
+            }
+        }
+        callback = object : ScanCallback() {
+            override fun onScanResult(callbackType: Int, result: ScanResult?) {
+                val scanResult = result ?: return
+                val mac = scanResult.device?.address ?: return
+                val normMac = FtmsAdvertParser.normalizeMac(mac) ?: mac.uppercase(Locale.US)
+                if (normExclude != null && normMac.equals(normExclude, ignoreCase = true)) return
+                val rawName = runCatching { scanResult.device?.name }.getOrNull() ?: scanResult.scanRecord?.deviceName
+                if (!FtmsQrResolver.matchesDeviceName(rawName, target)) return
+                val advert = FtmsAdvertParser.fromScanRecord(mac, rawName, scanResult.scanRecord, scanResult.rssi)
+                    ?: FtmsAdvertParser.parse(
+                        mac = mac,
+                        name = rawName,
+                        serviceUuids = listOf(FtmsUuids.FTMS_SERVICE),
+                        ftmsServiceData = null,
+                        rssi = scanResult.rssi,
+                    )
+                    ?: return
+                if (!finished.compareAndSet(false, true)) return
+                activeQrScanHandle.compareAndSet(handle, null)
+                mainHandler.removeCallbacks(timeoutRunnable)
+                runCatching { scanner.stopScan(this) }
+                selectQrResolvedAdvert(advert, target)
+                BridgeLog.i("ftms qr ble scan matched name=${rawName.orEmpty()} mac=${BridgeLog.maskedMac(advert.mac)}")
+                mainHandler.post {
+                    if (onFoundMac != null) {
+                        onFoundMac(advert.mac)
+                    } else {
+                        launchTreadmillConnection(context, advert.mac)
+                    }
+                }
+            }
+
+            override fun onScanFailed(errorCode: Int) {
+                if (!finished.compareAndSet(false, true)) return
+                activeQrScanHandle.compareAndSet(handle, null)
+                mainHandler.removeCallbacks(timeoutRunnable)
+                BridgeLog.i("ftms qr ble scan fallback failed code=$errorCode")
+                mainHandler.post { onNotFound?.invoke() }
+            }
+        }
+        handle = object : QrScanHandle {
+            override fun cancel() {
+                if (finished.compareAndSet(false, true)) {
+                    mainHandler.removeCallbacks(timeoutRunnable)
+                    runCatching { scanner.stopScan(callback) }
+                }
+                activeQrScanHandle.compareAndSet(this, null)
+            }
+        }
+        activeQrScanHandle.set(handle)
+
+        val started = runCatching {
+            val settings = ScanSettings.Builder()
+                .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                .build()
+            scanner.startScan(null, settings, callback)
+            mainHandler.postDelayed(timeoutRunnable, QR_SCAN_TIMEOUT_MS)
+            true
+        }.onFailure { err ->
+            BridgeLog.e("ftms qr ble scan fallback start failed", err)
+        }.getOrDefault(false)
+
+        if (!started && finished.compareAndSet(false, true)) {
+            activeQrScanHandle.compareAndSet(handle, null)
+            mainHandler.post { onNotFound?.invoke() }
+        }
+        return handle
+    }
+
+    private fun selectQrResolvedAdvert(advert: FtmsAdvertInfo, target: FtmsQrTarget) {
+        selectDevice(advert.mac, advert)
+        qrSelectedMacs.add(advert.mac)
+        if (advert.machineType == FtmsMachineType.UNKNOWN) {
+            target.machineTypeHint?.takeIf { it != FtmsMachineType.UNKNOWN }?.let {
+                selectedTypes[advert.mac] = it
+            }
+        }
     }
 
     fun machineTypeHint(mac: String?): FtmsMachineType? =
         FtmsAdvertParser.normalizeMac(mac)?.let { selectedTypes[it] }
 
     fun isKnownOrActiveFtms(mac: String?): Boolean {
+        if (isPendingQrToken(mac) || hasPendingQrTarget(mac)) return true
         val norm = FtmsAdvertParser.normalizeMac(mac) ?: return false
         return discovered.containsKey(norm) ||
             selectedTypes.containsKey(norm) ||
+            qrSelectedMacs.contains(norm) ||
             activeAggregator?.mac == norm
     }
 
@@ -98,13 +360,13 @@ object FtmsSessionRuntime {
         if (!mac.isNullOrBlank()) {
             val norm = FtmsAdvertParser.normalizeMac(mac) ?: mac.uppercase(Locale.US)
             if (current.mac != norm) {
-                BridgeLog.i("ftms snapshot mac mismatch: active=${BridgeLog.maskedMac(current.mac)} stop=${BridgeLog.maskedMac(norm)}")
+                BridgeLog.i("ftms snapshot mac mismatch (keeping active): active=${BridgeLog.maskedMac(current.mac)} stop=${BridgeLog.maskedMac(norm)}")
+                return null
             }
         }
         val summary = current.snapshotSummary()
         activeAggregator = null
         val entry = SnapshotEntry(summary, System.currentTimeMillis())
-        lastSummary = entry
         completedSnapshots[summary.mac] = entry
         completedSnapshots[md5Hex(summary.mac)] = entry
         pruneExpired(entry.createdAtMs)
@@ -121,53 +383,74 @@ object FtmsSessionRuntime {
                 return agg.snapshotSummary()
             }
         }
-        if (!deviceUniqueIdOrMac.isNullOrBlank()) {
-            completedSnapshots[deviceUniqueIdOrMac]?.takeIf { now - it.createdAtMs <= SNAPSHOT_TTL_MS }?.let {
+        if (deviceUniqueIdOrMac.isNullOrBlank()) {
+            return null
+        }
+        val lowerId = deviceUniqueIdOrMac.trim().lowercase(Locale.US)
+        completedSnapshots[lowerId]?.takeIf { now - it.createdAtMs <= SNAPSHOT_TTL_MS }?.let {
+            return it.summary
+        }
+        FtmsAdvertParser.normalizeMac(deviceUniqueIdOrMac)?.let { norm ->
+            completedSnapshots[norm]?.takeIf { now - it.createdAtMs <= SNAPSHOT_TTL_MS }?.let {
                 return it.summary
             }
-            FtmsAdvertParser.normalizeMac(deviceUniqueIdOrMac)?.let { norm ->
-                completedSnapshots[norm]?.takeIf { now - it.createdAtMs <= SNAPSHOT_TTL_MS }?.let {
-                    return it.summary
-                }
+            completedSnapshots[md5Hex(norm)]?.takeIf { now - it.createdAtMs <= SNAPSHOT_TTL_MS }?.let {
+                return it.summary
             }
         }
-        return lastSummary?.takeIf { now - it.createdAtMs <= SNAPSHOT_TTL_MS }?.summary
+        return null
     }
 
     fun launchTreadmillConnection(context: Context, mac: String) {
-        val norm = FtmsAdvertParser.normalizeMac(mac) ?: mac.uppercase(Locale.US)
-        val cl = context.classLoader
-        val targetClass = cl.loadClass(OppoHostContract.SPORT_DEVICE_CONNECTION_ACTIVITY)
-        val intent = Intent(context, targetClass).apply {
-            putExtra("currentMac", norm)
-            putExtra("keeprun", true)
-            if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching {
+            val norm = if (isPendingQrToken(mac) || hasPendingQrTarget(mac)) {
+                mac.trim()
+            } else {
+                FtmsAdvertParser.normalizeMac(mac) ?: mac.uppercase(Locale.US)
+            }
+            val cl = context.classLoader
+            val targetClass = cl.loadClass(OppoHostContract.SPORT_DEVICE_CONNECTION_ACTIVITY)
+            val intent = Intent(context, targetClass).apply {
+                putExtra("currentMac", norm)
+                putExtra("keeprun", true)
+                if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            BridgeLog.i("ftms launching connection mac=${BridgeLog.maskedMac(norm)}")
+        }.onFailure { err ->
+            BridgeLog.e("ftms launchTreadmillConnection failed", err)
         }
-        context.startActivity(intent)
-        BridgeLog.i("ftms launching connection mac=${BridgeLog.maskedMac(norm)}")
     }
 
     fun launchQrScanner(activity: Activity) {
-        val captureClass = activity.classLoader.loadClass(OppoHostContract.CAPTURE_ACTIVITY)
-        val intent = Intent(activity, captureClass).apply {
-            putExtra("SPORT_RUN_MODE", 10)
-            putExtra("TREADMILL_TYPE", io.github.homoland.ohealthconnect.device.ftms.FtmsUuids.FTMS_GENERIC_MODEL)
-            putIntegerArrayListExtra("device_type_list", arrayListOf(6))
+        runCatching {
+            val captureClass = activity.classLoader.loadClass(OppoHostContract.CAPTURE_ACTIVITY)
+            val intent = Intent(activity, captureClass).apply {
+                putExtra("SPORT_RUN_MODE", FtmsUuids.OPPO_TREADMILL_RUN_MODE)
+                putExtra("TREADMILL_TYPE", FtmsUuids.FTMS_GENERIC_MODEL)
+                putIntegerArrayListExtra("device_type_list", arrayListOf(FtmsUuids.OPPO_TREADMILL_DEVICE_TYPE))
+            }
+            activity.startActivity(intent)
+        }.onFailure { err ->
+            BridgeLog.e("ftms launchQrScanner failed", err)
         }
-        activity.startActivity(intent)
     }
 
     fun launchFtmsScanner(context: Context) {
-        val cl = context.classLoader
-        val deviceListClass = cl.loadClass(OppoHostContract.DEVICE_LIST_ACTIVITY)
-        val intent = Intent(context, deviceListClass).apply {
-            putExtra("SPORT_RUN_MODE", 10)
-            putExtra("TREADMILL_TYPE", io.github.homoland.ohealthconnect.device.ftms.FtmsUuids.FTMS_GENERIC_MODEL)
-            putIntegerArrayListExtra("device_type_list", arrayListOf(6))
-            if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching {
+            val cl = context.classLoader
+            val deviceListClass = cl.loadClass(OppoHostContract.DEVICE_LIST_ACTIVITY)
+            val intent = Intent(context, deviceListClass).apply {
+                putExtra("SPORT_RUN_MODE", FtmsUuids.OPPO_TREADMILL_RUN_MODE)
+                putExtra("TREADMILL_TYPE", FtmsUuids.FTMS_GENERIC_MODEL)
+                putIntegerArrayListExtra("device_type_list", arrayListOf(FtmsUuids.OPPO_TREADMILL_DEVICE_TYPE))
+                if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            BridgeLog.i("ftms launching BLE scanner activity")
+        }.onFailure { err ->
+            BridgeLog.e("ftms launchFtmsScanner failed", err)
         }
-        context.startActivity(intent)
-        BridgeLog.i("ftms launching BLE scanner activity")
     }
 
     private fun md5Hex(input: String): String {
@@ -180,6 +463,70 @@ object FtmsSessionRuntime {
         while (it.hasNext()) {
             if (nowMs - it.next().value.createdAtMs > SNAPSHOT_TTL_MS) {
                 it.remove()
+            }
+        }
+    }
+
+    private fun prunePendingQrTargets(nowMs: Long) {
+        val it = pendingQrTargets.entries.iterator()
+        while (it.hasNext()) {
+            if (nowMs - it.next().value.createdAtMs > QR_TARGET_TTL_MS) {
+                it.remove()
+            }
+        }
+        while (pendingQrTargets.size > MAX_PENDING_QR_TARGETS) {
+            val oldestKey = pendingQrTargets.entries.minByOrNull { it.value.createdAtMs }?.key ?: break
+            pendingQrTargets.remove(oldestKey)
+        }
+    }
+
+    private fun pruneDiscoveryMaps(nowMs: Long) {
+        val activeMac = activeAggregator?.mac
+        val discIt = discoveredAtMs.entries.iterator()
+        while (discIt.hasNext()) {
+            val entry = discIt.next()
+            if (entry.key != activeMac && nowMs - entry.value > DISCOVERY_TTL_MS) {
+                discIt.remove()
+                discovered.remove(entry.key)
+                if (!qrTargetsByMac.containsKey(entry.key)) {
+                    selectedTypes.remove(entry.key)
+                }
+            }
+        }
+        while (discovered.size > MAX_DISCOVERED) {
+            val oldest = discoveredAtMs.entries
+                .filter { it.key != activeMac }
+                .minByOrNull { it.value }
+                ?.key ?: break
+            discoveredAtMs.remove(oldest)
+            discovered.remove(oldest)
+            if (!qrTargetsByMac.containsKey(oldest)) {
+                selectedTypes.remove(oldest)
+            }
+        }
+
+        val qrIt = qrTargetsByMac.entries.iterator()
+        while (qrIt.hasNext()) {
+            val entry = qrIt.next()
+            if (entry.key != activeMac && nowMs - entry.value.createdAtMs > DISCOVERY_TTL_MS) {
+                qrIt.remove()
+                qrSelectedMacs.remove(entry.key)
+                consumedQrFallbackMacs.remove(entry.key)
+                if (!discovered.containsKey(entry.key)) {
+                    selectedTypes.remove(entry.key)
+                }
+            }
+        }
+        while (qrTargetsByMac.size > MAX_QR_TARGETS) {
+            val oldest = qrTargetsByMac.entries
+                .filter { it.key != activeMac }
+                .minByOrNull { it.value.createdAtMs }
+                ?.key ?: break
+            qrTargetsByMac.remove(oldest)
+            qrSelectedMacs.remove(oldest)
+            consumedQrFallbackMacs.remove(oldest)
+            if (!discovered.containsKey(oldest)) {
+                selectedTypes.remove(oldest)
             }
         }
     }

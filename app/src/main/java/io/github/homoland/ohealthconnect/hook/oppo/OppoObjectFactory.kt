@@ -7,7 +7,9 @@ class OppoObjectFactory(private val classLoader: ClassLoader) {
     fun createBhDevice(mac: String, model: String = BridgeConstants.AFU_MODEL): Any {
         val clazz = classLoader.loadClass(BH_DEVICE_MODEL)
         val raw = clazz.getConstructor(String::class.java, String::class.java).newInstance(mac, model)
-        val displayName = XiaomiModels.names[model] ?: BridgeConstants.AFU_DISPLAY_NAME
+        val displayName = XiaomiModels.spec(model)?.displayName
+            ?: XiaomiModels.names[model]
+            ?: BridgeConstants.AFU_DISPLAY_NAME
         OppoReflect.call(raw, "setDeviceId", model)
         OppoReflect.call(raw, "setDeviceMac", mac)
         OppoReflect.call(raw, "setDeviceModel", model)
@@ -38,6 +40,9 @@ class OppoObjectFactory(private val classLoader: ClassLoader) {
     fun createBindable(mac: String, model: String = BridgeConstants.AFU_MODEL): Any {
         val vendorClass = classLoader.loadClass(SCALE_VENDOR)
         val boohee = vendorClass.getField("BOOHEE").get(null)
+        val bindableName = XiaomiModels.spec(model)?.displayName
+            ?: XiaomiModels.names[model]
+            ?: BridgeConstants.AFU_DISPLAY_NAME
         return classLoader.loadClass(BINDABLE_SCALE_DEVICE).getConstructor(
             vendorClass,
             String::class.java,
@@ -48,7 +53,7 @@ class OppoObjectFactory(private val classLoader: ClassLoader) {
         ).newInstance(
             boohee,
             mac,
-            XiaomiModels.names[model] ?: BridgeConstants.AFU_DISPLAY_NAME,
+            bindableName,
             model,
             true,
             createBhDevice(mac, model),

@@ -20,7 +20,12 @@ object ProductCatalogHook {
             val category = OppoReflect.readField(receiver, "j") ?: return@hookBefore
             val fragment = OppoReflect.readField(receiver, "k") ?: return@hookBefore
             if (!categoryClass.isInstance(category) || !fragmentClass.isInstance(fragment)) return@hookBefore
-            inject(category, cl)
+            runCatching {
+                inject(category, cl)
+            }.onFailure { err ->
+                if (err is VirtualMachineError) throw err
+                BridgeLog.e("product catalog inject failed", err)
+            }
         }
         HookInstallState.catalog = true
         BridgeLog.i("product catalog hook installed (6.11.11)")

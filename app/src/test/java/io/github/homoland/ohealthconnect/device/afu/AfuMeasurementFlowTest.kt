@@ -75,4 +75,36 @@ class AfuMeasurementFlowTest {
         try { flow.receive(stored(), 2100, 1002); fail("Expected failure") } catch (_: IllegalStateException) { flow.cancel() }
         flow.receive(stored(), 2200, 1002); assertEquals(1, calls)
     }
+
+    @Test fun multipleStoredRecordsBeforeHandshakeAreAllReplayedAndImpedanceFallbackPreserved() {
+        val s1 = Session(true)
+        s1.flow.receive(stored(800, sequence = 1), 0, 1000)
+        s1.flow.receive(stored(810, sequence = 2), 1, 1000)
+        s1.flow.ready(10, 1000)
+        assertEquals(2, s1.history.size)
+
+        val s2 = Session(false)
+        s2.flow.ready(0, 1000)
+        s2.flow.receive(live(), 10, 1000)
+        s2.flow.poll(2010, 1002)
+        s2.flow.receive(AfuProtocol.Impedance(true, 488, byteArrayOf()), 2500, 1002)
+        s2.flow.poll(17010, 1017)
+        assertEquals(488, s2.final.single().resistanceOhm)
+    }
+
+    @Test fun storedRecordZeroResistanceFallsBackToCapturedImpedanceOnlyForFreshCommit() {
+        val s = Session(false)
+        s.flow.ready(0, 1000)
+        s.flow.receive(live(), 10, 1000)
+        s.flow.poll(2010, 1002)
+        s.flow.receive(AfuProtocol.Impedance(true, 512, byteArrayOf()), 2500, 1002)
+        // Stale historical stored record with 0 resistance must NOT inherit live 512 ohm impedance
+        s.flow.receive(AfuProtocol.StoredRecord(0, 1, 900L, 61050, 0, false, byteArrayOf()), 2550, 1002)
+        assertEquals(1, s.history.size)
+        assertNull(s.history.single().resistanceOhm)
+        // Fresh commit stored record with 0 resistance DOES inherit live 512 ohm impedance
+        s.flow.receive(AfuProtocol.StoredRecord(0, 2, 1000L, 61050, 0, false, byteArrayOf()), 2600, 1002)
+        assertEquals(1, s.final.size)
+        assertEquals(512, s.final.single().resistanceOhm)
+    }
 }

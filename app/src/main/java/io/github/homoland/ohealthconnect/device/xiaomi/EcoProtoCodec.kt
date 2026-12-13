@@ -528,7 +528,9 @@ internal object EcoProtoCodec {
         }
 
         fun readBytes(): ByteArray {
-            val len = readVarint32().coerceIn(0, data.size - pos)
+            val rawLen = readVarint32()
+            val avail = (data.size - pos).coerceAtLeast(0)
+            val len = rawLen.coerceIn(0, avail)
             val slice = data.copyOfRange(pos, pos + len)
             pos += len
             return slice
@@ -537,12 +539,13 @@ internal object EcoProtoCodec {
         fun skip(wireType: Int) {
             when (wireType) {
                 WIRE_VARINT -> readVarint64()
-                WIRE_FIXED64 -> pos = (pos + 8).coerceAtMost(data.size)
+                WIRE_FIXED64 -> pos += minOf(8, (data.size - pos).coerceAtLeast(0))
                 WIRE_BYTES -> {
-                    val len = readVarint32().coerceAtLeast(0)
-                    pos = (pos + len).coerceAtMost(data.size)
+                    val rawLen = readVarint32()
+                    val rem = (data.size - pos).coerceAtLeast(0)
+                    pos += rawLen.coerceIn(0, rem)
                 }
-                WIRE_FIXED32 -> pos = (pos + 4).coerceAtMost(data.size)
+                WIRE_FIXED32 -> pos += minOf(4, (data.size - pos).coerceAtLeast(0))
                 else -> pos = data.size
             }
         }

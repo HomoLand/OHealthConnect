@@ -142,15 +142,17 @@ internal class MiCloudClient(
 
     private fun ms3001ScaleHistory(uid: Long, beginTimeMs: Long, target: Int, did: String?): List<MeasurementRecord> {
         var firstError: Exception? = null
+        var anySucceeded = false
         val sinceSec = if (beginTimeMs > 0L) beginTimeMs / 1000L else 0L
 
         fun tryQuery(block: () -> List<MeasurementRecord>): List<MeasurementRecord>? = try {
-            block()
-                .filter { sinceSec <= 0L || it.timestampEpochSeconds >= sinceSec }
+            val all = block()
+            anySucceeded = true
+            all.filter { sinceSec <= 0L || it.timestampEpochSeconds >= sinceSec }
                 .take(target)
                 .takeIf { it.isNotEmpty() }
         } catch (error: MiHomeFailure) {
-            if (error.code == "SESSION_EXPIRED") throw error
+            if (error.code == "SESSION_EXPIRED" || error.code == "CANCELLED" || error.code == "TIMEOUT") throw error
             if (firstError == null) firstError = error
             null
         } catch (error: Exception) {
@@ -195,7 +197,9 @@ internal class MiCloudClient(
             listOfNotNull(parseLatestReportRecord(result))
         }?.let { return it }
 
-        firstError?.let { throw it }
+        if (!anySucceeded) {
+            firstError?.let { throw it }
+        }
         return emptyList()
     }
 

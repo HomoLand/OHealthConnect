@@ -20,27 +20,30 @@ internal object ChipseaBiasLoader {
     @Synchronized
     fun ensureLoaded(context: Context, hintedPath: String?): Boolean {
         if (loaded) return true
-        val candidate = hintedPath?.takeIf { it.isNotBlank() }
-            ?: runCatching {
-                context.packageManager.getApplicationInfo("com.mi.health", 0)
-                    .nativeLibraryDir
-                    ?.let { "$it/libchipsea_bias_v432.so" }
-            }.getOrNull()
-            ?: return false
-        val file = File(candidate)
-        if (!file.isFile) {
-            BridgeLog.i("MS3001 Chipsea bias library not found on device")
-            return false
+        val pmPath = runCatching {
+            context.packageManager.getApplicationInfo("com.mi.health", 0)
+                .nativeLibraryDir
+                ?.let { "$it/libchipsea_bias_v432.so" }
+        }.getOrNull()
+        val candidates = listOfNotNull(
+            hintedPath?.takeIf { it.isNotBlank() },
+            pmPath?.takeIf { it.isNotBlank() },
+        ).distinct()
+        if (candidates.isEmpty()) return false
+        for (path in candidates) {
+            val file = File(path)
+            if (!file.isFile) continue
+            try {
+                System.load(file.absolutePath)
+                loaded = true
+                BridgeLog.i("MS3001 dynamically loaded on-device Chipsea bias library")
+                return true
+            } catch (err: Throwable) {
+                BridgeLog.e("MS3001 failed to load on-device Chipsea bias library", err)
+            }
         }
-        return try {
-            System.load(file.absolutePath)
-            loaded = true
-            BridgeLog.i("MS3001 dynamically loaded on-device Chipsea bias library")
-            true
-        } catch (err: Throwable) {
-            BridgeLog.e("MS3001 failed to load on-device Chipsea bias library", err)
-            false
-        }
+        BridgeLog.i("MS3001 Chipsea bias library not found on device")
+        return false
     }
 
     fun calculate(

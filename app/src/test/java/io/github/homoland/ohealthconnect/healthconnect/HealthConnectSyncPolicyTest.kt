@@ -124,4 +124,30 @@ class HealthConnectSyncPolicyTest {
         assertTrue(HealthConnectSyncPolicy.parseWatermarks("{bad json").isEmpty())
         assertTrue(HealthConnectSyncPolicy.parseWatermarks(null).isEmpty())
     }
+
+    @Test
+    fun snapToLocalNoon_snapsMorningToYesterdayNoonAndEveningToTodayNoon() {
+        val zone = java.time.ZoneId.of("Asia/Shanghai")
+        val earlyMorning = java.time.ZonedDateTime.of(2026, 6, 11, 3, 15, 0, 0, zone).toInstant().toEpochMilli()
+        val expectedMorningNoon = java.time.ZonedDateTime.of(2026, 6, 10, 12, 0, 0, 0, zone).toInstant().toEpochMilli()
+        assertEquals(expectedMorningNoon, HealthConnectSyncPolicy.snapToLocalNoon(earlyMorning, zone))
+
+        val evening = java.time.ZonedDateTime.of(2026, 6, 11, 21, 30, 0, 0, zone).toInstant().toEpochMilli()
+        val expectedEveningNoon = java.time.ZonedDateTime.of(2026, 6, 11, 12, 0, 0, 0, zone).toInstant().toEpochMilli()
+        assertEquals(expectedEveningNoon, HealthConnectSyncPolicy.snapToLocalNoon(evening, zone))
+    }
+
+    @Test
+    fun isValidCallerBroadcast_enforcesIdentitySameUserAndPendingIntentProof() {
+        val modPkg = io.github.homoland.ohealthconnect.BuildConfig.APPLICATION_ID
+        val hook = io.github.homoland.ohealthconnect.hook.oppo.HealthConnectHook
+
+        assertTrue(hook.isValidCallerBroadcast(modPkg, 10250, 10123, modPkg, 10250))
+        org.junit.Assert.assertFalse(hook.isValidCallerBroadcast("com.evil.app", 10250, 10123, modPkg, 10250))
+        org.junit.Assert.assertFalse(hook.isValidCallerBroadcast(null, 10250, 10123, modPkg, 10250))
+        org.junit.Assert.assertFalse(hook.isValidCallerBroadcast(modPkg, -1, 10123, modPkg, 10250))
+        org.junit.Assert.assertFalse(hook.isValidCallerBroadcast(modPkg, 110250, 10123, modPkg, 110250))
+        org.junit.Assert.assertFalse(hook.isValidCallerBroadcast(modPkg, 10250, 10123, "com.evil.app", 10250))
+        org.junit.Assert.assertFalse(hook.isValidCallerBroadcast(modPkg, 10250, 10123, modPkg, 10999))
+    }
 }

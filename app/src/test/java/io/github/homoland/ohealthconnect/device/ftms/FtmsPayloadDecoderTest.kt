@@ -142,19 +142,19 @@ class FtmsPayloadDecoderTest {
 
     @Test
     fun decodeTreadmillData_handlesStandard1BytePaceAndLifeFitness2BytePace() {
-        // flags = 0x05E0: bit 0 clear (speed), bit 5 instPace, bit 6 avgPace, bit 7 energy, bit 8 HR, bit 10 elapsed
+        // flags = 0x05E0: bit 0 clear (speed), bit 5 instPace (0.1 km/min), bit 6 avgPace, bit 7 energy, bit 8 HR, bit 10 elapsed
         val sigBytes = byteArrayOf(
             0xE0.toByte(), 0x05,
-            0x20, 0x03, // speed = 800 (8.00 km/h)
-            75, // instPace = 7.5 min/km = 450 s/km
-            76, // avgPace
+            0xB0.toByte(), 0x04, // speed = 1200 (12.00 km/h)
+            2, // instPace = 0.2 km/min => 600 / 2 = 300 s/km
+            2, // avgPace
             0x32, 0x00, 0x00, 0x00, 0x00, // energy = 50 kcal
             0x8C.toByte(), // HR = 140 bpm
             0xF0.toByte(), 0x00, // elapsed = 240 s
         )
         val sig = FtmsPayloadDecoder.decodeTreadmillData(sigBytes)!!
-        assertEquals(800, sig.speedKmhX100)
-        assertEquals(450, sig.instantPaceSecPerKm)
+        assertEquals(1200, sig.speedKmhX100)
+        assertEquals(300, sig.instantPaceSecPerKm)
         assertEquals(50, sig.totalEnergyKcal)
         assertEquals(140, sig.heartRateBpm)
         assertEquals(240, sig.elapsedTimeSec)
@@ -364,5 +364,103 @@ class FtmsPayloadDecoderTest {
         assertEquals(FtmsMachineStatusKind.STARTED_OR_RESUMED, FtmsPayloadDecoder.decodeMachineStatus(byteArrayOf(0x04))!!.kind)
         assertEquals(FtmsMachineStatusKind.TARGET_CHANGED, FtmsPayloadDecoder.decodeMachineStatus(byteArrayOf(0x05, 0x64, 0x00))!!.kind)
         assertEquals(FtmsMachineStatusKind.CONTROL_PERMISSION_LOST, FtmsPayloadDecoder.decodeMachineStatus(byteArrayOf(0xFF.toByte()))!!.kind)
+    }
+
+    @Test
+    fun truncatedPacketsDoNotMisreadResidualBytesAsTrailingFields_andMachineTypeLookupMatchesUuid() {
+        // CrossTrainer (!moreData requires 2B speed, flags also sets bit 13 elapsed = 0x2000), only 1 byte payload after flags
+        val truncCross = FtmsPayloadDecoder.decodeCrossTrainerData(byteArrayOf(0x00, 0x20, 0x00, 0x99.toByte()))!!
+        assertNull(truncCross.speedKmhX100)
+        assertNull(truncCross.elapsedTimeSec)
+
+        // StepClimber (!moreData requires 2B floors + 2B steps, bit 7 elapsed = 0x0080): 3 bytes after flags truncates steps and must not leak byte 3 into elapsed
+        val truncStep = FtmsPayloadDecoder.decodeStepClimberData(byteArrayOf(0x80.toByte(), 0x00, 0x05, 0x00, 0x99.toByte()))!!
+        assertEquals(5, truncStep.floorCount)
+        assertNull(truncStep.stepCount)
+        assertNull(truncStep.elapsedTimeSec)
+
+        // StairClimber (!moreData requires 2B floors, bit 8 elapsed = 0x0100), only 1 byte after flags
+        val truncStair = FtmsPayloadDecoder.decodeStairClimberData(byteArrayOf(0x00, 0x01, 0x05))!!
+        assertNull(truncStair.floorCount)
+        assertNull(truncStair.elapsedTimeSec)
+
+        // Rower (!moreData requires 1B rate + 2B count, bit 11 elapsed = 0x0800): 2 bytes after flags yields rate and truncates count/elapsed
+        val truncRower = FtmsPayloadDecoder.decodeRowerData(byteArrayOf(0x00, 0x08, 0x28, 0x10))!!
+        assertEquals(20, truncRower.strokeRateSpm)
+        assertNull(truncRower.stepCount)
+        assertNull(truncRower.elapsedTimeSec)
+
+        // IndoorBike (!moreData requires 2B speed, bit 11 elapsed = 0x0800), only 1 byte after flags
+        val truncBike = FtmsPayloadDecoder.decodeIndoorBikeData(byteArrayOf(0x00, 0x08, 0x55))!!
+        assertNull(truncBike.speedKmhX100)
+        assertNull(truncBike.elapsedTimeSec)
+
+        // Data-driven FtmsMachineType lookups
+        for (t in FtmsMachineType.dataTypes) {
+            assertEquals(t, FtmsMachineType.fromAdvertBitmap(t.advertBitMask))
+            assertEquals(t, FtmsMachineType.fromDataCharUuid(t.dataCharUuid!!))
+        }
+        assertNull(FtmsMachineType.fromAdvertBitmap(0))
+        assertNull(FtmsMachineType.fromDataCharUuid(FtmsUuids.HRS_SERVICE))
+    }
+
+    @Test
+    fun decodeIndoorBike_handlesTruncatedStandardLfInvertedGateAndCscCoasting() {
+        // 2-byte truncated standard 0x2AD2 (flags=0x0001: moreData=true, no cadence -> length=2 matches standard, not LF +2B)
+        val stdMinimal = FtmsPayloadDecoder.decodeIndoorBikeData(byteArrayOf(0x01, 0x00))!!
+        assertTrue(stdMinimal.moreData)
+        assertNull(stdMinimal.speedKmhX100)
+        assertNull(stdMinimal.cadenceRpmOrSpm)
+
+        // Truncated 2-byte packet claiming speed (flags=0x0000 -> speed missing) -> null speed & null LF cadence
+        val truncatedBike = FtmsPayloadDecoder.decodeIndoorBikeData(byteArrayOf(0x00, 0x00))!!
+        assertNull(truncatedBike.speedKmhX100)
+        assertNull(truncatedBike.cadenceRpmOrSpm)
+
+        // LF 0x2AD2 with bit 2 == 0 and exact +2B cadence payload (flags=0x0000 -> speed 2B + LF cadence 2B = 6B)
+        val lfBike = FtmsPayloadDecoder.decodeIndoorBikeData(
+            byteArrayOf(0x00, 0x00, 0xB0.toByte(), 0x04, 0x96.toByte(), 0x00),
+        )!!
+        assertEquals(1200, lfBike.speedKmhX100)
+        assertEquals(75, lfBike.cadenceRpmOrSpm)
+
+        // Standard 0x2AD2 with bit 2 == 1 gates off LF inversion even when size is 6B
+        val stdCadence = FtmsPayloadDecoder.decodeIndoorBikeData(
+            byteArrayOf(0x04, 0x00, 0xB0.toByte(), 0x04, 0x96.toByte(), 0x00),
+        )!!
+        assertEquals(1200, stdCadence.speedKmhX100)
+        assertEquals(75, stdCadence.cadenceRpmOrSpm)
+
+        // LF 0x2AD2 with bit 2 == 1 when cadence IS omitted (length matches inverted LF length, not standard)
+        // flags = 0x0A54: bit 0 clear (speed 2B), bit 2 set (LF omits cadence!), bit 4 dist (3B), bit 6 power (2B), bit 9 HR (1B), bit 11 elapsed (2B) => total 12B
+        val lfBit2Omitted = FtmsPayloadDecoder.decodeIndoorBikeData(
+            byteArrayOf(
+                0x54, 0x0A,
+                0xC4.toByte(), 0x09, // speed = 2500
+                0xDC.toByte(), 0x05, 0x00, // dist = 1500 m (NOT shifted by +2B cadence!)
+                0xDC.toByte(), 0x00, // power = 220 W
+                0x98.toByte(), // HR = 152 bpm
+                0x58, 0x02, // elapsed = 600 s
+            ),
+        )!!
+        assertEquals(2500, lfBit2Omitted.speedKmhX100)
+        assertNull(lfBit2Omitted.cadenceRpmOrSpm)
+        assertEquals(1500, lfBit2Omitted.totalDistanceMeters)
+        assertEquals(220, lfBit2Omitted.instantPowerWatts)
+        assertEquals(152, lfBit2Omitted.heartRateBpm)
+        assertEquals(600, lfBit2Omitted.elapsedTimeSec)
+
+        // CSC coasting: identical wheel/crank revolutions and timestamps yield 0 speed and 0 cadence
+        val cscBytes = byteArrayOf(
+            0x03,
+            0x64, 0x00, 0x00, 0x00, // wheelRevs = 100
+            0x00, 0x08,             // wheelTime = 2048
+            0x14, 0x00,             // crankRevs = 20
+            0x00, 0x08,             // crankTime = 2048
+        )
+        val first = FtmsPayloadDecoder.decodeCscMeasurement(cscBytes)!!
+        val coasting = FtmsPayloadDecoder.decodeCscMeasurement(cscBytes, prevState = first.state)!!
+        assertEquals(0, coasting.sample.speedKmhX100)
+        assertEquals(0, coasting.sample.cadenceRpmOrSpm)
     }
 }

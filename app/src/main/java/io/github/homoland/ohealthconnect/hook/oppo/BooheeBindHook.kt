@@ -17,44 +17,67 @@ object BooheeBindHook {
             val driver = model?.let(DeviceRegistry::byModel) ?: return@hookAll chain.proceed()
             val onSuccess = args[1]
             val onFail = args[2]
+            val bindRef = AutoMeasureLauncher.activeBindActivity()
             OppoReflect.postMain {
+                val bindAct = bindRef?.get()
+                if ((bindAct != null && (bindAct.isFinishing || bindAct.isDestroyed)) ||
+                    AutoMeasureLauncher.isBindActivityDead()
+                ) {
+                    return@postMain
+                }
+                var ticket: OppoAfuRuntime.Ticket? = null
                 try {
                     val context = checkNotNull(OppoReflect.context()) { "OPPO context unavailable" }
                     val mac = checkNotNull(OppoReflect.readString(device, "getMac", "mac"))
                     val manager = checkNotNull(OppoReflect.readField(binder, "d", "manager"))
                     OppoAfuRuntime.stopAll()
                     pauseNative(cl, manager)
-                    val ticket = OppoAfuRuntime.Ticket(OppoAccount.key(cl), mac, model)
-                    OppoAfuRuntime.bind = ticket
+                    val created = OppoAfuRuntime.Ticket(OppoAccount.key(cl), mac, model)
+                    ticket = created
+                    OppoAfuRuntime.bind = created
                     driver.verifyForBind(
                         context,
                         mac,
                         {
-                            if (ticket.valid(cl)) {
+                            if (created.valid(cl)) {
                                 try {
                                     OppoReflect.call(manager, "j", mac)
-                                    BridgeBindingStore.add(context, ticket.account, mac, model)
+                                    BridgeBindingStore.add(context, created.account, mac, model)
+                                    BooheeDeviceOverlayHook.clearUnbound(created.account, mac)
                                     notifyBindSuccess(cl, binder, device, onSuccess, onFail)
                                 } catch (error: Exception) {
                                     BridgeLog.e("bridge bind callback failed", error)
-                                    OppoReflect.callFirst(onFail, listOf("invoke"), error.message ?: "bind callback failed")
+                                    runCatching {
+                                        OppoReflect.callFirst(onFail, listOf("invoke"), error.message ?: "bind callback failed")
+                                    }
                                 } finally {
-                                    ticket.active = false
-                                    if (OppoAfuRuntime.bind === ticket) OppoAfuRuntime.bind = null
+                                    created.active = false
+                                    if (OppoAfuRuntime.bind === created) OppoAfuRuntime.bind = null
                                 }
                             }
                         },
                         { error ->
-                            if (ticket.valid(cl)) {
-                                ticket.active = false
-                                if (OppoAfuRuntime.bind === ticket) OppoAfuRuntime.bind = null
-                                OppoReflect.callFirst(onFail, listOf("invoke"), error.message ?: "bind failed")
+                            if (created.valid(cl)) {
+                                try {
+                                    runCatching {
+                                        OppoReflect.callFirst(onFail, listOf("invoke"), error.message ?: "bind failed")
+                                    }
+                                } finally {
+                                    created.active = false
+                                    if (OppoAfuRuntime.bind === created) OppoAfuRuntime.bind = null
+                                }
                             }
                         },
                     )
                 } catch (error: Exception) {
+                    ticket?.let {
+                        it.cancel()
+                        if (OppoAfuRuntime.bind === it) OppoAfuRuntime.bind = null
+                    }
                     BridgeLog.e("bridge bind failed", error)
-                    OppoReflect.callFirst(onFail, listOf("invoke"), error.message ?: "bind failed")
+                    runCatching {
+                        OppoReflect.callFirst(onFail, listOf("invoke"), error.message ?: "bind failed")
+                    }
                 }
             }
             null

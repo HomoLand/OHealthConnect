@@ -173,4 +173,75 @@ class FtmsAdvertParserTest {
             ),
         )
     }
+
+    @Test
+    fun unknownNameWithZeroBitmap_returnsUnknown_whileTreadmillNameReturnsTreadmill() {
+        val unknown = FtmsAdvertParser.parse(
+            mac = "22:33:44:55:66:01",
+            name = "GenericCardio-99",
+            serviceUuids = listOf(FtmsUuids.FTMS_SERVICE),
+            ftmsServiceData = byteArrayOf(0x01, 0x00, 0x00),
+            rssi = -60,
+        )!!
+        assertEquals(FtmsMachineType.UNKNOWN, unknown.machineType)
+
+        val treadmill = FtmsAdvertParser.parse(
+            mac = "22:33:44:55:66:02",
+            name = "Treadmill-01",
+            serviceUuids = listOf(FtmsUuids.FTMS_SERVICE),
+            ftmsServiceData = byteArrayOf(0x01, 0x00, 0x00),
+            rssi = -60,
+        )!!
+        assertEquals(FtmsMachineType.TREADMILL, treadmill.machineType)
+    }
+
+    @Test
+    fun parseSyncedLifeFitnessCsafeIdsAndNon18CharNames() {
+        // Newly synced CSAFE IDs from LFBleDeviceHelper.e + short (>=5 char) LF... names ending in 3 digits
+        val shortTreadmill = FtmsAdvertParser.parse(
+            mac = "02:aa:bb:cc:00:41",
+            name = "LF041",
+            serviceUuids = listOf(FtmsUuids.FTMS_SERVICE),
+            ftmsServiceData = null,
+            rssi = -55,
+        )!!
+        assertEquals(FtmsMachineType.TREADMILL, shortTreadmill.machineType)
+        assertEquals(FtmsVendor.LIFE_FITNESS, shortTreadmill.vendor)
+
+        val powerMill10 = FtmsAdvertParser.parse(
+            mac = "02:aa:bb:cc:00:10",
+            name = "LF1234010",
+            serviceUuids = listOf(FtmsUuids.LIFE_FITNESS_CONTROL_SERVICE),
+            ftmsServiceData = null,
+            rssi = -56,
+        )!!
+        assertEquals(FtmsMachineType.STAIR_CLIMBER, powerMill10.machineType)
+
+        val cross136 = FtmsAdvertParser.parse(
+            mac = "02:aa:bb:cc:01:36",
+            name = "LF002AABBCC0136136",
+            serviceUuids = listOf(FtmsUuids.LIFE_FITNESS_CONTROL_SERVICE),
+            ftmsServiceData = null,
+            rssi = -57,
+        )!!
+        assertEquals(FtmsMachineType.CROSS_TRAINER, cross136.machineType)
+
+        val bike268 = FtmsAdvertParser.parse(
+            mac = "02:aa:bb:cc:02:68",
+            name = "LF002AABBCC0268268",
+            serviceUuids = listOf(FtmsUuids.LIFE_FITNESS_CONTROL_SERVICE),
+            ftmsServiceData = null,
+            rssi = -58,
+        )!!
+        assertEquals(FtmsMachineType.INDOOR_BIKE, bike268.machineType)
+
+        val treadmill266 = FtmsAdvertParser.parse(
+            mac = "02:aa:bb:cc:02:66",
+            name = "LF002AABBCC0266266",
+            serviceUuids = listOf(FtmsUuids.LIFE_FITNESS_CONTROL_SERVICE),
+            ftmsServiceData = null,
+            rssi = -58,
+        )!!
+        assertEquals(FtmsMachineType.TREADMILL, treadmill266.machineType)
+    }
 }

@@ -10,6 +10,12 @@ internal data class WristTempPoint(
     val valueCentiC: Int,
     val baseLineCentiC: Int,
     val deviceModel: String?,
+    val confidence: Int = 1,
+)
+
+internal data class WristTempGroupedResult(
+    val sessions: List<WristTempSession>,
+    val supersededStatClientIds: List<String> = emptyList(),
 )
 
 internal data class WristTempDailyStat(
@@ -107,50 +113,121 @@ internal object WristTempSessionGrouper {
         zoneOffsetProvider: (Long) -> Int = { ts ->
             zoneId.rules.getOffset(Instant.ofEpochMilli(ts)).totalSeconds
         },
-    ): List<WristTempSession> {
+        nowMs: Long = System.currentTimeMillis(),
+        minStatDate: LocalDate? = null,
+    ): List<WristTempSession> = groupWithStatsDetailed(
+        points = points,
+        dailyStats = dailyStats,
+        zoneId = zoneId,
+        zoneOffsetProvider = zoneOffsetProvider,
+        nowMs = nowMs,
+        minStatDate = minStatDate,
+    ).sessions
+
+    fun groupWithStatsDetailed(
+        points: List<WristTempPoint>,
+        dailyStats: List<WristTempDailyStat>,
+        zoneId: ZoneId = ZoneId.systemDefault(),
+        zoneOffsetProvider: (Long) -> Int = { ts ->
+            zoneId.rules.getOffset(Instant.ofEpochMilli(ts)).totalSeconds
+        },
+        nowMs: Long = System.currentTimeMillis(),
+        minStatDate: LocalDate? = null,
+    ): WristTempGroupedResult {
         val dailyBaselines = LinkedHashMap<Int, Int>()
         dailyStats
             .sortedByDescending { it.confidence }
             .forEach { stat ->
-                if (stat.dateYyyyMmDd > 0 && stat.baselineCentiC in VALID_TEMP_CENTI_C_RANGE) {
+                if (stat.confidence > 0 && stat.dateYyyyMmDd > 0 && stat.baselineCentiC in VALID_TEMP_CENTI_C_RANGE) {
                     dailyBaselines.putIfAbsent(stat.dateYyyyMmDd, stat.baselineCentiC)
                 }
             }
 
-        val resolvedPoints = points.map { pt ->
-            if (pt.timestampMs > 0L &&
-                pt.valueCentiC in VALID_TEMP_CENTI_C_RANGE &&
-                pt.baseLineCentiC !in VALID_TEMP_CENTI_C_RANGE
-            ) {
-                val localDate = Instant.ofEpochMilli(pt.timestampMs).atZone(zoneId).toLocalDate()
-                val fallbackBaseline = dailyBaselines[toYyyyMmDd(localDate)]
-                    ?: dailyBaselines[toYyyyMmDd(localDate.plusDays(1))]
-                    ?: dailyBaselines[toYyyyMmDd(localDate.minusDays(1))]
-                if (fallbackBaseline != null) pt.copy(baseLineCentiC = fallbackBaseline) else pt
+        val validPoints = points
+            .asSequence()
+            .filter { it.timestampMs > 0L && it.valueCentiC in VALID_TEMP_CENTI_C_RANGE }
+            .sortedWith(compareBy<WristTempPoint> { it.timestampMs }.thenByDescending { it.confidence })
+            .distinctBy { it.timestampMs }
+            .toList()
+
+        val clusters = mutableListOf<MutableList<WristTempPoint>>()
+        var currentCluster = mutableListOf<WristTempPoint>()
+        var clusterExplicitBaseline: Int? = null
+        for (pt in validPoints) {
+            val prev = currentCluster.lastOrNull()
+            val ptExplicit = pt.baseLineCentiC.takeIf { it in VALID_TEMP_CENTI_C_RANGE }
+            val mismatchBaseline = clusterExplicitBaseline != null && ptExplicit != null && ptExplicit != clusterExplicitBaseline
+            if (prev == null) {
+                currentCluster += pt
+                if (ptExplicit != null) clusterExplicitBaseline = ptExplicit
+            } else if (pt.timestampMs - prev.timestampMs <= MAX_GAP_MS && !mismatchBaseline) {
+                currentCluster += pt
+                if (clusterExplicitBaseline == null && ptExplicit != null) clusterExplicitBaseline = ptExplicit
             } else {
-                pt
+                clusters += currentCluster
+                currentCluster = mutableListOf(pt)
+                clusterExplicitBaseline = ptExplicit
+            }
+        }
+        if (currentCluster.isNotEmpty()) clusters += currentCluster
+
+        val resolvedPoints = mutableListOf<WristTempPoint>()
+        for (cluster in clusters) {
+            val explicitBaseline = cluster.firstNotNullOfOrNull { pt ->
+                pt.baseLineCentiC.takeIf { it in VALID_TEMP_CENTI_C_RANGE }
+            }
+            val clusterBaseline = explicitBaseline ?: run {
+                val wakeDateTime = Instant.ofEpochMilli(cluster.last().timestampMs).atZone(zoneId).toLocalDateTime()
+                val wakeDate = wakeDateTime.toLocalDate()
+                if (wakeDateTime.hour >= 18) {
+                    dailyBaselines[toYyyyMmDd(wakeDate.plusDays(1))]
+                        ?: dailyBaselines[toYyyyMmDd(wakeDate)]
+                        ?: dailyBaselines[toYyyyMmDd(wakeDate.minusDays(1))]
+                } else {
+                    dailyBaselines[toYyyyMmDd(wakeDate)]
+                        ?: dailyBaselines[toYyyyMmDd(wakeDate.plusDays(1))]
+                        ?: dailyBaselines[toYyyyMmDd(wakeDate.minusDays(1))]
+                }
+            }
+            if (clusterBaseline != null) {
+                for (pt in cluster) {
+                    resolvedPoints += pt.copy(baseLineCentiC = clusterBaseline)
+                }
             }
         }
 
         val sessions = group(resolvedPoints, zoneOffsetProvider).toMutableList()
         val coveredDates = HashSet<Int>()
+        val supersededClientIds = LinkedHashSet<String>()
         sessions.forEach { session ->
-            coveredDates += toYyyyMmDd(Instant.ofEpochMilli(session.startTimeMs).atZone(zoneId).toLocalDate())
-            coveredDates += toYyyyMmDd(Instant.ofEpochMilli(session.endTimeMs).atZone(zoneId).toLocalDate())
+            val refTs = session.deltas.lastOrNull()?.timestampMs
+                ?: (session.endTimeMs - SINGLE_POINT_MIN_SPAN_MS).coerceAtLeast(session.startTimeMs)
+            val localDate = Instant.ofEpochMilli(refTs).atZone(zoneId).toLocalDate()
+            val yyyymmdd = toYyyyMmDd(localDate)
+            coveredDates += yyyymmdd
+            val date0600Ms = localDate.atTime(6, 0).atZone(zoneId).toInstant().toEpochMilli()
+            if (sessions.none { it.startTimeMs == date0600Ms }) {
+                supersededClientIds += "ohealthconnect-skintemp-$date0600Ms"
+            }
         }
 
+        val minStatYyyyMmDd = minStatDate?.let(::toYyyyMmDd)
         dailyStats
             .sortedWith(compareBy<WristTempDailyStat> { it.dateYyyyMmDd }.thenByDescending { it.confidence })
             .forEach { stat ->
                 if (stat.confidence <= 0 ||
                     stat.valueCentiC !in VALID_TEMP_CENTI_C_RANGE ||
-                    stat.baselineCentiC !in VALID_TEMP_CENTI_C_RANGE ||
-                    !coveredDates.add(stat.dateYyyyMmDd)
+                    stat.baselineCentiC !in VALID_TEMP_CENTI_C_RANGE
                 ) {
+                    return@forEach
+                }
+                if (minStatYyyyMmDd != null && stat.dateYyyyMmDd < minStatYyyyMmDd) {
                     return@forEach
                 }
                 val date = parseYyyyMmDd(stat.dateYyyyMmDd) ?: return@forEach
                 val startMs = date.atTime(6, 0).atZone(zoneId).toInstant().toEpochMilli()
+                if (startMs > nowMs) return@forEach
+                if (!coveredDates.add(stat.dateYyyyMmDd)) return@forEach
                 val endMs = startMs + SINGLE_POINT_MIN_SPAN_MS
                 val baselineC = round2(stat.baselineCentiC / 100.0)
                 val deltaC = round2((stat.valueCentiC - stat.baselineCentiC) / 100.0)
@@ -164,7 +241,10 @@ internal object WristTempSessionGrouper {
                 )
             }
 
-        return sessions.sortedBy { it.startTimeMs }
+        return WristTempGroupedResult(
+            sessions = sessions.sortedBy { it.startTimeMs },
+            supersededStatClientIds = supersededClientIds.toList(),
+        )
     }
 
     private fun toYyyyMmDd(date: LocalDate): Int =

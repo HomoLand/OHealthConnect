@@ -165,6 +165,7 @@ internal class EcoRxChannel(
     private var expectedFrames = 0
     private var currentType: Byte = 0
     private val fragments = TreeMap<Int, ByteArray>()
+    val hasPendingFrames: Boolean get() = expectedFrames > 0
 
     fun onRxNotify(packet: ByteArray) {
         if (packet.size < 3) return

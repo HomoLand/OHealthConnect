@@ -282,6 +282,32 @@ class EcoBleProtocolTest {
         assertEquals(530L, sharedPt8[7] as Long)
     }
 
+    @Test
+    fun rxChannelTracksHasPendingFramesOnlyDuringIncompleteMultiFrameTransfer() {
+        val acks = mutableListOf<ByteArray>()
+        val messages = mutableListOf<Pair<Byte, ByteArray>>()
+        val rx = EcoRxChannel(
+            writeAck = { acks += it },
+            onMessage = { type, payload -> messages += type to payload },
+        )
+        assertFalse(rx.hasPendingFrames)
+
+        // Single command stays complete with no pending frames
+        rx.onRxNotify(EcoChannelFrame.encodeSingleCmd(1, byteArrayOf(0x11, 0x22)))
+        assertFalse(rx.hasPendingFrames)
+        assertEquals(1, messages.size)
+
+        // Multi-frame CMD(2 frames) sets hasPendingFrames = true until frame 2 arrives
+        rx.onRxNotify(EcoChannelFrame.encodeCmd(2, 2))
+        assertTrue(rx.hasPendingFrames)
+        rx.onRxNotify(EcoChannelFrame.encodeData(1, byteArrayOf(1, 2, 3, 4), 0, 2))
+        assertTrue(rx.hasPendingFrames)
+        rx.onRxNotify(EcoChannelFrame.encodeData(2, byteArrayOf(1, 2, 3, 4), 2, 4))
+        assertFalse(rx.hasPendingFrames)
+        assertEquals(2, messages.size)
+        assertArrayEquals(byteArrayOf(1, 2, 3, 4), messages[1].second)
+    }
+
     private fun decodeProtoMap(bytes: ByteArray): Map<Int, Any> {
         val result = linkedMapOf<Int, Any>()
         var pos = 0

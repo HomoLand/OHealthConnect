@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.os.Looper
+import io.github.homoland.ohealthconnect.BridgeFormat
 import io.github.homoland.ohealthconnect.BridgeLog
 import io.github.homoland.ohealthconnect.device.*
 import io.github.homoland.ohealthconnect.hook.oppo.AutoMeasureLauncher
@@ -13,7 +14,7 @@ internal class MiScaleDriver(override val model: String) : HistoryDeviceDriver {
     private val v2 get() = model == XiaomiModels.V2
     private val sessions = mutableMapOf<String, MiScaleGattSession>()
     private val passiveScans = mutableMapOf<String, () -> Unit>()
-    private fun key(mac: String) = mac.uppercase(Locale.ROOT)
+    private fun key(mac: String) = BridgeFormat.normalizeMacKey(mac)
     override fun hasSession(mac: String): Boolean {
         val k = key(mac)
         return sessions.containsKey(k) || passiveScans.containsKey(k)
@@ -87,8 +88,9 @@ internal class MiScaleDriver(override val model: String) : HistoryDeviceDriver {
         try {
             val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter ?: error("蓝牙不可用")
             check(adapter.isEnabled) { "请开启蓝牙" }
+            val normalizedMac = BridgeFormat.normalizeMac(mac) ?: error("体脂秤 MAC 地址无效")
             lateinit var session: MiScaleGattSession
-            session = MiScaleGattSession(context, adapter.getRemoteDevice(mac), v2, mode, verified, live, final, history, onConnected, failed) { sessions.remove(key(mac), session) }
+            session = MiScaleGattSession(context, adapter.getRemoteDevice(normalizedMac), v2, mode, verified, live, final, history, onConnected, failed) { sessions.remove(key(mac), session) }
             sessions[key(mac)] = session; session.connect()
         } catch (error: Exception) { failed(error) }
     }

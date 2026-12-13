@@ -28,21 +28,27 @@ internal class AfuGattQueue(
     @SuppressLint("MissingPermission")
     fun enqueueDescriptor(descriptor: BluetoothGattDescriptor, value: ByteArray, description: String, done: () -> Unit = {}) {
         val bytes = value.copyOf()
-        operations.enqueue(descriptor, description, {
-            val gatt = gattProvider() ?: return@enqueue false
-            gatt.writeDescriptor(descriptor, bytes) == BluetoothStatusCodes.SUCCESS
+        operations.enqueueResult(descriptor, description, {
+            val gatt = gattProvider() ?: return@enqueueResult AfuOperationQueue.StartStatus.FAILED
+            mapWriteStatus(gatt.writeDescriptor(descriptor, bytes))
         }, done)
     }
 
     @SuppressLint("MissingPermission")
     fun enqueueWrite(characteristic: BluetoothGattCharacteristic, value: ByteArray, description: String, done: () -> Unit = {}) {
         val bytes = value.copyOf()
-        operations.enqueue(characteristic, description, {
-            val gatt = gattProvider() ?: return@enqueue false
+        operations.enqueueResult(characteristic, description, {
+            val gatt = gattProvider() ?: return@enqueueResult AfuOperationQueue.StartStatus.FAILED
             val type = if ((characteristic.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0)
                 BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT else BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-            gatt.writeCharacteristic(characteristic, bytes, type) == BluetoothStatusCodes.SUCCESS
+            mapWriteStatus(gatt.writeCharacteristic(characteristic, bytes, type))
         }, done)
+    }
+
+    private fun mapWriteStatus(status: Int): AfuOperationQueue.StartStatus = when (status) {
+        BluetoothStatusCodes.SUCCESS -> AfuOperationQueue.StartStatus.STARTED
+        BluetoothStatusCodes.ERROR_GATT_WRITE_REQUEST_BUSY -> AfuOperationQueue.StartStatus.BUSY
+        else -> AfuOperationQueue.StartStatus.FAILED
     }
 
     fun onDescriptorWrite(descriptor: BluetoothGattDescriptor, status: Int) = operations.complete(descriptor, status == BluetoothGatt.GATT_SUCCESS)

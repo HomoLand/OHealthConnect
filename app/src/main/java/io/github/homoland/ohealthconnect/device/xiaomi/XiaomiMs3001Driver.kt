@@ -5,6 +5,7 @@ import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import io.github.homoland.ohealthconnect.BridgeFormat
 import io.github.homoland.ohealthconnect.BridgeLog
 import io.github.homoland.ohealthconnect.device.BridgeDevice
 import io.github.homoland.ohealthconnect.device.DeviceDriver
@@ -74,9 +75,9 @@ internal class XiaomiMs3001Driver : DeviceDriver, HistoryDeviceDriver {
     private val lastImportedSec = ConcurrentHashMap<String, Long>()
     private val lastDeliveredSec = ConcurrentHashMap<String, Long>()
 
-    private fun norm(mac: String) = mac.uppercase(Locale.ROOT)
+    private fun norm(mac: String) = BridgeFormat.normalizeMacKey(mac)
 
-    fun prepareHandoffToMeasure(mac: String): Boolean {
+    override fun prepareHandoffToMeasure(mac: String): Boolean {
         val key = norm(mac)
         if (pendingHandoff[key]?.connected == true) return true
         val hs = historySessions[key] ?: return false
@@ -94,7 +95,7 @@ internal class XiaomiMs3001Driver : DeviceDriver, HistoryDeviceDriver {
         return true
     }
 
-    fun hasPendingHandoff(mac: String): Boolean = pendingHandoff[norm(mac)]?.connected == true
+    override fun hasPendingHandoff(mac: String): Boolean = pendingHandoff[norm(mac)]?.connected == true
 
     override fun hasSession(mac: String): Boolean {
         val key = norm(mac)
@@ -175,6 +176,7 @@ internal class XiaomiMs3001Driver : DeviceDriver, HistoryDeviceDriver {
                 forceRefresh = true,
                 done = { cred, _ ->
                     cred.token.fill(0)
+                    cred.fallbackToken?.fill(0)
                     if (cancelled.get() || !session.active) return@resolveEcoCredential
                     historySessions.remove(key, session)
                     BridgeLog.i("MS3001 verified for bind via Mi Fitness Eco BLE credential")
@@ -287,11 +289,29 @@ internal class XiaomiMs3001Driver : DeviceDriver, HistoryDeviceDriver {
         session.timeoutTask = timeoutTask
         session.main.postDelayed(timeoutTask, MEASURE_TIMEOUT_MS)
 
+        var triedFreshBle = false
+        var launchCredImpl: ((Boolean) -> Unit)? = null
+        fun launchCredentialAndBle(forceRefresh: Boolean) {
+            launchCredImpl?.invoke(forceRefresh)
+        }
+
+        lateinit var startCloudFallbackImpl: (Throwable?) -> Unit
+        fun startCloudFallback(bleFallbackError: Throwable? = null) {
+            startCloudFallbackImpl(bleFallbackError)
+        }
+
         fun adoptHandoff(): Boolean {
             val handedOff = pendingHandoff.remove(key) ?: return false
             if (!handedOff.connected) {
                 handedOff.disconnect()
                 return false
+            }
+            val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
+            if (adapter == null || !adapter.isEnabled) {
+                handedOff.disconnect()
+                BridgeLog.i("MS3001 Bluetooth disabled during handoff, falling back to Mi Cloud polling")
+                startCloudFallback(IllegalStateException("请开启蓝牙后重新测量"))
+                return true
             }
             session.gattSession = handedOff
             session.bleConnected = true
@@ -308,8 +328,25 @@ internal class XiaomiMs3001Driver : DeviceDriver, HistoryDeviceDriver {
                 onConnected = { connected -> session.bleConnected = connected },
                 failed = { err ->
                     if (session.gattSession === handedOff) session.gattSession = null
-                    BridgeLog.e("MS3001 handed-off BLE session failed", err)
-                    finishError(err)
+                    session.bleConnected = false
+                    if (!session.cancelled.get() && !session.delivered.get() && !triedFreshBle) {
+                        triedFreshBle = true
+                        val authMismatch = isAuthMismatchError(err)
+                        if (authMismatch) {
+                            BridgeLog.i("MS3001 handed-off BLE key rejected; clearing cache and retrying fresh BLE")
+                            runCatching {
+                                val account = OppoAccount.key(context.classLoader)
+                                HostCredentialCache.remove(context, account, mac)
+                            }
+                            launchCredentialAndBle(true)
+                        } else {
+                            BridgeLog.i("MS3001 handed-off BLE session dropped (${err.message}); retrying fresh BLE session")
+                            launchCredentialAndBle(false)
+                        }
+                    } else {
+                        BridgeLog.e("MS3001 handed-off BLE session failed", err)
+                        finishError(err)
+                    }
                 },
                 closed = {
                     session.bleConnected = false
@@ -320,10 +357,8 @@ internal class XiaomiMs3001Driver : DeviceDriver, HistoryDeviceDriver {
             return true
         }
 
-        if (adoptHandoff()) return
-
-        fun startCloudFallback() {
-            if (session.cancelled.get() || session.delivered.get()) return
+        startCloudFallbackImpl = cloudImpl@{ bleFallbackError ->
+            if (session.cancelled.get() || session.delivered.get()) return@cloudImpl
             try {
                 session.cancelCloud = MiHomeBridgeClient.scaleHistory(
                     context,
@@ -350,7 +385,7 @@ internal class XiaomiMs3001Driver : DeviceDriver, HistoryDeviceDriver {
                     failed = { err ->
                         if (session.cancelled.get() || session.delivered.get()) return@scaleHistory
                         if (isTerminalCloudError(err)) {
-                            finishError(toCloudTerminalError(err))
+                            finishError(bleFallbackError ?: toCloudTerminalError(err))
                             return@scaleHistory
                         }
                         BridgeLog.e("MS3001 initial cloud check failed; starting polling", err)
@@ -359,12 +394,12 @@ internal class XiaomiMs3001Driver : DeviceDriver, HistoryDeviceDriver {
                     },
                 )
             } catch (error: Exception) {
-                finishError(error)
+                finishError(bleFallbackError ?: error)
             }
         }
 
-        fun launchCredentialAndBle(forceRefresh: Boolean) {
-            if (session.cancelled.get() || session.delivered.get()) return
+        launchCredImpl = launchImpl@{ forceRefresh ->
+            if (session.cancelled.get() || session.delivered.get()) return@launchImpl
             try {
                 session.cancelCred = resolveEcoCredential(
                     context,
@@ -373,17 +408,15 @@ internal class XiaomiMs3001Driver : DeviceDriver, HistoryDeviceDriver {
                     done = { cred, fromCache ->
                         if (session.cancelled.get() || session.delivered.get()) {
                             cred.token.fill(0)
+                            cred.fallbackToken?.fill(0)
                             return@resolveEcoCredential
                         }
                         val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
                         if (adapter == null || !adapter.isEnabled) {
                             cred.token.fill(0)
-                            if (fromCache) {
-                                finishError(IllegalStateException("请开启蓝牙后重新测量"))
-                            } else {
-                                BridgeLog.i("MS3001 Bluetooth disabled, falling back to Mi Cloud polling")
-                                startCloudFallback()
-                            }
+                            cred.fallbackToken?.fill(0)
+                            BridgeLog.i("MS3001 Bluetooth disabled, falling back to Mi Cloud polling")
+                            startCloudFallback(IllegalStateException("请开启蓝牙后重新测量"))
                             return@resolveEcoCredential
                         }
                         try {
@@ -412,12 +445,12 @@ internal class XiaomiMs3001Driver : DeviceDriver, HistoryDeviceDriver {
                                             }
                                         }
                                         launchCredentialAndBle(forceRefresh = true)
-                                    } else if (fromCache || isAuthMismatchError(err)) {
-                                        BridgeLog.e("MS3001 direct BLE session failed (fromCache=$fromCache)", err)
+                                    } else if (isAuthMismatchError(err)) {
+                                        BridgeLog.e("MS3001 direct BLE session failed (auth mismatch)", err)
                                         finishError(err)
                                     } else {
-                                        BridgeLog.e("MS3001 direct BLE session failed; falling back to Mi Cloud polling", err)
-                                        startCloudFallback()
+                                        BridgeLog.e("MS3001 direct BLE session failed (fromCache=$fromCache); falling back to Mi Cloud polling", err)
+                                        startCloudFallback(err)
                                     }
                                 },
                                 closed = {
@@ -431,7 +464,8 @@ internal class XiaomiMs3001Driver : DeviceDriver, HistoryDeviceDriver {
                             gattSession.connect()
                         } catch (error: Exception) {
                             cred.token.fill(0)
-                            if (fromCache) finishError(error) else startCloudFallback()
+                            cred.fallbackToken?.fill(0)
+                            startCloudFallback(error)
                         }
                     },
                     failed = { err ->
@@ -454,7 +488,8 @@ internal class XiaomiMs3001Driver : DeviceDriver, HistoryDeviceDriver {
             }
         }
 
-        launchCredentialAndBle(forceRefresh = false)
+        if (adoptHandoff()) return
+        launchCredentialAndBle(false)
     }
 
     private fun startCloudPolling(
@@ -558,16 +593,26 @@ internal class XiaomiMs3001Driver : DeviceDriver, HistoryDeviceDriver {
                     },
                     failed = { error ->
                         if (session.gattSession === keepAliveGatt) session.gattSession = null
+                        session.active = false
+                        session.connected = false
+                        session.cancelCloud?.invoke()
+                        session.cancelCloud = null
+                        historySessions.remove(key, session)
                         BridgeLog.i("MS3001 keep-alive BLE paused: ${error.message}")
                         if (isAuthMismatchError(error)) {
                             runCatching { HostCredentialCache.remove(context, account, mac) }
                         }
+                        onConnected(false)
                     },
                     closed = {
                         if (session.gattSession === keepAliveGatt) {
                             session.gattSession = null
+                            session.active = false
                             session.connected = false
-                            if (session.active) onConnected(false)
+                            session.cancelCloud?.invoke()
+                            session.cancelCloud = null
+                            historySessions.remove(key, session)
+                            onConnected(false)
                         }
                     },
                     keepAliveMode = true,
@@ -637,7 +682,7 @@ internal class XiaomiMs3001Driver : DeviceDriver, HistoryDeviceDriver {
 
     private fun isTerminalCloudError(err: Throwable): Boolean =
         MiHomeBridgeClient.isProviderUnavailableError(err) ||
-            (err as? MiHomeFailure)?.code == "NOT_LOGGED_IN"
+            (err as? MiHomeFailure)?.code in TERMINAL_CLOUD_ERROR_CODES
 
     private fun toCloudTerminalError(err: Throwable): Throwable =
         if (MiHomeBridgeClient.isProviderUnavailableError(err)) {
@@ -661,6 +706,18 @@ internal class XiaomiMs3001Driver : DeviceDriver, HistoryDeviceDriver {
         private const val RECENT_BASELINE_LOOKBACK_SEC = 30L
         private const val CLOUD_SYNC_COOLDOWN_MS = 60_000L
         private const val DEFAULT_LOOKBACK_SEC = 7L * 24L * 3600L
+        private val TERMINAL_CLOUD_ERROR_CODES = setOf(
+            "NOT_LOGGED_IN",
+            "SESSION_EXPIRED",
+            "ACCOUNT_CHANGED",
+            "DEVICE_REMOVED",
+            "NOT_INSTALLED",
+            "ROOT_DENIED",
+            "CACHE_UNSUPPORTED",
+            "USER_LOCKED",
+            "KEY_UNAVAILABLE",
+            "UNSUPPORTED_MODEL",
+        )
 
         internal fun pickFreshMeasureRecord(records: List<MeasurementRecord>, baselineSec: Long): MeasurementRecord? {
             val fresh = records.filter { it.timestampEpochSeconds > baselineSec }

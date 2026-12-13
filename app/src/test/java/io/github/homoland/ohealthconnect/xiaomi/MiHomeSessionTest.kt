@@ -46,6 +46,21 @@ class MiHomeSessionTest {
         assertFalse(MiHomeCallerPolicy.allowed(0, 10123, 10456))
     }
 
+    @Test fun chooseCredentialErrorPreservesMiHomeRootAndLoginErrors() {
+        val miHomeNotLoggedIn = MiHomeFailure("NOT_LOGGED_IN", "please login")
+        val miHomeRootDenied = MiHomeFailure("ROOT_DENIED", "no root")
+        val miHomeNotInstalled = MiHomeFailure("NOT_INSTALLED", "no mi home")
+        val mfNotInstalled = MiHomeFailure("MI_FITNESS_NOT_INSTALLED", "no mi fitness")
+        val mfNoDb = MiHomeFailure("ECO_CREDENTIAL_UNAVAILABLE", "no eco db")
+        val mfRootDenied = MiHomeFailure("ROOT_DENIED", "no root")
+
+        assertSame(miHomeNotLoggedIn, MiHomeProvider.chooseCredentialError(miHomeNotLoggedIn, mfNotInstalled))
+        assertSame(miHomeRootDenied, MiHomeProvider.chooseCredentialError(miHomeRootDenied, mfNoDb))
+        assertSame(mfNoDb, MiHomeProvider.chooseCredentialError(miHomeNotInstalled, mfNoDb))
+        assertSame(mfRootDenied, MiHomeProvider.chooseCredentialError(miHomeNotLoggedIn, mfRootDenied))
+        assertSame(mfNotInstalled, MiHomeProvider.chooseCredentialError(null, mfNotInstalled))
+    }
+
     private fun mmkvRecord(key: String, value: String): ByteArray {
         val keyBytes = key.toByteArray(Charsets.US_ASCII)
         val valBytes = value.toByteArray(Charsets.US_ASCII)

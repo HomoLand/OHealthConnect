@@ -1,5 +1,6 @@
 package io.github.homoland.ohealthconnect.device.xiaomi
 
+import io.github.homoland.ohealthconnect.BridgeFormat
 import io.github.homoland.ohealthconnect.device.MeasurementRecord
 import org.bouncycastle.crypto.engines.AESEngine
 import org.bouncycastle.crypto.modes.CCMBlockCipher
@@ -24,7 +25,8 @@ internal object MiBeaconProtocol {
         val allowedProducts = XiaomiModels.spec(model)?.bleProductIds.orEmpty()
         if (allowedProducts.isNotEmpty() && product !in allowedProducts) return null
 
-        val address = mac.split(':').map { it.toInt(16).toByte() }.reversed().toByteArray()
+        val normalizedMac = BridgeFormat.normalizeMac(mac) ?: return null
+        val address = normalizedMac.split(':').map { it.toInt(16).toByte() }.reversed().toByteArray()
         var offset = 5
         if (flags and 0x10 != 0) {
             if (data.size < 11 || !data.copyOfRange(5, 11).contentEquals(address)) return null

@@ -90,4 +90,31 @@ class HealthConnectSyncStatusTest {
         val fallback = SyncProgressSnapshot(state = HealthConnectSyncStatus.STATE_ERROR)
         assertEquals("同步失败，请稍后重试", HealthConnectSyncStatus.formatBannerText(fallback))
     }
+
+    @Test
+    fun launcherAliasStateAndNextStateToggleCleanly() {
+        assertFalse(
+            HealthConnectBridgeActivity.isLauncherAliasEnabled(
+                android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DEFAULT,
+            ),
+        )
+        assertFalse(
+            HealthConnectBridgeActivity.isLauncherAliasEnabled(
+                android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+            ),
+        )
+        assertTrue(
+            HealthConnectBridgeActivity.isLauncherAliasEnabled(
+                android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+            ),
+        )
+        assertEquals(
+            android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+            HealthConnectBridgeActivity.nextLauncherAliasState(currentlyVisible = false),
+        )
+        assertEquals(
+            android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+            HealthConnectBridgeActivity.nextLauncherAliasState(currentlyVisible = true),
+        )
+    }
 }

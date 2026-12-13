@@ -118,7 +118,7 @@ class OppoBridgeContractTest {
 
     @Test fun readFieldStringReadsFieldWithoutInvokingVoidMethodCollision() {
         val fixture = MethodFieldCollisionFixture()
-        assertNull(OppoReflect.read(fixture, "u"))
+        assertEquals("AA:BB:CC:DD:EE:FF", OppoReflect.read(fixture, "u"))
         assertEquals("AA:BB:CC:DD:EE:FF", OppoReflect.readFieldString(fixture, "u"))
     }
 
@@ -423,5 +423,183 @@ class OppoBridgeContractTest {
         // 5_000L measure-closed cooldown
         assertFalse(AutoMeasureLauncher.shouldAutoLaunch(true, false, false, 50_000L, 0L, 45_001L))
         assertTrue(AutoMeasureLauncher.shouldAutoLaunch(true, false, false, 50_000L, 0L, 45_000L))
+    }
+
+    @Test fun s400ProModelOrderAndZeroWeightNewUserProfileWork() {
+        assertEquals(
+            XiaomiModels.S400_PRO,
+            ScaleDisplayHook.extractModelFromDetail("""{"deviceModel":"XIAOMI-S400-PRO","weight":"62.5"}"""),
+        )
+        assertEquals(
+            XiaomiModels.S400,
+            ScaleDisplayHook.extractModelFromDetail("""{"deviceModel":"XIAOMI-S400","weight":"62.5"}"""),
+        )
+
+        val manager = Manager(); body.prepare(manager, null)
+        val userModel = manager.manager!!.builder.userModel
+        userModel.age = 0
+        userModel.weight = 0f
+        userModel.userHeight = 0f
+        assertFalse(body.hasHydratedUserProfile(manager))
+        val coldProfile = body.currentUserProfile(manager)
+        assertEquals(28, coldProfile.age)
+        assertEquals(65.0, coldProfile.targetKg, 0.001)
+        assertEquals(170.0, coldProfile.heightCm, 0.001)
+
+        userModel.age = 29
+        userModel.userHeight = 172.0f
+        assertTrue(body.hasHydratedUserProfile(manager))
+        val profile = body.currentUserProfile(manager)
+        assertEquals(29, profile.age)
+        assertEquals(65.0, profile.targetKg, 0.001)
+        assertEquals(172.0, profile.heightCm, 0.001)
+    }
+
+    @Test fun replaceGenericBooheeTextReplacesWelcomePromptAndIsIdempotent() {
+        val ms3001Welcome = ScaleDisplayHook.replaceGenericBooheeText(
+            text = "欢迎使用薄荷健康体脂秤",
+            actualDisplayName = "小米八电极体脂秤",
+        )
+        assertEquals("欢迎使用小米八电极体脂秤", ms3001Welcome)
+        assertNull(ScaleDisplayHook.replaceGenericBooheeText(ms3001Welcome, "小米八电极体脂秤"))
+
+        assertEquals(
+            "歡迎使用米家八电极体脂秤 S800",
+            ScaleDisplayHook.replaceGenericBooheeText("歡迎使用薄荷健康體脂磅", "米家八电极体脂秤 S800"),
+        )
+
+        val b1Welcome = ScaleDisplayHook.replaceGenericBooheeText(
+            text = "欢迎使用薄荷健康体脂秤",
+            actualDisplayName = "薄荷健康 B1 智能体脂秤",
+        )
+        assertEquals("欢迎使用薄荷健康 B1 智能体脂秤", b1Welcome)
+        assertNull(ScaleDisplayHook.replaceGenericBooheeText(b1Welcome, "薄荷健康 B1 智能体脂秤"))
+
+        assertNull(ScaleDisplayHook.replaceGenericBooheeText("设置完成", "小米八电极体脂秤"))
+        assertNull(ScaleDisplayHook.replaceGenericBooheeText("欢迎使用薄荷健康体脂秤", "薄荷健康体脂秤"))
+
+        assertEquals(
+            "欢迎使用小米八电极体脂秤",
+            ScaleDisplayHook.replaceGenericBooheeText(
+                text = "欢迎使用小米体脂秤 S400",
+                actualDisplayName = "小米八电极体脂秤",
+                extraTokens = listOf("小米体脂秤 S400"),
+            ),
+        )
+        assertEquals(
+            "欢迎使用米家体脂秤 S400 Pro",
+            ScaleDisplayHook.replaceGenericBooheeText(
+                text = "欢迎使用米家体脂秤 S400",
+                actualDisplayName = "米家体脂秤 S400 Pro",
+                extraTokens = listOf("米家体脂秤 S400 Pro", "米家体脂秤 S400"),
+            ),
+        )
+        assertEquals(
+            "欢迎使用米家体脂秤 S400",
+            ScaleDisplayHook.replaceGenericBooheeText(
+                text = "欢迎使用米家体脂秤 S400 Pro",
+                actualDisplayName = "米家体脂秤 S400",
+                extraTokens = listOf("米家体脂秤 S400 Pro"),
+            ),
+        )
+        assertNull(
+            ScaleDisplayHook.replaceGenericBooheeText(
+                text = "米家体脂秤 S400 Pro 已连接",
+                actualDisplayName = "米家体脂秤 S400 Pro",
+                extraTokens = listOf("米家体脂秤 S400"),
+            ),
+        )
+    }
+
+    @Test fun booheeDeviceOverlayHook_unbindTombstoneIsAccountScopedExpiresAndClearsOnRebind() {
+        val t0 = 1_000_000L
+        val accA = "acc-a"
+        val accB = "acc-b"
+        BooheeDeviceOverlayHook.markUnbound(accA, "AA:BB:CC:DD:EE:01", t0)
+        assertTrue(BooheeDeviceOverlayHook.isRecentlyUnbound(accA, "aa:bb:cc:dd:ee:01", t0 + 59_999L))
+        assertFalse(BooheeDeviceOverlayHook.isRecentlyUnbound(accB, "aa:bb:cc:dd:ee:01", t0 + 59_999L))
+        assertFalse(BooheeDeviceOverlayHook.isRecentlyUnbound(accA, "aa:bb:cc:dd:ee:01", t0 + 60_000L))
+
+        BooheeDeviceOverlayHook.markUnbound(accA, "AA:BB:CC:DD:EE:02", t0)
+        assertTrue(BooheeDeviceOverlayHook.isRecentlyUnbound(accA, "aa:bb:cc:dd:ee:02", t0 + 1_000L))
+        BooheeDeviceOverlayHook.clearUnbound(accA, "AA:BB:CC:DD:EE:02")
+        assertFalse(BooheeDeviceOverlayHook.isRecentlyUnbound(accA, "aa:bb:cc:dd:ee:02", t0 + 1_000L))
+    }
+
+    @Test fun scaleDisplayAndClaimAndAutoMeasureHelpersHandleEdgeCases() {
+        assertTrue(ScaleDisplayHook.needsDisplayNameReplacement("Boohee Health Smart Bodyfat Scale"))
+        assertEquals(
+            "Welcome to 小米体脂秤 S400",
+            ScaleDisplayHook.replaceGenericBooheeText(
+                text = "Welcome to Boohee Health Smart Bodyfat Scale",
+                actualDisplayName = "小米体脂秤 S400",
+            ),
+        )
+        assertTrue(ScaleDisplayHook.isStaleNativeIconTarget("url#120", 2L, 1L))
+        assertTrue(ScaleDisplayHook.isStaleNativeIconTarget(null, 2L, 1L))
+        assertFalse(ScaleDisplayHook.isStaleNativeIconTarget(null, 2L, 2L))
+
+        assertEquals("20.00", BooheeClaimHook.recomputeClaimBmi("60000", "1732"))
+        assertNull(BooheeClaimHook.recomputeClaimBmi("0", "1750"))
+        assertNull(BooheeClaimHook.recomputeClaimBmi("60000", "0"))
+
+        assertTrue(AutoMeasureLauncher.hasBridgedScaleIntentExtras(mac, XiaomiModels.MS3001, "boohee"))
+        assertTrue(AutoMeasureLauncher.hasBridgedScaleIntentExtras(mac, null, null))
+        assertFalse(AutoMeasureLauncher.hasBridgedScaleIntentExtras(null, null, "lifesense"))
+
+        // #65 #1: g0.k ms->sec normalization
+        assertEquals(1_700_000_000L, BooheeClaimHook.normalizeEpochSeconds(1_700_000_000_000L))
+        assertEquals(1_700_000_000L, BooheeClaimHook.normalizeEpochSeconds(1_700_000_000L))
+
+        // #65 #4: native bound/clicked model must not fall back to Xiaomi intentModel
+        val nativeResolved = ScaleDisplayHook.resolveBindScaleModel("3102", null, XiaomiModels.MS3001)
+        assertEquals("3102", nativeResolved)
+        assertNull(ScaleDisplayHook.displayNameForModel(nativeResolved))
+        val clickedNative = ScaleDisplayHook.resolveBindScaleModel(null, "3501", XiaomiModels.MS3001)
+        assertEquals("3501", clickedNative)
+        assertNull(ScaleDisplayHook.displayNameForModel(clickedNative))
+        assertEquals(
+            XiaomiModels.MS3001,
+            ScaleDisplayHook.resolveBindScaleModel(null, null, XiaomiModels.MS3001),
+        )
+
+        // #65 #2: resetMeasureViewModelForRecreate clears stale LiveData/Disposables/flags
+        class FakeLiveData(var current: Any? = "stale") {
+            fun setValue(v: Any?) {
+                current = v
+            }
+        }
+        class FakeDisposable(var disposed: Boolean = false) {
+            fun dispose() {
+                disposed = true
+            }
+        }
+        val fakeO = FakeDisposable()
+        val fakeN = FakeDisposable()
+        val fakeVm = object {
+            @JvmField var l: Any? = FakeLiveData("locked-weight")
+            @JvmField var m: Any? = FakeLiveData("error")
+            @JvmField var o: Any? = fakeO
+            @JvmField var n: Any? = fakeN
+            @JvmField var q: Boolean = true
+            @JvmField var r: Boolean = true
+            @JvmField var s: Boolean = true
+            @JvmField var w: Any? = "old-scale-model"
+            @JvmField var x: Double = 65.5
+            @JvmField var z: Any? = "old-body-fat"
+        }
+        AutoMeasureLauncher.resetMeasureViewModelForRecreate(fakeVm)
+        assertNull((fakeVm.l as FakeLiveData).current)
+        assertNull((fakeVm.m as FakeLiveData).current)
+        assertTrue(fakeO.disposed)
+        assertTrue(fakeN.disposed)
+        assertNull(fakeVm.o)
+        assertNull(fakeVm.n)
+        assertFalse(fakeVm.q)
+        assertFalse(fakeVm.r)
+        assertFalse(fakeVm.s)
+        assertNull(fakeVm.w)
+        assertEquals(0.0, fakeVm.x, 0.0001)
+        assertNull(fakeVm.z)
     }
 }

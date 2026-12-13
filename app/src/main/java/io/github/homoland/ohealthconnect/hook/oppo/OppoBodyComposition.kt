@@ -11,6 +11,18 @@ class OppoBodyComposition(private val classLoader: ClassLoader, private val fact
         checkNotNull(findUserModel(manager)) { "Boohee user profile unavailable" }
     }
 
+    fun hasHydratedUserProfile(manager: Any): Boolean {
+        val user = findUserModel(manager) ?: return false
+        val sex = OppoReflect.read(user, "getSex", "sex") as? Enum<*> ?: return false
+        if (sex.name != "BHUserGenderMale" && sex.name != "BHUserGenderFemale") return false
+        val age = (OppoReflect.read(user, "getAge", "age") as? Number)?.toInt() ?: return false
+        if (age !in 5..120) return false
+        val heightCm = runCatching {
+            (OppoReflect.read(user, "getUserHeight", "userHeight", "getHeight", "height") as? Number)?.toDouble()
+        }.getOrNull() ?: return false
+        return heightCm in 50.0..250.0
+    }
+
     fun currentUserProfile(manager: Any): UserProfile {
         val user = checkNotNull(findUserModel(manager)) { "Boohee user profile unavailable" }
         val sex = OppoReflect.read(user, "getSex", "sex") as? Enum<*> ?: error("Unknown Boohee gender type")
@@ -19,12 +31,14 @@ class OppoBodyComposition(private val classLoader: ClassLoader, private val fact
             "BHUserGenderFemale" -> false
             else -> error("Unknown Boohee gender")
         }
-        val age = (OppoReflect.read(user, "getAge", "age") as Number).toInt()
-        val target = (OppoReflect.read(user, "getWeight", "weight") as Number).toDouble()
+        val rawAge = (OppoReflect.read(user, "getAge", "age") as Number).toInt()
+        val rawTarget = (OppoReflect.read(user, "getWeight", "weight") as Number).toDouble()
+        require(rawAge in 0..120 && rawTarget >= 0.0) { "Invalid Boohee user profile (age=$rawAge, weight=$rawTarget)" }
+        val age = rawAge.takeIf { it in 5..120 } ?: 28
+        val target = rawTarget.takeIf { it > 0.0 } ?: 65.0
         val heightCm = runCatching {
-            (OppoReflect.read(user, "getUserHeight", "userHeight") as? Number)?.toDouble()
+            (OppoReflect.read(user, "getUserHeight", "userHeight", "getHeight", "height") as? Number)?.toDouble()
         }.getOrNull()?.takeIf { it in 50.0..250.0 } ?: 170.0
-        require(age in 5..120 && target > 0) { "Invalid Boohee user profile" }
         return UserProfile(age, male, target, heightCm = heightCm)
     }
 
@@ -95,7 +109,8 @@ class OppoBodyComposition(private val classLoader: ClassLoader, private val fact
     }
 
     private fun setWeightSourceName(model: Any, deviceModel: String) {
-        val displayName = io.github.homoland.ohealthconnect.device.xiaomi.XiaomiModels.names[deviceModel]
+        val displayName = io.github.homoland.ohealthconnect.device.xiaomi.XiaomiModels.spec(deviceModel)?.displayName
+            ?: io.github.homoland.ohealthconnect.device.xiaomi.XiaomiModels.names[deviceModel]
             ?: BridgeConstants.AFU_DISPLAY_NAME
         runCatching { OppoReflect.call(model, "setWeight_source_name", displayName) }
     }
@@ -137,7 +152,7 @@ class OppoBodyComposition(private val classLoader: ClassLoader, private val fact
     }
 
     private fun applySegment(extInfo: Any, prefix: String, segment: SegmentMetrics) {
-        val cap = prefix.replaceFirstChar { it.uppercase() }
+        val cap = prefix.replaceFirstChar { it.uppercase(java.util.Locale.ROOT) }
         segment.muscleMassKg?.let { OppoReflect.call(extInfo, "set${cap}_muscle_mass", it) }
         segment.muscleRate?.let { OppoReflect.call(extInfo, "set${cap}_muscle", it) }
         segment.fatMassKg?.let { OppoReflect.call(extInfo, "set${cap}_bodyfat_mass", it) }

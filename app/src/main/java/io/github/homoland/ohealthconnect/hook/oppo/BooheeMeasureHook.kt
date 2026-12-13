@@ -1,13 +1,14 @@
 package io.github.homoland.ohealthconnect.hook.oppo
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import io.github.homoland.ohealthconnect.BridgeLog
 import io.github.homoland.ohealthconnect.device.DeviceDriver
 import io.github.homoland.ohealthconnect.device.DeviceRegistry
-import io.github.homoland.ohealthconnect.device.xiaomi.XiaomiMs3001Driver
 import io.github.homoland.ohealthconnect.hook.XposedApi
 import io.github.homoland.ohealthconnect.store.BridgeBindingStore
+import java.lang.ref.WeakReference
 
 object BooheeMeasureHook {
     fun install(cl: ClassLoader) {
@@ -18,14 +19,13 @@ object BooheeMeasureHook {
             val target = callable?.let { OppoReflect.readField(it, "j") }
             if (target != null && activityClass.isInstance(target)) {
                 val context = OppoReflect.context()
-                if (context != null) AutoMeasureLauncher.ensureRegistered(context)
                 val account = runCatching { OppoAccount.key(cl) }.getOrNull()
                 if (context != null && account != null) {
                     val matchedMac = patchMeasureIntent(cl, target, context, account)
                     val matchedModel = matchedMac?.let { BridgeBindingStore.model(context, account, it) }
                     val matchedDriver = matchedModel?.let(DeviceRegistry::byModel)
-                    if (matchedMac != null && matchedDriver is XiaomiMs3001Driver) {
-                        matchedDriver.prepareHandoffToMeasure(matchedMac)
+                    if (matchedMac != null) {
+                        matchedDriver?.prepareHandoffToMeasure(matchedMac)
                     }
                 }
             }
@@ -40,8 +40,20 @@ object BooheeMeasureHook {
                     val driver = model?.let(DeviceRegistry::byModel)
                     if (model != null && driver != null) {
                         val userTag = OppoReflect.readFieldString(vm, "v")
+                        val activityRef = WeakReference(target as Activity)
+                        val vmRef = WeakReference(vm)
                         OppoReflect.postMain {
-                            startBridgeMeasure(cl, context, account, targetMac, userTag, model, driver)
+                            startBridgeMeasure(
+                                cl = cl,
+                                context = context,
+                                account = account,
+                                mac = targetMac,
+                                userTag = userTag,
+                                model = model,
+                                driver = driver,
+                                activityRef = activityRef,
+                                vmRef = vmRef,
+                            )
                         }
                     }
                 }
@@ -83,18 +95,23 @@ object BooheeMeasureHook {
         userTag: String?,
         model: String,
         driver: DeviceDriver,
+        activityRef: WeakReference<Activity>,
+        vmRef: WeakReference<Any>,
     ) {
-        val managerClass = cl.loadClass(OppoHostContract.BH_DEVICE_MANAGER)
-        val companion = managerClass.getField("Companion").get(null)!!
-        val bhManager = OppoReflect.call(companion, "a")!!
-        val measureCtrl = checkNotNull(OppoReflect.readField(bhManager, "v")) { "Boohee measure controller missing" }
-        // Cancel delayed native scan/connect timers while keeping native listener & target MAC intact.
-        OppoReflect.call(measureCtrl, "a")
-        val listener = OppoReflect.readField(measureCtrl, "e")
-        val dataCallback = checkNotNull(OppoReflect.readField(bhManager, "x")) { "Boohee data callback missing" }
-
+        val activity = activityRef.get()
+        if (activity == null || activity.isFinishing || activity.isDestroyed) return
+        var listener: Any? = null
         try {
-            if (driver is XiaomiMs3001Driver) driver.prepareHandoffToMeasure(mac)
+            vmRef.get()?.let(::disposeMeasureTimeout)
+            val bhManager = OppoAfuRuntime.resolveBhDeviceManager(cl)
+                ?: error("Boohee device manager missing")
+            val measureCtrl = checkNotNull(OppoReflect.readField(bhManager, "v")) { "Boohee measure controller missing" }
+            // Cancel delayed native scan/connect timers while keeping native listener & target MAC intact.
+            OppoReflect.call(measureCtrl, "a")
+            listener = OppoReflect.readField(measureCtrl, "e")
+            val dataCallback = checkNotNull(OppoReflect.readField(bhManager, "x")) { "Boohee data callback missing" }
+
+            driver.prepareHandoffToMeasure(mac)
             OppoAfuRuntime.stopAll()
             val coordinator = cl.loadClass(OppoHostContract.KEEP_ALIVE_COORDINATOR).getField("INSTANCE").get(null)!!
             OppoReflect.call(coordinator, "o")
@@ -117,28 +134,52 @@ object BooheeMeasureHook {
                 body.currentUserProfile(bhManager),
                 { kg ->
                     if (ticket.valid(cl)) {
-                        val processScale = factory.createProcessScaleModel(bhDevice, kg)
-                        OppoReflect.call(dataCallback, "monitorProcessData", bhDevice, processScale)
+                        OppoReflect.postMain { vmRef.get()?.let(::disposeMeasureTimeout) }
+                        runCatching {
+                            val processScale = factory.createProcessScaleModel(bhDevice, kg)
+                            OppoReflect.call(dataCallback, "monitorProcessData", bhDevice, processScale)
+                        }.onFailure { err ->
+                            BridgeLog.e("bridge measure live callback failed", err)
+                        }
                     }
                 },
                 { record ->
                     if (ticket.valid(cl)) {
-                        val scale = body.buildScaleModel(bhManager, mac, record, history = false, deviceModel = model)
-                        OppoReflect.set(bhManager, "n", true)
-                        OppoReflect.set(measureCtrl, "b", true)
-                        OppoReflect.call(dataCallback, "monitorLockData", bhDevice, scale)
-                        ticket.active = false
-                        if (OppoAfuRuntime.measure === ticket) OppoAfuRuntime.measure = null
+                        try {
+                            val scale = body.buildScaleModel(bhManager, mac, record, history = false, deviceModel = model)
+                            OppoReflect.set(bhManager, "n", true)
+                            OppoReflect.set(measureCtrl, "b", true)
+                            OppoReflect.call(dataCallback, "monitorLockData", bhDevice, scale)
+                        } catch (err: Exception) {
+                            BridgeLog.e("bridge measure final callback failed", err)
+                            runCatching {
+                                listener?.let { OppoReflect.callFirst(it, listOf("v"), err.message ?: "measure failed") }
+                            }
+                        } finally {
+                            ticket.active = false
+                            if (OppoAfuRuntime.measure === ticket) OppoAfuRuntime.measure = null
+                        }
                     }
                 },
                 { record ->
-                    if (ticket.valid(cl)) body.importHistory(bhManager, mac, record, deviceModel = model)
+                    if (ticket.valid(cl)) {
+                        runCatching {
+                            body.importHistory(bhManager, mac, record, deviceModel = model)
+                        }.onFailure { err ->
+                            BridgeLog.e("bridge measure history callback failed", err)
+                        }
+                    }
                 },
                 { error ->
                     if (ticket.valid(cl)) {
-                        ticket.active = false
-                        if (OppoAfuRuntime.measure === ticket) OppoAfuRuntime.measure = null
-                        listener?.let { OppoReflect.callFirst(it, listOf("v"), error.message ?: "measure failed") }
+                        try {
+                            listener?.let { OppoReflect.callFirst(it, listOf("v"), error.message ?: "measure failed") }
+                        } catch (err: Exception) {
+                            BridgeLog.e("bridge measure error callback failed", err)
+                        } finally {
+                            ticket.active = false
+                            if (OppoAfuRuntime.measure === ticket) OppoAfuRuntime.measure = null
+                        }
                     }
                 },
             )
@@ -146,6 +187,16 @@ object BooheeMeasureHook {
             OppoAfuRuntime.stopMeasure()
             BridgeLog.e("bridge measure preparation failed", error)
             listener?.let { OppoReflect.callFirst(it, listOf("v"), error.message ?: "measure failed") }
+        }
+    }
+
+    private fun disposeMeasureTimeout(vm: Any) {
+        runCatching {
+            val disposable = OppoReflect.readField(vm, "o")
+            if (disposable != null) {
+                OppoReflect.call(disposable, "dispose")
+                OppoReflect.set(vm, "o", null)
+            }
         }
     }
 }

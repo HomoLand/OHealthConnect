@@ -79,6 +79,8 @@ interface DeviceDriver {
     val model: String
     fun hasSession(mac: String): Boolean = false
     fun isConnected(mac: String): Boolean = false
+    fun prepareHandoffToMeasure(mac: String): Boolean = false
+    fun hasPendingHandoff(mac: String): Boolean = false
 
     fun scan(
         context: Context,

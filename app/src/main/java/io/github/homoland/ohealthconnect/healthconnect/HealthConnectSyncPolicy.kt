@@ -1,6 +1,8 @@
 package io.github.homoland.ohealthconnect.healthconnect
 
 import org.json.JSONObject
+import java.time.Instant
+import java.time.ZoneId
 
 internal object HealthConnectSyncPolicy {
     const val INITIAL_LOOKBACK_MS = 30L * 24 * 60 * 60 * 1000L
@@ -57,5 +59,15 @@ internal object HealthConnectSyncPolicy {
             }
         }
         return obj.toString()
+    }
+
+    fun snapToLocalNoon(
+        timestampMs: Long,
+        zoneId: ZoneId = ZoneId.systemDefault(),
+    ): Long {
+        if (timestampMs <= 0L) return 0L
+        val zdt = Instant.ofEpochMilli(timestampMs).atZone(zoneId)
+        val noonDate = if (zdt.hour < 12) zdt.toLocalDate().minusDays(1) else zdt.toLocalDate()
+        return noonDate.atTime(12, 0).atZone(zoneId).toInstant().toEpochMilli().coerceAtLeast(0L)
     }
 }

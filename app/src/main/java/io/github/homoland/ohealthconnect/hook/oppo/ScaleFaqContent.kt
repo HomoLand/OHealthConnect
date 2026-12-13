@@ -68,8 +68,15 @@ internal object ScaleFaqContent {
         if (updated.contains("上秤测量") && updated.contains("称重")) {
             updated = "4. 打开 OPPO 健康前台后直接上秤，或先在 App 发起“上秤测量”后再称重。"
         }
-        if (hasXiaomiScales && updated.contains("薄荷健康体脂秤")) {
-            updated = updated.replace("薄荷健康体脂秤", "已绑定的体脂秤")
+        if (hasXiaomiScales) {
+            for (token in listOf("薄荷健康体脂秤", "薄荷健康體脂磅", "薄荷健康體脂計")) {
+                if (updated.contains(token)) {
+                    updated = updated.replace(token, "已绑定的体脂秤")
+                }
+            }
+            if (updated.contains("Boohee Health Smart Bodyfat Scale")) {
+                updated = updated.replace("Boohee Health Smart Bodyfat Scale", "your paired body fat scale")
+            }
         }
         return updated.takeIf { it != original }
     }

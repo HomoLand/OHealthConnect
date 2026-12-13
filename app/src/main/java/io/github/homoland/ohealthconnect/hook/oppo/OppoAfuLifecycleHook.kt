@@ -7,8 +7,12 @@ import io.github.homoland.ohealthconnect.store.HostCredentialCache
 import java.lang.reflect.Proxy
 import java.util.Collections
 import java.util.IdentityHashMap
+import java.util.concurrent.Executors
 
 internal object OppoAfuLifecycleHook {
+    private val ipcExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "OHB-Scale-Unbind").apply { isDaemon = true }
+    }
     fun install(cl: ClassLoader) {
         val binder = XposedApi.findClass(cl, OppoHostContract.BOOHEE_SCALE_BINDER)
         for (name in listOf("stopSearch", "b", "release")) {
@@ -73,13 +77,17 @@ internal object OppoAfuLifecycleHook {
         val context = OppoReflect.context() ?: return
         val account = try { OppoAccount.key(cl) } catch (_: Exception) { return }
         val model = BridgeBindingStore.model(context, account, mac) ?: return
+        BooheeDeviceOverlayHook.markUnbound(account, mac)
         runCatching { HostCredentialCache.remove(context, account, mac) }
-        if (XiaomiModels.needsKey(model)) {
-            runCatching {
-                io.github.homoland.ohealthconnect.xiaomi.MiHomeBridgeClient.remove(context, account, mac)
-            }
-        }
         OppoAfuRuntime.stopAll()
         BridgeBindingStore.remove(context, account, mac)
+        if (XiaomiModels.needsKey(model)) {
+            val appCtx = context.applicationContext ?: context
+            ipcExecutor.execute {
+                runCatching {
+                    io.github.homoland.ohealthconnect.xiaomi.MiHomeBridgeClient.remove(appCtx, account, mac)
+                }
+            }
+        }
     }
 }

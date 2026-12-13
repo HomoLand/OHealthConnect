@@ -221,4 +221,14 @@ class MiCloudClientTest {
             assertEquals("SESSION_EXPIRED", e.code)
         }
     }
+
+    @Test fun ms3001ReturnsEmptyListWhenPrimaryQuerySucceedsEmptyAndFallbacksError() {
+        val client = MiCloudClient(session, transport = { path, _ ->
+            when (path) {
+                "/eco/scale/record/list" -> JSONObject().put("list", org.json.JSONArray())
+                else -> throw MiHomeFailure("API_ERROR", "临时错误")
+            }
+        })
+        assertTrue(client.ecoScaleHistory(XiaomiModels.MS3001, 0L, 10).isEmpty())
+    }
 }

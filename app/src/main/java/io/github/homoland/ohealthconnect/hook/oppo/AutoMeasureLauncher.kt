@@ -9,7 +9,6 @@ import android.os.SystemClock
 import io.github.homoland.ohealthconnect.BridgeConstants
 import io.github.homoland.ohealthconnect.BridgeLog
 import io.github.homoland.ohealthconnect.device.DeviceRegistry
-import io.github.homoland.ohealthconnect.device.xiaomi.XiaomiMs3001Driver
 import io.github.homoland.ohealthconnect.hook.XposedApi
 import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
@@ -25,14 +24,17 @@ internal object AutoMeasureLauncher {
     private const val KEEP_ALIVE_BG_STOP_DELAY_MS = 2_000L
     private const val SKIP_LOG_THROTTLE_MS = 3_000L
     private const val WEIGHT_ACTIVITY = OppoHostContract.BODY_FAT_MEASURE_ACTIVITY
-    private const val BIND_ACTIVITY = "com.heytap.device.ui.weight.BodyFatScaleBindActivity"
+    private const val BIND_ACTIVITY = OppoHostContract.BODY_FAT_SCALE_BIND_ACTIVITY
+    private const val PAIR_GUIDE_ACTIVITY = OppoHostContract.BODY_FAT_SCALE_PAIR_GUIDE_ACTIVITY
 
     private val installed = AtomicBoolean(false)
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var hostClassLoader: ClassLoader? = null
     @Volatile private var resumedActivity: WeakReference<Activity>? = null
+    @Volatile private var bindActivityRef: WeakReference<Activity>? = null
     @Volatile private var measureVisible = false
     @Volatile private var bindVisible = false
+    @Volatile private var pairGuideVisible = false
     @Volatile private var lastMeasureClosedAtMs = 0L
     @Volatile private var lastAutoLaunchAtMs = 0L
     @Volatile private var lastSkipLogAtMs = 0L
@@ -55,13 +57,36 @@ internal object AutoMeasureLauncher {
             runCatching { onHostActivityPaused(activity) }
                 .onFailure { BridgeLog.e("AutoMeasureLauncher onPause failed", it) }
         }
+        XposedApi.hookAfter(Activity::class.java, "onNewIntent") { chain, _ ->
+            val activity = chain.thisObject as? Activity ?: return@hookAfter Unit
+            if (activity.packageName != BridgeConstants.TARGET_PACKAGE) return@hookAfter Unit
+            if (activity.javaClass.name != WEIGHT_ACTIVITY) return@hookAfter Unit
+            val newIntent = chain.args.firstOrNull() as? Intent ?: return@hookAfter Unit
+            runCatching {
+                if (hasBridgedScaleExtras(hostClassLoader ?: activity.classLoader, newIntent) &&
+                    !activity.isFinishing && !activity.isDestroyed
+                ) {
+                    OppoReflect.readField(activity, "k")?.let(::resetMeasureViewModelForRecreate)
+                    activity.intent = newIntent
+                    activity.recreate()
+                }
+            }.onFailure { BridgeLog.e("AutoMeasureLauncher onNewIntent failed", it) }
+            Unit
+        }
     }
 
-    @Suppress("UNUSED_PARAMETER")
-    fun ensureRegistered(context: Context) = Unit
+    fun activeBindActivity(): WeakReference<Activity>? = bindActivityRef
+
+    fun isBindActivityDead(): Boolean {
+        val act = bindActivityRef?.get() ?: return false
+        return act.isFinishing || act.isDestroyed
+    }
 
     fun isAppInForeground(): Boolean =
         resumedActivity?.get()?.let { !it.isFinishing && !it.isDestroyed } == true
+
+    fun isScaleFlowScreenVisible(): Boolean =
+        measureVisible || bindVisible || pairGuideVisible
 
     private fun onHostActivityResumed(activity: Activity, fallbackCl: ClassLoader) {
         resumedActivity = WeakReference(activity)
@@ -70,14 +95,18 @@ internal object AutoMeasureLauncher {
 
         when (activity.javaClass.name) {
             WEIGHT_ACTIVITY -> measureVisible = true
-            BIND_ACTIVITY -> bindVisible = true
+            BIND_ACTIVITY -> {
+                bindVisible = true
+                bindActivityRef = WeakReference(activity)
+            }
+            PAIR_GUIDE_ACTIVITY -> pairGuideVisible = true
             else -> {
                 pendingKeepAliveTask?.let(main::removeCallbacks)
                 val appContext = activity.applicationContext
                 val cl = hostClassLoader ?: fallbackCl
                 val task = Runnable {
                     pendingKeepAliveTask = null
-                    if (isAppInForeground() && !measureVisible && !bindVisible) {
+                    if (isAppInForeground() && !isScaleFlowScreenVisible()) {
                         BooheeKeepAliveHook.ensureForegroundKeepAlive(cl, appContext)
                     }
                 }
@@ -96,18 +125,19 @@ internal object AutoMeasureLauncher {
             BIND_ACTIVITY -> {
                 bindVisible = false
             }
+            PAIR_GUIDE_ACTIVITY -> {
+                pairGuideVisible = false
+            }
         }
         if (resumedActivity?.get() === activity) {
             resumedActivity = null
             pendingKeepAliveTask?.let(main::removeCallbacks)
             pendingKeepAliveTask = null
+            BooheeKeepAliveHook.cancelPendingRetry()
             pendingBgStopTask?.let(main::removeCallbacks)
             val stopTask = Runnable {
                 pendingBgStopTask = null
-                val hasActiveForegroundFlow = OppoAfuRuntime.measure?.active == true ||
-                    OppoAfuRuntime.bind?.active == true ||
-                    OppoAfuRuntime.scans.values.any { it.active }
-                if (!isAppInForeground() && !hasActiveForegroundFlow) {
+                if (!isAppInForeground() && !OppoAfuRuntime.hasActiveForegroundFlow()) {
                     OppoAfuRuntime.stopBackground()
                 }
             }
@@ -119,13 +149,8 @@ internal object AutoMeasureLauncher {
     fun triggerIfForeground(context: Context, mac: String, model: String): Boolean {
         if (Looper.myLooper() != Looper.getMainLooper()) return false
         val host = resumedActivity?.get()?.takeUnless { it.isFinishing || it.isDestroyed }
-        val activeMeasure = OppoAfuRuntime.measure?.let { ticket ->
-            ticket.active && (ticket.mac == null || DeviceRegistry.byModel(ticket.model)?.hasSession(ticket.mac) == true)
-        } == true
-        val activeRuntime = activeMeasure ||
-            OppoAfuRuntime.bind?.active == true ||
-            OppoAfuRuntime.scans.values.any { it.active }
-        val visible = measureVisible || bindVisible
+        val activeRuntime = OppoAfuRuntime.hasActiveForegroundFlow()
+        val visible = isScaleFlowScreenVisible()
         val now = SystemClock.elapsedRealtime()
         if (!shouldAutoLaunch(
                 hasForegroundActivity = host != null,
@@ -150,10 +175,7 @@ internal object AutoMeasureLauncher {
         }
 
         return runCatching {
-            val driver = DeviceRegistry.byModel(model)
-            if (driver is XiaomiMs3001Driver) {
-                driver.prepareHandoffToMeasure(mac)
-            }
+            DeviceRegistry.byModel(model)?.prepareHandoffToMeasure(mac)
             val cl = host!!.classLoader
             val keys = cl.loadClass(OppoHostContract.SCALE_MODEL_KEYS)
             val keyMac = OppoReflect.readStatic(keys, "BODY_FAT_DEVICE_MAC") as? String ?: "body_fat_device_mac"
@@ -174,6 +196,52 @@ internal object AutoMeasureLauncher {
             BridgeLog.e("AutoMeasureLauncher failed to open weighing page", err)
             false
         }
+    }
+
+    internal fun resetMeasureViewModelForRecreate(vm: Any) {
+        runCatching {
+            OppoReflect.readField(vm, "l")?.let { OppoReflect.call(it, "setValue", null) }
+            OppoReflect.readField(vm, "m")?.let { OppoReflect.call(it, "setValue", null) }
+        }
+        for (fieldName in listOf("o", "n")) {
+            runCatching {
+                val disposable = OppoReflect.readField(vm, fieldName)
+                if (disposable != null) {
+                    OppoReflect.call(disposable, "dispose")
+                    OppoReflect.set(vm, fieldName, null)
+                }
+            }
+        }
+        for (boolField in listOf("q", "r", "s")) {
+            runCatching { OppoReflect.set(vm, boolField, false) }
+        }
+        runCatching { OppoReflect.set(vm, "w", null) }
+        runCatching { OppoReflect.set(vm, "x", 0.0) }
+        runCatching { OppoReflect.set(vm, "z", null) }
+    }
+
+    internal fun hasBridgedScaleExtras(cl: ClassLoader, intent: Intent?): Boolean {
+        if (intent == null) return false
+        val keys = runCatching { cl.loadClass(OppoHostContract.SCALE_MODEL_KEYS) }.getOrNull()
+        val keyMac = keys?.let { OppoReflect.readStatic(it, "BODY_FAT_DEVICE_MAC") as? String } ?: "body_fat_device_mac"
+        val keyType = keys?.let { OppoReflect.readStatic(it, "BODY_FAT_DEVICE_TYPE") as? String } ?: "body_fat_device_type"
+        val keyVendor = keys?.let { OppoReflect.readStatic(it, "BODY_FAT_SCALE_VENDOR") as? String } ?: "body_fat_scale_vendor"
+        val vendorBoohee = keys?.let { OppoReflect.readStatic(it, "BODY_FAT_VENDOR_BOOHEE") as? String } ?: "boohee"
+        val mac = intent.getStringExtra(keyMac) ?: intent.getStringExtra("mac") ?: intent.getStringExtra("device_mac")
+        val model = intent.getStringExtra(keyType)
+        val vendor = intent.getStringExtra(keyVendor)
+        return hasBridgedScaleIntentExtras(mac, model, vendor, vendorBoohee)
+    }
+
+    internal fun hasBridgedScaleIntentExtras(
+        mac: String?,
+        model: String?,
+        vendor: String?,
+        vendorBoohee: String = "boohee",
+    ): Boolean {
+        val hasModel = !model.isNullOrBlank() && DeviceRegistry.byModel(model.trim()) != null
+        val hasBooheeVendor = vendor.equals(vendorBoohee, ignoreCase = true)
+        return hasModel || (!mac.isNullOrBlank() && (hasBooheeVendor || vendor.isNullOrBlank()))
     }
 
     internal fun shouldAutoLaunch(

@@ -17,25 +17,55 @@ import android.bluetooth.le.AdvertiseSettings
 import android.bluetooth.le.BluetoothLeAdvertiser
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelUuid
+import io.github.homoland.ohealthconnect.BridgeFormat
 import io.github.homoland.ohealthconnect.BridgeLog
 import io.github.homoland.ohealthconnect.device.ftms.FtmsUuids
 import java.util.Arrays
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /** Optional phone-side BLE HRS (`0x180D`) peripheral so cardio machines can display OPPO Watch HR. */
 @SuppressLint("MissingPermission")
 object BleHrsGattServer {
+    private const val LIVE_HR_TTL_MS = 15_000L
+    private const val MIN_NOTIFY_INTERVAL_MS = 900L
+    private const val BUSY_STATUS_CODE = 201
+    private const val BUSY_RETRY_DELAY_MS = 120L
+    private const val MAX_BUSY_RETRIES = 3
+
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+    @Volatile
     private var gattServer: BluetoothGattServer? = null
+    @Volatile
     private var advertiser: BluetoothLeAdvertiser? = null
+    @Volatile
     private var hrMeasurementChar: BluetoothGattCharacteristic? = null
     private val subscribers = ConcurrentHashMap.newKeySet<BluetoothDevice>()
 
     @Volatile
     private var active = false
 
+    private val lastNotifyAtMs = AtomicLong(0L)
+    private val contactLostSent = AtomicBoolean(false)
+
     @Volatile
-    private var lastNotifyAtMs = 0L
+    private var retriedWithoutName = false
+
+    @Volatile
+    private var advertiseWithDeviceName = false
+
+    @Volatile
+    private var pendingAdvertiseName: String? = null
+
+    @Volatile
+    private var shouldAdvertiseOnServiceAdded = false
+
+    private val expiryRunnable = Runnable { handleLiveHrExpiry() }
 
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
@@ -43,15 +73,58 @@ object BleHrsGattServer {
         }
 
         override fun onStartFailure(errorCode: Int) {
+            if (errorCode == ADVERTISE_FAILED_DATA_TOO_LARGE && !retriedWithoutName) {
+                val bleAdv = advertiser
+                if (active && bleAdv != null) {
+                    retriedWithoutName = true
+                    advertiseWithDeviceName = false
+                    BridgeLog.i("ftms ble-hrs advertising oversized scan response; retrying without local name")
+                    runCatching { bleAdv.stopAdvertising(this) }
+                    runCatching { startAdvertising(bleAdv, includeDeviceName = false) }
+                    return
+                }
+            }
             BridgeLog.i("ftms ble-hrs advertising unavailable: code=$errorCode")
         }
     }
 
     private val gattCallback = object : BluetoothGattServerCallback() {
+        override fun onServiceAdded(status: Int, service: BluetoothGattService?) {
+            synchronized(this@BleHrsGattServer) {
+                if (!active || status != BluetoothGatt.GATT_SUCCESS || service?.uuid != FtmsUuids.HRS_SERVICE) {
+                    return
+                }
+                if (!shouldAdvertiseOnServiceAdded) return
+                val bleAdv = advertiser ?: return
+                shouldAdvertiseOnServiceAdded = false
+                val localNameBytes = pendingAdvertiseName?.toByteArray(Charsets.UTF_8)?.size ?: 0
+                val includeName = localNameBytes in 1..29
+                advertiseWithDeviceName = includeName
+                retriedWithoutName = !includeName
+                if (!includeName && localNameBytes > 29) {
+                    BridgeLog.i("ftms ble-hrs omitting oversized local name ($localNameBytes bytes > 29)")
+                }
+                runCatching { startAdvertising(bleAdv, includeDeviceName = includeName) }
+                    .onFailure { err -> BridgeLog.i("ftms ble-hrs advertising start failed: ${err.javaClass.simpleName}") }
+            }
+        }
+
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
             BridgeLog.i("ftms ble-hrs peer state=$newState status=$status mac=${BridgeLog.maskedMac(device.address)}")
             if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 subscribers.remove(device)
+                synchronized(this@BleHrsGattServer) {
+                    if (active) {
+                        val bleAdv = advertiser
+                        if (bleAdv != null) {
+                            runCatching { bleAdv.stopAdvertising(advertiseCallback) }
+                            runCatching { startAdvertising(bleAdv, includeDeviceName = advertiseWithDeviceName) }
+                                .onFailure { err ->
+                                    BridgeLog.i("ftms ble-hrs restart advertising failed: ${err.javaClass.simpleName}")
+                                }
+                        }
+                    }
+                }
             }
         }
 
@@ -99,7 +172,14 @@ object BleHrsGattServer {
         ) {
             val server = gattServer ?: return
             var status = BluetoothGatt.GATT_FAILURE
-            if (descriptor.uuid == FtmsUuids.CCCD && value != null) {
+            val validRequest = isValidCccdWriteRequest(
+                descriptorUuid = descriptor.uuid,
+                characteristicUuid = descriptor.characteristic?.uuid,
+                offset = offset,
+                preparedWrite = preparedWrite,
+                value = value,
+            )
+            if (validRequest && value != null) {
                 if (Arrays.equals(value, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)) {
                     subscribers.add(device)
                     status = BluetoothGatt.GATT_SUCCESS
@@ -111,13 +191,17 @@ object BleHrsGattServer {
                 }
             }
             if (responseNeeded) {
-                server.sendResponse(device, requestId, status, offset, value)
+                val responseValue = if (status == BluetoothGatt.GATT_SUCCESS) value else null
+                server.sendResponse(device, requestId, status, offset, responseValue)
             }
             if (status == BluetoothGatt.GATT_SUCCESS &&
                 Arrays.equals(value, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
             ) {
-                WatchHrBridge.latestHrBpm()?.let { bpm ->
-                    notifyDevice(server, device, char = hrMeasurementChar, bpm = bpm)
+                WatchHrBridge.latestHrSample()?.takeIf { it.isLive }?.let { sample ->
+                    contactLostSent.set(false)
+                    scheduleExpiryCheck(sample.timestampMs)
+                    val payload = buildHrMeasurementPayload(sample.bpm, contactDetected = true)
+                    notifyDeviceWithBusyRetry(server, device, hrMeasurementChar, payload, stampRateLimit = true)
                 }
             }
         }
@@ -160,33 +244,24 @@ object BleHrsGattServer {
             service.addCharacteristic(hrChar)
             service.addCharacteristic(sensorLoc)
 
+            val bleAdv = if (hasAdvertise) adapter.bluetoothLeAdvertiser else null
+            gattServer = server
+            hrMeasurementChar = hrChar
+            advertiser = bleAdv
+            retriedWithoutName = false
+            advertiseWithDeviceName = false
+            contactLostSent.set(false)
+            pendingAdvertiseName = if (bleAdv != null) runCatching { adapter.name }.getOrNull() else null
+            shouldAdvertiseOnServiceAdded = bleAdv != null
+            active = true
+
             if (!server.addService(service)) {
-                server.close()
+                stop()
                 return
             }
 
-            gattServer = server
-            hrMeasurementChar = hrChar
-            active = true
             BridgeLog.i("ftms ble-hrs gatt server ready (0x180D)")
-
-            val bleAdv = if (hasAdvertise) adapter.bluetoothLeAdvertiser else null
-            if (bleAdv != null) {
-                advertiser = bleAdv
-                val settings = AdvertiseSettings.Builder()
-                    .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-                    .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
-                    .setConnectable(true)
-                    .build()
-                val data = AdvertiseData.Builder()
-                    .setIncludeDeviceName(false)
-                    .addServiceUuid(ParcelUuid(FtmsUuids.HRS_SERVICE))
-                    .build()
-                val scanResponse = AdvertiseData.Builder()
-                    .setIncludeDeviceName(true)
-                    .build()
-                bleAdv.startAdvertising(settings, data, scanResponse, advertiseCallback)
-            } else if (!hasAdvertise) {
+            if (!hasAdvertise) {
                 BridgeLog.i("ftms ble-hrs advertising skipped: missing BLUETOOTH_ADVERTISE (gatt server active)")
             }
         }.onFailure { err ->
@@ -195,46 +270,128 @@ object BleHrsGattServer {
         }
     }
 
-    fun updateHeartRate(bpm: Int) {
-        if (!active || bpm !in 35..230) return
+    fun updateHeartRate(bpm: Int, sampleTimestampMs: Long = System.currentTimeMillis()) {
+        if (!active || bpm !in BridgeFormat.VALID_HR_RANGE) return
+        contactLostSent.set(false)
+        scheduleExpiryCheck(sampleTimestampMs)
         val server = gattServer ?: return
         val char = hrMeasurementChar ?: return
         if (subscribers.isEmpty()) return
 
         val now = System.currentTimeMillis()
-        if (now - lastNotifyAtMs < 900L) return
-        lastNotifyAtMs = now
+        if (now - lastNotifyAtMs.get() < MIN_NOTIFY_INTERVAL_MS) return
+        val payload = buildHrMeasurementPayload(bpm, contactDetected = true)
         for (device in subscribers) {
-            if (!notifyDevice(server, device, char, bpm)) {
-                subscribers.remove(device)
-            }
+            notifyDeviceWithBusyRetry(server, device, char, payload, stampRateLimit = true)
         }
     }
 
-    private fun notifyDevice(
+    private fun scheduleExpiryCheck(sampleTimestampMs: Long) {
+        mainHandler.removeCallbacks(expiryRunnable)
+        if (!active) return
+        val delayMs = (sampleTimestampMs + LIVE_HR_TTL_MS - System.currentTimeMillis()).coerceAtLeast(50L)
+        mainHandler.postDelayed(expiryRunnable, delayMs)
+    }
+
+    private fun handleLiveHrExpiry() {
+        if (!active || subscribers.isEmpty()) return
+        val liveSample = WatchHrBridge.latestHrSample()?.takeIf { it.isLive }
+        if (liveSample != null) {
+            scheduleExpiryCheck(liveSample.timestampMs)
+            return
+        }
+        if (!contactLostSent.compareAndSet(false, true)) return
+        val server = gattServer ?: return
+        val char = hrMeasurementChar ?: return
+        val payload = buildHrMeasurementPayload(null, contactDetected = false)
+        BridgeLog.i("ftms ble-hrs live watch HR stale >15s; sending contact-lost frame (0400)")
+        for (device in subscribers) {
+            notifyDeviceWithBusyRetry(server, device, char, payload, stampRateLimit = false)
+        }
+    }
+
+    private fun notifyDeviceWithBusyRetry(
         server: BluetoothGattServer,
         device: BluetoothDevice,
         char: BluetoothGattCharacteristic?,
-        bpm: Int,
-    ): Boolean {
-        if (char == null) return false
-        // Flags = 0x06: uint8 HR value + Sensor Contact feature supported & contact detected
-        val payload = byteArrayOf(0x06, (bpm and 0xFF).toByte())
+        payload: ByteArray,
+        stampRateLimit: Boolean,
+        attempt: Int = 0,
+    ) {
+        if (!active || char == null || !subscribers.contains(device)) return
         val status = runCatching {
             server.notifyCharacteristicChanged(device, char, false, payload)
         }.getOrDefault(-1)
-        return status == 0 || status == 201
+        if (status == BluetoothGatt.GATT_SUCCESS) {
+            if (stampRateLimit) {
+                lastNotifyAtMs.set(System.currentTimeMillis())
+            }
+            return
+        }
+        if (status == BUSY_STATUS_CODE && attempt < MAX_BUSY_RETRIES) {
+            mainHandler.postDelayed(
+                {
+                    if (active && gattServer === server && subscribers.contains(device)) {
+                        notifyDeviceWithBusyRetry(server, device, char, payload, stampRateLimit, attempt + 1)
+                    }
+                },
+                BUSY_RETRY_DELAY_MS,
+            )
+        }
+    }
+
+    internal fun buildHrMeasurementPayload(bpm: Int?, contactDetected: Boolean): ByteArray =
+        if (contactDetected && bpm != null && bpm in BridgeFormat.VALID_HR_RANGE) {
+            // Flags = 0x06: uint8 HR value + Sensor Contact feature supported & contact detected
+            byteArrayOf(0x06, (bpm and 0xFF).toByte())
+        } else {
+            // Flags = 0x04: uint8 HR value + Sensor Contact feature supported & contact NOT detected
+            byteArrayOf(0x04, 0x00)
+        }
+
+    internal fun isValidCccdWriteRequest(
+        descriptorUuid: UUID?,
+        characteristicUuid: UUID?,
+        offset: Int,
+        preparedWrite: Boolean,
+        value: ByteArray?,
+    ): Boolean = descriptorUuid == FtmsUuids.CCCD &&
+        characteristicUuid == FtmsUuids.HR_MEASUREMENT &&
+        offset == 0 &&
+        !preparedWrite &&
+        value != null
+
+    private fun startAdvertising(bleAdv: BluetoothLeAdvertiser, includeDeviceName: Boolean) {
+        val settings = AdvertiseSettings.Builder()
+            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
+            .setConnectable(true)
+            .build()
+        val data = AdvertiseData.Builder()
+            .setIncludeDeviceName(false)
+            .addServiceUuid(ParcelUuid(FtmsUuids.HRS_SERVICE))
+            .build()
+        val scanResponse = AdvertiseData.Builder()
+            .setIncludeDeviceName(includeDeviceName)
+            .build()
+        bleAdv.startAdvertising(settings, data, scanResponse, advertiseCallback)
     }
 
     @Synchronized
     fun stop() {
         active = false
+        retriedWithoutName = false
+        advertiseWithDeviceName = false
+        shouldAdvertiseOnServiceAdded = false
+        pendingAdvertiseName = null
+        contactLostSent.set(false)
+        mainHandler.removeCallbacksAndMessages(null)
         subscribers.clear()
         runCatching { advertiser?.stopAdvertising(advertiseCallback) }
         advertiser = null
         runCatching { gattServer?.close() }
         gattServer = null
         hrMeasurementChar = null
-        lastNotifyAtMs = 0L
+        lastNotifyAtMs.set(0L)
     }
 }

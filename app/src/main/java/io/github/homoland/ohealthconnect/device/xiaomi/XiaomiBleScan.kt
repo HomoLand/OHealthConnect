@@ -10,6 +10,7 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import io.github.homoland.ohealthconnect.BridgeFormat
 import java.util.UUID
 
 internal class XiaomiBleScan {
@@ -20,6 +21,11 @@ internal class XiaomiBleScan {
         val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
         val scanner = adapter?.bluetoothLeScanner
         if (adapter == null || !adapter.isEnabled || scanner == null) { failed(IllegalStateException("请开启蓝牙后重试")); return {} }
+        val targetMac = mac?.let { BridgeFormat.normalizeMac(it) }
+        if (mac != null && targetMac == null) {
+            failed(IllegalArgumentException("体脂秤 MAC 地址无效"))
+            return {}
+        }
         var active = true
         lateinit var callback: ScanCallback
         lateinit var timeout: Runnable
@@ -32,7 +38,7 @@ internal class XiaomiBleScan {
             override fun onScanResult(callbackType: Int, scan: ScanResult) { main.post {
                 if (!active) return@post
                 try {
-                    if (mac != null && !scan.device.address.equals(mac, true)) return@post
+                    if (targetMac != null && !scan.device.address.equals(targetMac, true)) return@post
                     val data = scan.scanRecord?.getServiceData(ParcelUuid(service)) ?: return@post
                     result(scan, data.copyOf())
                 } catch (error: Exception) { stop(); failed(error) }
@@ -41,7 +47,7 @@ internal class XiaomiBleScan {
         }
         timeout = Runnable { if (active) { stop(); expired() } }
         try {
-            val filter = ScanFilter.Builder().setServiceData(ParcelUuid(service), byteArrayOf()).apply { if (mac != null) setDeviceAddress(mac) }.build()
+            val filter = ScanFilter.Builder().setServiceData(ParcelUuid(service), byteArrayOf()).apply { if (targetMac != null) setDeviceAddress(targetMac) }.build()
             scanner.startScan(listOf(filter), ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), callback)
             main.postDelayed(timeout, timeoutMs)
         } catch (error: Exception) { stop(); failed(error) }

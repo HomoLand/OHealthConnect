@@ -86,7 +86,13 @@ class MiHomeAuthorizeActivity : Activity() {
             finish()
             return
         }
-        if (proof?.creatorUid != hostUid ||
+        val actualCallerValid = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            launchedFromUid == hostUid
+        } else {
+            true
+        }
+        if (!actualCallerValid ||
+            proof?.creatorUid != hostUid ||
             proof.creatorPackage != BridgeConstants.TARGET_PACKAGE ||
             hostUid / 100000 != applicationInfo.uid / 100000
         ) {

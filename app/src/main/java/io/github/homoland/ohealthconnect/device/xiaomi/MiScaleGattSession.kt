@@ -26,11 +26,17 @@ internal class MiScaleGattSession(
     var connected = false; private set
     private val queue = AfuGattQueue({ gatt }, ::schedule, ::fail)
     private val transfer = MiScaleProtocol.History(v2)
-    private val seen = mutableSetOf<Pair<Long, Double>>()
+    private val seenHistory = mutableSetOf<Pair<Long, Double>>()
+    private var delivered = false
     private var historyCharacteristic: BluetoothGattCharacteristic? = null
     private var pendingFinal: MiScaleProtocol.Reading? = null
-    private var transferMarker = 0
+    private var cancelPendingFinal: (() -> Unit)? = null
     fun connect() {
+        if (Looper.myLooper() != main.looper) {
+            main.post { connect() }
+            return
+        }
+        if (!active) return
         try {
             gatt = device.connectGatt(context, false, callbacks, BluetoothDevice.TRANSPORT_LE) ?: error("无法连接小米体脂秤")
             schedule(10_000) { if (!connected) fail(IllegalStateException("小米体脂秤连接超时，请唤醒秤并关闭占用蓝牙的应用")) }
@@ -75,16 +81,14 @@ internal class MiScaleGattSession(
             onConnected(true)
             if (!active) return
             val marker = (System.nanoTime() and 0xffff).toInt()
-            transferMarker = marker
             // Request all available history, never send a delete-history command.
             queue.enqueueWrite(history, byteArrayOf(1, 0, 0, (marker shr 8).toByte(), marker.toByte()), "Xiaomi history range")
             queue.enqueueWrite(history, byteArrayOf(2), "Xiaomi history transfer")
         }
         val magic = byteArrayOf(1, 0x96.toByte(), 0x8a.toByte(), 0xbd.toByte(), 0x62)
-        if (!v2) queue.enqueueWrite(history, magic, "Xiaomi history enable")
         subscribe(history) {
-            if (v2) queue.enqueueWrite(history, magic, "Xiaomi history enable")
-            val weight = service.getCharacteristic(XiaomiBleScan.uuid(0x2a9d))
+            queue.enqueueWrite(history, magic, "Xiaomi history enable")
+            val weight = service.getCharacteristic(XiaomiBleScan.uuid(if (v2) 0x2a9c else 0x2a9d))
             if (weight == null) ready() else subscribe(weight, ::ready)
         }
     }
@@ -93,29 +97,53 @@ internal class MiScaleGattSession(
         val wasHistory = transfer.transferring && uuid == HISTORY
         val records = if (uuid == HISTORY) transfer.feed(data, epoch()) else listOfNotNull(MiScaleProtocol.parse(data, data.size == 13, epoch()))
         if (uuid == HISTORY && data.contentEquals(byteArrayOf(3))) historyCharacteristic?.let {
-            queue.enqueueWrite(it, byteArrayOf(3), "Xiaomi history stop acknowledgement")
-            queue.enqueueWrite(it, byteArrayOf(4, 0xff.toByte(), 0xff.toByte(), (transferMarker shr 8).toByte(), transferMarker.toByte()), "Xiaomi history completion acknowledgement") {
+            queue.enqueueWrite(it, byteArrayOf(3), "Xiaomi history stop acknowledgement") {
                 if (mode == Mode.HISTORY) disconnect()
             }
         }
         records.forEach { reading ->
-            if (reading.removed || reading.record.weightKg <= 0) { pendingFinal = null; return@forEach }
+            if (reading.removed || reading.record.weightKg <= 0) {
+                pendingFinal = null
+                cancelPendingFinal?.invoke()
+                cancelPendingFinal = null
+                return@forEach
+            }
             if (wasHistory) {
-                if (reading.stable && reading.dated && seen.add(reading.record.timestampEpochSeconds to reading.record.weightKg)) history(reading.record)
+                if (reading.stable && reading.dated && seenHistory.add(reading.record.timestampEpochSeconds to reading.record.weightKg)) history(reading.record)
             } else if (mode == Mode.MEASURE) {
                 live(reading.record.weightKg)
                 if (reading.stable) {
                     if (!v2 || reading.record.resistanceOhm != null) emitFinal(reading.record)
                     else {
                         pendingFinal = reading
-                        schedule(3_000) { if (pendingFinal === reading) { pendingFinal = null; emitFinal(reading.record) } }
+                        cancelPendingFinal?.invoke()
+                        cancelPendingFinal = schedule(10_000) {
+                            if (pendingFinal === reading) {
+                                pendingFinal = null
+                                emitFinal(reading.record)
+                            }
+                        }
                     }
                 }
             }
         }
     }
-    private fun emitFinal(record: MeasurementRecord) { pendingFinal = null; if (seen.add(record.timestampEpochSeconds to record.weightKg)) final(record) }
+    private fun emitFinal(record: MeasurementRecord) {
+        pendingFinal = null
+        cancelPendingFinal?.invoke()
+        cancelPendingFinal = null
+        if (!delivered) {
+            delivered = true
+            seenHistory.add(record.timestampEpochSeconds to record.weightKg)
+            final(record)
+            if (mode == Mode.MEASURE) disconnect()
+        }
+    }
     fun disconnect() {
+        if (Looper.myLooper() != main.looper) {
+            main.post { disconnect() }
+            return
+        }
         if (!active) return
         val wasConnected = connected
         active = false; connected = false; scheduled.forEach(main::removeCallbacks); scheduled.clear(); queue.clear()

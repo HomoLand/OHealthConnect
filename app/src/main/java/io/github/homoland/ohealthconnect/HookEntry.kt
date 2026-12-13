@@ -6,7 +6,13 @@ import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface
 
 class HookEntry : XposedModule() {
+    @Volatile
+    private var moduleProcessName: String? = null
     private var installed = false
+
+    override fun onModuleLoaded(param: XposedModuleInterface.ModuleLoadedParam) {
+        moduleProcessName = param.processName
+    }
 
     override fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
         if (param.packageName != BridgeConstants.TARGET_PACKAGE || installed) return
@@ -17,7 +23,7 @@ class HookEntry : XposedModule() {
             "loading libxposed API ${apiVersion} entry for ${param.packageName} target=${BridgeConstants.TARGET_VERSION}",
         )
         runCatching {
-            OppoHookInstaller.install(param.classLoader)
+            OppoHookInstaller.install(param.classLoader, moduleProcessName)
         }.onFailure {
             if (it is VirtualMachineError) throw it
             installed = false

@@ -18,24 +18,36 @@ object BooheeSearchHook {
             val onDevice = args[0]
             val onTimeout = args[1]
             val onError = args[2]
+            val bindRef = AutoMeasureLauncher.activeBindActivity()
             OppoReflect.postMain {
+                val bindAct = bindRef?.get()
+                if ((bindAct != null && (bindAct.isFinishing || bindAct.isDestroyed)) ||
+                    AutoMeasureLauncher.isBindActivityDead()
+                ) {
+                    return@postMain
+                }
+                var ticket: OppoAfuRuntime.Ticket? = null
                 try {
                     val context = checkNotNull(OppoReflect.context()) { "OPPO context unavailable" }
                     OppoAfuRuntime.stopAll()
                     val manager = checkNotNull(OppoReflect.readField(binder, "d", "manager"))
                     BooheeBindHook.pauseNative(cl, manager)
-                    val ticket = OppoAfuRuntime.Ticket(OppoAccount.key(cl), model = model)
-                    OppoAfuRuntime.scans[binder] = ticket
+                    val created = OppoAfuRuntime.Ticket(OppoAccount.key(cl), model = model)
+                    ticket = created
+                    OppoAfuRuntime.scans[binder] = created
                     fun finish(action: () -> Unit) {
                         try {
-                            if (ticket.valid(cl)) action()
+                            if (created.valid(cl)) action()
+                        } catch (err: Throwable) {
+                            if (err is VirtualMachineError) throw err
+                            BridgeLog.e("bridge scan callback failed", err)
                         } finally {
-                            ticket.active = false
-                            ticket.cancelScan = null
-                            if (OppoAfuRuntime.scans[binder] === ticket) OppoAfuRuntime.scans.remove(binder)
+                            created.active = false
+                            created.cancelScan = null
+                            if (OppoAfuRuntime.scans[binder] === created) OppoAfuRuntime.scans.remove(binder)
                         }
                     }
-                    ticket.cancelScan = driver.scan(
+                    created.cancelScan = driver.scan(
                         context,
                         SCAN_TIMEOUT_MS,
                         { found ->
@@ -47,8 +59,13 @@ object BooheeSearchHook {
                         { error -> finish { OppoReflect.call(onError, "invoke", error) } },
                     )
                 } catch (error: Exception) {
+                    ticket?.let {
+                        it.active = false
+                        it.cancelScan = null
+                        if (OppoAfuRuntime.scans[binder] === it) OppoAfuRuntime.scans.remove(binder)
+                    }
                     BridgeLog.e("bridge scan failed", error)
-                    OppoReflect.callFirst(onError, listOf("invoke"), error)
+                    runCatching { OppoReflect.callFirst(onError, listOf("invoke"), error) }
                 }
             }
             null

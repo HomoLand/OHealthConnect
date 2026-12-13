@@ -11,6 +11,12 @@ import io.github.homoland.ohealthconnect.store.BridgeBindingStore
 import io.github.homoland.ohealthconnect.store.HostCredentialCache
 import io.github.homoland.ohealthconnect.xiaomi.MiHomeBridgeClient
 import org.json.JSONObject
+import java.lang.ref.WeakReference
+import java.text.DecimalFormat
+import java.text.DecimalFormatSymbols
+import java.util.Collections
+import java.util.Locale
+import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -25,13 +31,34 @@ internal object BooheeClaimHook {
     private const val DEFAULT_LOOKBACK_SEC = 7L * 24L * 3600L
     private val lastSyncAttemptMs = ConcurrentHashMap<String, Long>()
     private val lastSyncedSec = ConcurrentHashMap<String, Long>()
+    private val pendingClaimHeightByItem: MutableMap<Any, String> =
+        Collections.synchronizedMap(WeakHashMap())
+    private val pendingImportCompletion = ConcurrentHashMap<String, PendingImportBatch>()
+
+    private class PendingImportBatch(
+        val cacheKey: String,
+        val account: String,
+        val count: Int,
+        val vmRef: WeakReference<Any>,
+        val expectedTimestamps: MutableSet<Long>,
+        var maxInsertedSec: Long = 0L,
+        var anyInserted: Boolean = false,
+    )
 
     fun install(cl: ClassLoader) {
+        val unclaimedVm = XposedApi.findClass(cl, OppoHostContract.BODY_FAT_UNCLAIMED_VM)
+        XposedApi.hookBefore(unclaimedVm, "s") { chain ->
+            val item = chain.args.getOrNull(0) ?: return@hookBefore
+            val heightMm = (chain.args.getOrNull(2) as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: return@hookBefore
+            pendingClaimHeightByItem[item] = heightMm
+        }
+
         val serviceImpl = XposedApi.findClass(cl, OppoHostContract.WEIGHT_SCALE_SERVICE_IMPL)
         XposedApi.hookAfter(serviceImpl, "r0") { chain, result ->
             if (result != null || chain.args.size != 2) return@hookAfter result
             val item = chain.getArg(0) ?: return@hookAfter null
             val ownerUserTagId = (chain.getArg(1) as? String)?.takeIf { it.isNotBlank() } ?: return@hookAfter null
+            val heightMm = pendingClaimHeightByItem.remove(item)
             val deviceUniqueId = runCatching {
                 OppoReflect.readString(item, "getDeviceUniqueId", "deviceUniqueId")
             }.getOrNull()
@@ -45,11 +72,15 @@ internal object BooheeClaimHook {
             }.getOrDefault(false)
             if (!shouldPreservePrecomputedClaim(isBoundDevice, detail)) return@hookAfter null
             OppoReflect.call(item, "setUserTagId", ownerUserTagId)
+            val weightRaw = runCatching { OppoReflect.readString(item, "getWeight", "weight") }.getOrNull()
+            val itemHeight = runCatching { OppoReflect.readString(item, "getHeight", "height") }.getOrNull()
+            recomputeClaimBmi(weightRaw, heightMm ?: itemHeight)?.let { newBmi ->
+                runCatching { OppoReflect.call(item, "setBmi", newBmi) }
+            }
             BridgeLog.i("BooheeClaimHook preserved precomputed body composition during claim")
             item
         }
 
-        val unclaimedVm = XposedApi.findClass(cl, OppoHostContract.BODY_FAT_UNCLAIMED_VM)
         XposedApi.hookAfter(unclaimedVm, "v") { chain, result ->
             val vm = chain.thisObject ?: return@hookAfter result
             val count = (chain.args.getOrNull(0) as? Number)?.toInt() ?: 40
@@ -61,7 +92,68 @@ internal object BooheeClaimHook {
             result
         }
 
+        val importCallbackClass = XposedApi.findClass(cl, OppoHostContract.BOOHEE_UNCLAIMED_IMPORT_CALLBACK)
+        XposedApi.hookAfter(importCallbackClass, "accept") { chain, result ->
+            val self = chain.thisObject ?: return@hookAfter result
+            val arg = chain.args.firstOrNull() ?: return@hookAfter result
+            val mode = (OppoReflect.readField(self, "i") as? Number)?.toInt() ?: 1
+            val rawTs = (OppoReflect.readField(self, "k") as? Number)?.toLong() ?: 0L
+            val tsSec = normalizeEpochSeconds(rawTs)
+            val mac = if (mode == 0) {
+                OppoReflect.readFieldString(self, "m")
+            } else {
+                OppoReflect.readFieldString(self, "j")
+            }
+            val succeeded = mode == 0 && (runCatching {
+                (OppoReflect.read(arg, "getErrorCode") as? Number)?.toInt()
+            }.getOrNull() == 0)
+            if (!mac.isNullOrBlank() && tsSec > 0L) {
+                onImportInsertFinished(cl, mac, tsSec, succeeded)
+            }
+            result
+        }
+
         BridgeLog.i("claim hook installed (6.11.11)")
+    }
+
+    private fun onImportInsertFinished(
+        cl: ClassLoader,
+        mac: String,
+        timestampSec: Long,
+        succeeded: Boolean,
+    ) {
+        val normMac = mac.trim().uppercase(Locale.ROOT)
+        val matching = pendingImportCompletion.entries.filter { (key, _) ->
+            key.endsWith("|$normMac")
+        }
+        for ((key, batch) in matching) {
+            var shouldRefresh = false
+            synchronized(batch) {
+                if (!batch.expectedTimestamps.remove(timestampSec)) return@synchronized
+                if (succeeded) {
+                    batch.anyInserted = true
+                    if (timestampSec > batch.maxInsertedSec) {
+                        batch.maxInsertedSec = timestampSec
+                    }
+                    val prev = lastSyncedSec[batch.cacheKey] ?: 0L
+                    if (timestampSec > prev) {
+                        lastSyncedSec[batch.cacheKey] = timestampSec
+                    }
+                }
+                if (batch.expectedTimestamps.isEmpty()) {
+                    pendingImportCompletion.remove(key, batch)
+                    shouldRefresh = batch.anyInserted
+                }
+            }
+            if (shouldRefresh && runCatching { OppoAccount.key(cl) == batch.account }.getOrDefault(false)) {
+                Handler(Looper.getMainLooper()).post {
+                    val targetVm = batch.vmRef.get() ?: return@post
+                    if (runCatching { OppoAccount.key(cl) == batch.account }.getOrDefault(false)) {
+                        runCatching { OppoReflect.call(targetVm, "v", batch.count, Long.MAX_VALUE) }
+                    }
+                }
+            }
+        }
     }
 
     private fun syncUnclaimedHistory(
@@ -71,6 +163,9 @@ internal object BooheeClaimHook {
         account: String,
         count: Int,
     ) {
+        if (OppoAfuRuntime.hasActiveForegroundFlow() || AutoMeasureLauncher.isScaleFlowScreenVisible()) {
+            return
+        }
         val now = System.currentTimeMillis()
         val lastAttempt = lastSyncAttemptMs[account] ?: 0L
         if (now - lastAttempt < SYNC_COOLDOWN_MS) return
@@ -82,6 +177,7 @@ internal object BooheeClaimHook {
         if (targets.isEmpty()) return
 
         lastSyncAttemptMs[account] = now
+        val vmRef = WeakReference(vm)
         val remaining = AtomicInteger(targets.size)
         val importedCount = AtomicInteger(0)
 
@@ -90,12 +186,22 @@ internal object BooheeClaimHook {
             val totalImported = importedCount.get()
             if (totalImported <= 0) return
             if (runCatching { OppoAccount.key(cl) == account }.getOrDefault(false).not()) return
-            BridgeLog.i("BooheeClaimHook imported $totalImported unclaimed online record(s); refreshing list")
+            BridgeLog.i("BooheeClaimHook queued $totalImported unclaimed online record(s) for DB insert")
+            // Fallback refresh in case host deduplication skipped h0.d callback for all items.
             Handler(Looper.getMainLooper()).postDelayed({
-                if (runCatching { OppoAccount.key(cl) == account }.getOrDefault(false)) {
-                    runCatching { OppoReflect.call(vm, "v", count, Long.MAX_VALUE) }
+                var hadPending = false
+                for ((key, batch) in pendingImportCompletion.entries) {
+                    if (batch.account == account && pendingImportCompletion.remove(key, batch)) {
+                        hadPending = true
+                    }
                 }
-            }, 500L)
+                if (hadPending) {
+                    val targetVm = vmRef.get() ?: return@postDelayed
+                    if (runCatching { OppoAccount.key(cl) == account }.getOrDefault(false)) {
+                        runCatching { OppoReflect.call(targetVm, "v", count, Long.MAX_VALUE) }
+                    }
+                }
+            }, 3_000L)
         }
 
         for ((mac, model) in targets) {
@@ -123,20 +229,29 @@ internal object BooheeClaimHook {
                             .filter { it.timestampEpochSeconds > sinceSec }
                             .sortedBy { it.timestampEpochSeconds }
                         if (fresh.isNotEmpty()) {
+                            if (OppoAfuRuntime.hasActiveForegroundFlow() || AutoMeasureLauncher.isScaleFlowScreenVisible()) {
+                                onQuerySettled()
+                                return@scaleHistory
+                            }
                             runCatching {
-                                val managerClass = cl.loadClass(OppoHostContract.BH_DEVICE_MANAGER)
-                                val companion = managerClass.getField("Companion").get(null)!!
-                                val bhManager = OppoReflect.call(companion, "a")!!
+                                val bhManager = OppoAfuRuntime.resolveBhDeviceManager(cl)!!
                                 val factory = OppoObjectFactory(cl)
                                 val body = OppoBodyComposition(cl, factory)
                                 body.prepare(bhManager, null)
-                                var newest = lastSyncedSec[cacheKey] ?: sinceSec
+                                val normMac = mac.trim().uppercase(Locale.ROOT)
+                                val batchKey = "$account|$normMac"
+                                val batch = PendingImportBatch(
+                                    cacheKey = cacheKey,
+                                    account = account,
+                                    count = count,
+                                    vmRef = vmRef,
+                                    expectedTimestamps = fresh.mapTo(HashSet()) { it.timestampEpochSeconds },
+                                )
+                                pendingImportCompletion[batchKey] = batch
                                 for (rec in fresh) {
                                     body.importHistory(bhManager, mac, rec, deviceModel = model)
-                                    if (rec.timestampEpochSeconds > newest) newest = rec.timestampEpochSeconds
                                     importedCount.incrementAndGet()
                                 }
-                                lastSyncedSec[cacheKey] = newest
                             }.onFailure { err ->
                                 BridgeLog.e("BooheeClaimHook failed to import unclaimed cloud record", err)
                             }
@@ -157,6 +272,21 @@ internal object BooheeClaimHook {
                 onQuerySettled()
             }
         }
+    }
+
+    internal fun normalizeEpochSeconds(rawTs: Long): Long =
+        if (rawTs >= 10_000_000_000L) rawTs / 1000L else rawTs
+
+    internal fun recomputeClaimBmi(weightRaw: String?, heightRaw: String?): String? {
+        val weightGrams = weightRaw?.trim()?.toDoubleOrNull() ?: return null
+        val heightVal = heightRaw?.trim()?.toDoubleOrNull() ?: return null
+        if (weightGrams <= 0.0 || heightVal <= 0.0) return null
+        val weightKg = if (weightGrams > 500.0) weightGrams / 1000.0 else weightGrams
+        val heightM = if (heightVal > 300.0) heightVal / 1000.0 else heightVal / 100.0
+        if (heightM <= 0.3 || heightM > 3.0) return null
+        val bmi = weightKg / (heightM * heightM)
+        if (!bmi.isFinite() || bmi <= 0.0) return null
+        return DecimalFormat("0.00", DecimalFormatSymbols(Locale.US)).format(bmi)
     }
 
     internal fun shouldPreservePrecomputedClaim(

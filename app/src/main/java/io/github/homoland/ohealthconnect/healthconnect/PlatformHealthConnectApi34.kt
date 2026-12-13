@@ -29,6 +29,7 @@ import java.time.ZoneOffset
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal object PlatformHealthConnectApi34 {
     const val PERM_WEIGHT = "android.permission.health.WRITE_WEIGHT"
@@ -44,12 +45,27 @@ internal object PlatformHealthConnectApi34 {
     const val PERM_BMR = "android.permission.health.WRITE_BASAL_METABOLIC_RATE"
     const val PERM_SKIN_TEMP = "android.permission.health.WRITE_SKIN_TEMPERATURE"
 
+    internal enum class InsertErrorKind {
+        NONE,
+        INVALID_ARGUMENT,
+        RATE_LIMITED,
+        SECURITY,
+        UNSUPPORTED,
+        TIMEOUT,
+        TRANSIENT,
+    }
+
     internal data class InsertBatchResult(
         val insertedCount: Int,
         val allSucceeded: Boolean,
+        val succeededIndices: Set<Int> = emptySet(),
+        val invalidDroppedIndices: Set<Int> = emptySet(),
+        val terminalError: InsertErrorKind = InsertErrorKind.NONE,
     )
 
     private const val BATCH_SIZE = 500
+    private const val MAX_CONSECUTIVE_TIMEOUTS = 2
+    private const val MAX_CONSECUTIVE_TRANSIENT = 2
     private val directExecutor = Executor { it.run() }
 
     fun hasPermission(context: Context, permission: String): Boolean =
@@ -62,51 +78,196 @@ internal object PlatformHealthConnectApi34 {
         context: Context,
         records: List<Record>,
         batchSize: Int = BATCH_SIZE,
+        onProgress: ((processedCount: Int, totalCount: Int) -> Unit)? = null,
     ): InsertBatchResult {
         if (records.isEmpty()) return InsertBatchResult(insertedCount = 0, allSucceeded = true)
         val manager = context.getSystemService(HealthConnectManager::class.java)
-            ?: return InsertBatchResult(insertedCount = 0, allSucceeded = false)
-        val stepSize = batchSize.coerceAtLeast(1)
-        var allOk = true
-        var insertedCount = 0
-        var start = 0
-        while (start < records.size) {
-            val end = minOf(start + stepSize, records.size)
-            val batch = records.subList(start, end)
-            val latch = CountDownLatch(1)
-            var batchOk = false
-            runCatching {
-                manager.insertRecords(
-                    batch,
-                    directExecutor,
-                    object : OutcomeReceiver<InsertRecordsResponse, HealthConnectException> {
-                        override fun onResult(result: InsertRecordsResponse) {
-                            batchOk = true
-                            latch.countDown()
-                        }
+            ?: return InsertBatchResult(
+                insertedCount = 0,
+                allSucceeded = false,
+                terminalError = InsertErrorKind.UNSUPPORTED,
+            )
+        return insertRecordsWithStrategy(
+            items = records,
+            batchSize = batchSize,
+            onProgress = onProgress,
+            insertBatch = { batch -> executeInsertBatch(manager, batch) },
+        )
+    }
 
-                        override fun onError(error: HealthConnectException) {
-                            BridgeLog.e("HC insertRecords failed: code=${error.errorCode} type=${error.javaClass.simpleName}")
-                            latch.countDown()
-                        }
-                    },
-                )
-            }.onFailure {
-                BridgeLog.e("HC insertRecords threw: ${it.javaClass.simpleName}")
-                latch.countDown()
+    private fun executeInsertBatch(
+        manager: HealthConnectManager,
+        batch: List<Record>,
+    ): InsertErrorKind {
+        val latch = CountDownLatch(1)
+        var errorKind = InsertErrorKind.TRANSIENT
+        val batchOk = AtomicBoolean(false)
+        runCatching {
+            manager.insertRecords(
+                batch,
+                directExecutor,
+                object : OutcomeReceiver<InsertRecordsResponse, HealthConnectException> {
+                    override fun onResult(result: InsertRecordsResponse) {
+                        batchOk.set(true)
+                        latch.countDown()
+                    }
+
+                    override fun onError(error: HealthConnectException) {
+                        BridgeLog.e("HC insertRecords failed: code=${error.errorCode} type=${error.javaClass.simpleName}")
+                        errorKind = classifyErrorCode(error.errorCode)
+                        latch.countDown()
+                    }
+                },
+            )
+        }.onFailure { err ->
+            BridgeLog.e("HC insertRecords threw: ${err.javaClass.simpleName}")
+            errorKind = when (err) {
+                is IllegalArgumentException -> InsertErrorKind.INVALID_ARGUMENT
+                is SecurityException -> InsertErrorKind.SECURITY
+                is UnsupportedOperationException -> InsertErrorKind.UNSUPPORTED
+                else -> InsertErrorKind.TRANSIENT
             }
-            if (!latch.await(15, TimeUnit.SECONDS)) {
-                BridgeLog.e("HC insertRecords timed out")
-                batchOk = false
+            latch.countDown()
+        }
+        val timedOut = !latch.await(15, TimeUnit.SECONDS)
+        if (timedOut) {
+            BridgeLog.e("HC insertRecords timed out")
+            return InsertErrorKind.TIMEOUT
+        }
+        return if (batchOk.get()) InsertErrorKind.NONE else errorKind
+    }
+
+    internal fun classifyErrorCode(errorCode: Int): InsertErrorKind = when (errorCode) {
+        HealthConnectException.ERROR_INVALID_ARGUMENT -> InsertErrorKind.INVALID_ARGUMENT
+        HealthConnectException.ERROR_RATE_LIMIT_EXCEEDED,
+        HealthConnectException.ERROR_DATA_SYNC_IN_PROGRESS -> InsertErrorKind.RATE_LIMITED
+        HealthConnectException.ERROR_SECURITY -> InsertErrorKind.SECURITY
+        HealthConnectException.ERROR_UNSUPPORTED_OPERATION -> InsertErrorKind.UNSUPPORTED
+        else -> InsertErrorKind.TRANSIENT
+    }
+
+    internal fun <T> insertRecordsWithStrategy(
+        items: List<T>,
+        batchSize: Int = BATCH_SIZE,
+        onProgress: ((processedCount: Int, totalCount: Int) -> Unit)? = null,
+        insertBatch: (List<T>) -> InsertErrorKind,
+    ): InsertBatchResult {
+        if (items.isEmpty()) return InsertBatchResult(insertedCount = 0, allSucceeded = true)
+        val stepSize = batchSize.coerceAtLeast(1)
+        val succeededIndices = LinkedHashSet<Int>()
+        val invalidDroppedIndices = LinkedHashSet<Int>()
+        var terminalError = InsertErrorKind.NONE
+        var consecutiveTimeouts = 0
+        var consecutiveTransient = 0
+
+        fun notifyProgress() {
+            onProgress?.invoke(succeededIndices.size + invalidDroppedIndices.size, items.size)
+        }
+
+        fun shouldAbortOn(kind: InsertErrorKind): Boolean = when (kind) {
+            InsertErrorKind.NONE -> false
+            InsertErrorKind.RATE_LIMITED,
+            InsertErrorKind.SECURITY,
+            InsertErrorKind.UNSUPPORTED -> true
+            InsertErrorKind.TIMEOUT -> {
+                consecutiveTimeouts++
+                consecutiveTransient = 0
+                consecutiveTimeouts >= MAX_CONSECUTIVE_TIMEOUTS
             }
-            if (batchOk) {
-                insertedCount += batch.size
-            } else {
-                allOk = false
+            InsertErrorKind.TRANSIENT -> {
+                consecutiveTransient++
+                consecutiveTimeouts = 0
+                consecutiveTransient >= MAX_CONSECUTIVE_TRANSIENT
+            }
+            InsertErrorKind.INVALID_ARGUMENT -> false
+        }
+
+        fun processRange(lo: Int, hi: Int): Boolean {
+            if (lo >= hi) return true
+            return when (val kind = insertBatch(items.subList(lo, hi))) {
+                InsertErrorKind.NONE -> {
+                    consecutiveTimeouts = 0
+                    consecutiveTransient = 0
+                    for (idx in lo until hi) succeededIndices += idx
+                    notifyProgress()
+                    true
+                }
+                InsertErrorKind.INVALID_ARGUMENT -> {
+                    consecutiveTimeouts = 0
+                    consecutiveTransient = 0
+                    if (hi - lo == 1) {
+                        invalidDroppedIndices += lo
+                        BridgeLog.e("HC dropped single invalid record at index=$lo")
+                        notifyProgress()
+                        true
+                    } else {
+                        val mid = lo + (hi - lo) / 2
+                        processRange(lo, mid) && processRange(mid, hi)
+                    }
+                }
+                else -> {
+                    if (terminalError == InsertErrorKind.NONE) terminalError = kind
+                    !shouldAbortOn(kind)
+                }
+            }
+        }
+
+        var start = 0
+        while (start < items.size) {
+            val end = minOf(start + stepSize, items.size)
+            if (!processRange(start, end)) {
+                break
             }
             start = end
         }
-        return InsertBatchResult(insertedCount = insertedCount, allSucceeded = allOk)
+
+        val allHandled = (succeededIndices.size + invalidDroppedIndices.size == items.size) &&
+            terminalError == InsertErrorKind.NONE
+        return InsertBatchResult(
+            insertedCount = succeededIndices.size,
+            allSucceeded = allHandled,
+            succeededIndices = succeededIndices,
+            invalidDroppedIndices = invalidDroppedIndices,
+            terminalError = terminalError,
+        )
+    }
+
+    fun buildHostScaleRecords(
+        sample: ExtractedScaleSample,
+        allowWeight: Boolean,
+        allowBodyFat: Boolean,
+        allowHr: Boolean,
+    ): List<Record> {
+        val out = mutableListOf<Record>()
+        if (allowWeight) {
+            out += weightRecord(
+                timestampMs = sample.timestampMs,
+                zoneOffsetSeconds = sample.zoneOffsetSeconds,
+                weightKg = sample.weightKg,
+                deviceModel = sample.deviceModel,
+            )
+        }
+        if (allowBodyFat && sample.bodyFatPct != null) {
+            out += bodyFatRecord(
+                timestampMs = sample.timestampMs,
+                zoneOffsetSeconds = sample.zoneOffsetSeconds,
+                bodyFatPct = sample.bodyFatPct,
+                deviceModel = sample.deviceModel,
+            )
+        }
+        if (allowHr && sample.heartRateBpm != null) {
+            out += heartRateRecord(
+                startMs = sample.timestampMs,
+                endMs = sample.timestampMs + 1000L,
+                zoneOffsetSeconds = sample.zoneOffsetSeconds,
+                samples = listOf(sample.timestampMs to sample.heartRateBpm.toLong()),
+                clientRecordId = "ohealthconnect-scale-hr-${sample.timestampMs}",
+                clientRecordVersion = sample.timestampMs,
+                deviceType = Device.DEVICE_TYPE_SCALE,
+                deviceModel = sample.deviceModel,
+            )
+        }
+        return out
     }
 
     fun hrvRecord(
@@ -114,60 +275,33 @@ internal object PlatformHealthConnectApi34 {
         zoneOffsetSeconds: Int,
         rmssdMs: Double,
         deviceModel: String?,
-    ): Record {
-        val time = Instant.ofEpochMilli(timestampMs)
-        val offset = ZoneOffset.ofTotalSeconds(zoneOffsetSeconds)
-        val meta = metadata(
-            clientRecordId = "ohealthconnect-hrv-$timestampMs",
-            version = timestampMs,
-            deviceType = Device.DEVICE_TYPE_WATCH,
-            manufacturer = "OPPO",
-            model = deviceModel,
-        )
-        return HeartRateVariabilityRmssdRecord.Builder(meta, time, rmssdMs)
-            .setZoneOffset(offset)
-            .build()
-    }
+    ): Record = HeartRateVariabilityRmssdRecord.Builder(
+        watchMetadata("ohealthconnect-hrv", timestampMs, deviceModel),
+        Instant.ofEpochMilli(timestampMs),
+        rmssdMs,
+    ).setZoneOffset(ZoneOffset.ofTotalSeconds(zoneOffsetSeconds)).build()
 
     fun weightRecord(
         timestampMs: Long,
         zoneOffsetSeconds: Int,
         weightKg: Double,
         deviceModel: String?,
-    ): Record {
-        val time = Instant.ofEpochMilli(timestampMs)
-        val offset = ZoneOffset.ofTotalSeconds(zoneOffsetSeconds)
-        val meta = metadata(
-            clientRecordId = "ohealthconnect-weight-$timestampMs",
-            version = timestampMs,
-            deviceType = Device.DEVICE_TYPE_SCALE,
-            manufacturer = null,
-            model = deviceModel,
-        )
-        return WeightRecord.Builder(meta, time, Mass.fromGrams(weightKg * 1000.0))
-            .setZoneOffset(offset)
-            .build()
-    }
+    ): Record = WeightRecord.Builder(
+        scaleMetadata("ohealthconnect-weight", timestampMs, deviceModel),
+        Instant.ofEpochMilli(timestampMs),
+        Mass.fromGrams(weightKg * 1000.0),
+    ).setZoneOffset(ZoneOffset.ofTotalSeconds(zoneOffsetSeconds)).build()
 
     fun bodyFatRecord(
         timestampMs: Long,
         zoneOffsetSeconds: Int,
         bodyFatPct: Double,
         deviceModel: String?,
-    ): Record {
-        val time = Instant.ofEpochMilli(timestampMs)
-        val offset = ZoneOffset.ofTotalSeconds(zoneOffsetSeconds)
-        val meta = metadata(
-            clientRecordId = "ohealthconnect-bodyfat-$timestampMs",
-            version = timestampMs,
-            deviceType = Device.DEVICE_TYPE_SCALE,
-            manufacturer = null,
-            model = deviceModel,
-        )
-        return BodyFatRecord.Builder(meta, time, Percentage.fromValue(bodyFatPct))
-            .setZoneOffset(offset)
-            .build()
-    }
+    ): Record = BodyFatRecord.Builder(
+        scaleMetadata("ohealthconnect-bodyfat", timestampMs, deviceModel),
+        Instant.ofEpochMilli(timestampMs),
+        Percentage.fromValue(bodyFatPct),
+    ).setZoneOffset(ZoneOffset.ofTotalSeconds(zoneOffsetSeconds)).build()
 
     fun heartRateRecord(
         startMs: Long,
@@ -203,20 +337,11 @@ internal object PlatformHealthConnectApi34 {
         zoneOffsetSeconds: Int,
         spo2Pct: Double,
         deviceModel: String?,
-    ): Record {
-        val time = Instant.ofEpochMilli(timestampMs)
-        val offset = ZoneOffset.ofTotalSeconds(zoneOffsetSeconds)
-        val meta = metadata(
-            clientRecordId = "ohealthconnect-spo2-$timestampMs",
-            version = timestampMs,
-            deviceType = Device.DEVICE_TYPE_WATCH,
-            manufacturer = "OPPO",
-            model = deviceModel,
-        )
-        return OxygenSaturationRecord.Builder(meta, time, Percentage.fromValue(spo2Pct))
-            .setZoneOffset(offset)
-            .build()
-    }
+    ): Record = OxygenSaturationRecord.Builder(
+        watchMetadata("ohealthconnect-spo2", timestampMs, deviceModel),
+        Instant.ofEpochMilli(timestampMs),
+        Percentage.fromValue(spo2Pct),
+    ).setZoneOffset(ZoneOffset.ofTotalSeconds(zoneOffsetSeconds)).build()
 
     fun distanceRecord(
         startMs: Long,
@@ -241,70 +366,45 @@ internal object PlatformHealthConnectApi34 {
             .build()
     }
 
-    fun leanBodyMassRecord(sample: ExtractedScaleSample): Record {
-        val kg = requireNotNull(sample.leanBodyMassKg)
-        val time = Instant.ofEpochMilli(sample.timestampMs)
-        val offset = ZoneOffset.ofTotalSeconds(sample.zoneOffsetSeconds)
-        val meta = metadata(
-            clientRecordId = "ohealthconnect-lbm-${sample.timestampMs}",
-            version = sample.timestampMs,
-            deviceType = Device.DEVICE_TYPE_SCALE,
-            manufacturer = null,
-            model = sample.deviceModel,
-        )
-        return LeanBodyMassRecord.Builder(meta, time, Mass.fromGrams(kg * 1000.0))
-            .setZoneOffset(offset)
-            .build()
-    }
+    fun leanBodyMassRecord(sample: ExtractedScaleSample): Record = LeanBodyMassRecord.Builder(
+        scaleMetadata("ohealthconnect-lbm", sample.timestampMs, sample.deviceModel),
+        Instant.ofEpochMilli(sample.timestampMs),
+        Mass.fromGrams(requireNotNull(sample.leanBodyMassKg) * 1000.0),
+    ).setZoneOffset(ZoneOffset.ofTotalSeconds(sample.zoneOffsetSeconds)).build()
 
-    fun boneMassRecord(sample: ExtractedScaleSample): Record {
-        val kg = requireNotNull(sample.boneMassKg)
-        val time = Instant.ofEpochMilli(sample.timestampMs)
-        val offset = ZoneOffset.ofTotalSeconds(sample.zoneOffsetSeconds)
-        val meta = metadata(
-            clientRecordId = "ohealthconnect-bone-${sample.timestampMs}",
-            version = sample.timestampMs,
-            deviceType = Device.DEVICE_TYPE_SCALE,
-            manufacturer = null,
-            model = sample.deviceModel,
-        )
-        return BoneMassRecord.Builder(meta, time, Mass.fromGrams(kg * 1000.0))
-            .setZoneOffset(offset)
-            .build()
-    }
+    fun boneMassRecord(sample: ExtractedScaleSample): Record = BoneMassRecord.Builder(
+        scaleMetadata("ohealthconnect-bone", sample.timestampMs, sample.deviceModel),
+        Instant.ofEpochMilli(sample.timestampMs),
+        Mass.fromGrams(requireNotNull(sample.boneMassKg) * 1000.0),
+    ).setZoneOffset(ZoneOffset.ofTotalSeconds(sample.zoneOffsetSeconds)).build()
 
-    fun bodyWaterMassRecord(sample: ExtractedScaleSample): Record {
-        val kg = requireNotNull(sample.bodyWaterMassKg)
-        val time = Instant.ofEpochMilli(sample.timestampMs)
-        val offset = ZoneOffset.ofTotalSeconds(sample.zoneOffsetSeconds)
-        val meta = metadata(
-            clientRecordId = "ohealthconnect-water-${sample.timestampMs}",
-            version = sample.timestampMs,
-            deviceType = Device.DEVICE_TYPE_SCALE,
-            manufacturer = null,
-            model = sample.deviceModel,
-        )
-        return BodyWaterMassRecord.Builder(meta, time, Mass.fromGrams(kg * 1000.0))
-            .setZoneOffset(offset)
-            .build()
-    }
+    fun bodyWaterMassRecord(sample: ExtractedScaleSample): Record = BodyWaterMassRecord.Builder(
+        scaleMetadata("ohealthconnect-water", sample.timestampMs, sample.deviceModel),
+        Instant.ofEpochMilli(sample.timestampMs),
+        Mass.fromGrams(requireNotNull(sample.bodyWaterMassKg) * 1000.0),
+    ).setZoneOffset(ZoneOffset.ofTotalSeconds(sample.zoneOffsetSeconds)).build()
 
-    fun basalMetabolicRateRecord(sample: ExtractedScaleSample): Record {
-        val kcal = requireNotNull(sample.bmrKcalPerDay)
-        val time = Instant.ofEpochMilli(sample.timestampMs)
-        val offset = ZoneOffset.ofTotalSeconds(sample.zoneOffsetSeconds)
-        val watts = ScaleBodyCompositionExtractor.kcalPerDayToWatts(kcal)
-        val meta = metadata(
-            clientRecordId = "ohealthconnect-bmr-${sample.timestampMs}",
-            version = sample.timestampMs,
-            deviceType = Device.DEVICE_TYPE_SCALE,
-            manufacturer = null,
-            model = sample.deviceModel,
-        )
-        return BasalMetabolicRateRecord.Builder(meta, time, Power.fromWatts(watts))
-            .setZoneOffset(offset)
-            .build()
-    }
+    fun basalMetabolicRateRecord(sample: ExtractedScaleSample): Record = BasalMetabolicRateRecord.Builder(
+        scaleMetadata("ohealthconnect-bmr", sample.timestampMs, sample.deviceModel),
+        Instant.ofEpochMilli(sample.timestampMs),
+        Power.fromWatts(ScaleBodyCompositionExtractor.kcalPerDayToWatts(requireNotNull(sample.bmrKcalPerDay))),
+    ).setZoneOffset(ZoneOffset.ofTotalSeconds(sample.zoneOffsetSeconds)).build()
+
+    private fun watchMetadata(prefix: String, timestampMs: Long, model: String?): Metadata = metadata(
+        clientRecordId = "$prefix-$timestampMs",
+        version = timestampMs,
+        deviceType = Device.DEVICE_TYPE_WATCH,
+        manufacturer = "OPPO",
+        model = model,
+    )
+
+    private fun scaleMetadata(prefix: String, timestampMs: Long, model: String?): Metadata = metadata(
+        clientRecordId = "$prefix-$timestampMs",
+        version = timestampMs,
+        deviceType = Device.DEVICE_TYPE_SCALE,
+        manufacturer = null,
+        model = model,
+    )
 
     fun metadata(
         clientRecordId: String,

@@ -166,4 +166,41 @@ class BooheeKeepAliveTest {
         assertSame(current, OppoAfuRuntime.background); assertTrue(current.active)
         assertEquals(0, driver.starts); assertTrue(states.isEmpty())
     }
+
+    @Test fun runtimePrunesStaleMeasureTicketAndDelegatesHandoffViaDriverInterface() {
+        val account = OppoAccount.key(loader)
+        val staleTicket = OppoAfuRuntime.Ticket(account, mac, XiaomiModels.MS3001)
+        OppoAfuRuntime.measure = staleTicket
+        assertFalse(OppoAfuRuntime.hasActiveForegroundFlow())
+        assertFalse(staleTicket.active)
+        assertNull(OppoAfuRuntime.measure)
+
+        val defaultDriver = Driver(XiaomiModels.S400)
+        assertFalse(defaultDriver.prepareHandoffToMeasure(mac))
+        assertFalse(defaultDriver.hasPendingHandoff(mac))
+    }
+
+    @Test fun multiScaleKeepAliveTracksMultipleBackgroundTicketsAndStopsAllTogether() {
+        val account = OppoAccount.key(loader)
+        val mac1 = "AA:BB:CC:DD:EE:01"
+        val mac2 = "AA:BB:CC:DD:EE:02"
+        val d1 = HistoryDriver(XiaomiModels.MS3001)
+        val d2 = HistoryDriver(XiaomiModels.S800)
+
+        BooheeKeepAliveHook.startHistory(loader, context, manager, account, mac1, d1, onState, stopExisting = true)
+        BooheeKeepAliveHook.startHistory(loader, context, manager, account, mac2, d2, onState, stopExisting = false)
+
+        assertEquals(1, d1.starts)
+        assertEquals(1, d2.starts)
+        assertEquals(1, manager.stops)
+        assertNotNull(OppoAfuRuntime.backgroundTicket(mac1))
+        assertNotNull(OppoAfuRuntime.backgroundTicket(mac2))
+        assertEquals(2, OppoAfuRuntime.allBackgroundTickets().size)
+
+        OppoAfuRuntime.stopBackground()
+        assertTrue(OppoAfuRuntime.allBackgroundTickets().isEmpty())
+        assertNull(OppoAfuRuntime.background)
+        assertFalse(d1.connected)
+        assertFalse(d2.connected)
+    }
 }

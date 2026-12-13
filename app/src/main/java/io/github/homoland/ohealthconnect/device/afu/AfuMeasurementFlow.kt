@@ -16,11 +16,12 @@ internal class AfuMeasurementFlow(
 ) {
     var state = AfuSessionState.HANDSHAKE
         private set
-    private var pendingStored: AfuProtocol.StoredRecord? = null
+    private val pendingStored = mutableListOf<AfuProtocol.StoredRecord>()
     private var pendingLive: AfuProtocol.LiveWeight? = null
     private var weighStarted = 0L
     private var lastFrameAt = 0L
     private var lastWeight = 0
+    private var lastImpedanceOhm: Int? = null
     private var locked = false
     private var retryHistory = false
     private var commitAt = 0L
@@ -33,7 +34,11 @@ internal class AfuMeasurementFlow(
         state = AfuSessionState.IDLE_HISTORY
         lastFrameAt = now
         send(historyDump(epoch), "history-dump")
-        pendingStored?.let { pendingStored = null; stored(it, now, epoch) }
+        if (pendingStored.isNotEmpty()) {
+            val queued = pendingStored.toList()
+            pendingStored.clear()
+            queued.forEach { stored(it, now, epoch) }
+        }
         pendingLive?.let { pendingLive = null; live(it, now, epoch) }
     }
 
@@ -47,8 +52,15 @@ internal class AfuMeasurementFlow(
                     if (pendingLive?.locked != true) pendingLive = frame
                 } else live(frame, now, epoch)
             }
-            is AfuProtocol.StoredRecord -> if (state == AfuSessionState.HANDSHAKE) pendingStored = frame else stored(frame, now, epoch)
+            is AfuProtocol.StoredRecord -> if (state == AfuSessionState.HANDSHAKE) {
+                if (pendingStored.size < MAX_HISTORY_KEYS) pendingStored += frame
+            } else {
+                stored(frame, now, epoch)
+            }
             is AfuProtocol.Impedance -> {
+                if (frame.valid && frame.resistanceOhm > 0) {
+                    lastImpedanceOhm = frame.resistanceOhm
+                }
                 send(AfuProtocol.buildAck(AfuProtocol.WIRE_IMPEDANCE), "ack-impedance")
                 if (state == AfuSessionState.COMMIT) {
                     send(profile(AfuProtocol.ProfileVariant.FINAL, epoch), "profile-final")
@@ -72,7 +84,7 @@ internal class AfuMeasurementFlow(
             }
             AfuSessionState.COMMIT -> if (now - commitAt >= COMMIT_MS) {
                 state = AfuSessionState.FINISHED
-                try { onFinal(MeasurementRecord(epoch, lastWeight / 1000.0, null)) }
+                try { onFinal(MeasurementRecord(epoch, lastWeight / 1000.0, lastImpedanceOhm)) }
                 finally { onFinished() }
             }
             AfuSessionState.DRAIN_HISTORY -> if (now - lastFrameAt >= IDLE_MS || now - drainAt >= COMMIT_MS) finish()
@@ -81,11 +93,12 @@ internal class AfuMeasurementFlow(
         }
     }
 
-    fun cancel() { state = AfuSessionState.FINISHED; pendingLive = null; pendingStored = null }
+    fun cancel() { state = AfuSessionState.FINISHED; pendingLive = null; pendingStored.clear(); lastImpedanceOhm = null }
 
     private fun live(frame: AfuProtocol.LiveWeight, now: Long, epoch: Long) {
         if (historyOnly || state == AfuSessionState.DRAIN_HISTORY || state == AfuSessionState.FINISHED) return
         if (weighStarted == 0L) {
+            lastImpedanceOhm = null
             weighStarted = epoch
             state = AfuSessionState.LIVE
             send(profile(AfuProtocol.ProfileVariant.INITIAL, epoch), "profile-initial")
@@ -108,8 +121,10 @@ internal class AfuMeasurementFlow(
         }
         if (frame.weightGrams <= 0) return
         val key = frame.timestampEpochSeconds to frame.weightGrams
-        val record = MeasurementRecord(frame.timestampEpochSeconds, frame.weightGrams / 1000.0, frame.resistanceOhm.takeIf { it > 0 })
-        if (state == AfuSessionState.COMMIT && isFresh(frame, epoch)) {
+        val isFreshCommit = state == AfuSessionState.COMMIT && isFresh(frame, epoch)
+        val impedance = frame.resistanceOhm.takeIf { it > 0 } ?: if (isFreshCommit) lastImpedanceOhm else null
+        val record = MeasurementRecord(frame.timestampEpochSeconds, frame.weightGrams / 1000.0, impedance)
+        if (isFreshCommit) {
             freshRecord = key
             state = AfuSessionState.DRAIN_HISTORY
             drainAt = now

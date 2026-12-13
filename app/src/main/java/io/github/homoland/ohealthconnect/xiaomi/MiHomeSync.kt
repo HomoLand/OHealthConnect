@@ -8,6 +8,7 @@ import io.github.homoland.ohealthconnect.device.xiaomi.AuthSource
 import io.github.homoland.ohealthconnect.device.xiaomi.XiaomiModels
 import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Future
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
@@ -30,9 +31,10 @@ internal object MiHomeSync {
         @Volatile var chipseaLibPath: String? = null
         @Volatile var beaconKey: ByteArray? = null
         @Volatile var busy = false
+        @Volatile var workerFuture: Future<*>? = null
     }
 
-    private val executor = ThreadPoolExecutor(1, 1, 30, TimeUnit.SECONDS, ArrayBlockingQueue(1)).apply {
+    private val executor = ThreadPoolExecutor(1, 1, 30, TimeUnit.SECONDS, ArrayBlockingQueue(4)).apply {
         allowCoreThreadTimeOut(true)
     }
 
@@ -41,9 +43,13 @@ internal object MiHomeSync {
 
     @Synchronized
     fun begin(account: String, model: String, id: String = UUID.randomUUID().toString()): Request {
-        current?.let {
-            it.active = false
-            clearSecrets(it)
+        current?.let { prev ->
+            synchronized(prev) {
+                prev.active = false
+                prev.workerFuture?.cancel(true)
+                prev.workerFuture = null
+                clearSecretsLocked(prev)
+            }
         }
         return Request(id, account, model).also { current = it }
     }
@@ -51,11 +57,15 @@ internal object MiHomeSync {
     fun find(id: String): Request? = current?.takeIf { it.id == id && it.active }
 
     fun cancel(id: String) {
-        find(id)?.let {
-            it.active = false
-            it.state = "CANCELLED"
-            it.message = "已取消读取"
-            clearSecrets(it)
+        find(id)?.let { req ->
+            synchronized(req) {
+                req.active = false
+                req.state = "CANCELLED"
+                req.message = "已取消读取"
+                req.workerFuture?.cancel(true)
+                req.workerFuture = null
+                clearSecretsLocked(req)
+            }
         }
     }
 
@@ -63,7 +73,11 @@ internal object MiHomeSync {
         current?.takeIf { it.id == id }?.let(::clearSecrets)
     }
 
-    private fun clearSecrets(request: Request) {
+    private fun clearSecrets(request: Request) = synchronized(request) {
+        clearSecretsLocked(request)
+    }
+
+    private fun clearSecretsLocked(request: Request) {
         request.ecoCredential?.wipe()
         request.ecoCredential = null
         request.chipseaLibPath = null
@@ -71,7 +85,7 @@ internal object MiHomeSync {
         request.beaconKey = null
     }
 
-    fun setSourcePreference(request: Request, preference: SourcePreference) {
+    fun setSourcePreference(request: Request, preference: SourcePreference) = synchronized(request) {
         if (request.busy || !request.active) return
         request.sourcePreference = preference
         if (request.state == "LISTED" || request.state == "ERROR") {
@@ -127,15 +141,18 @@ internal object MiHomeSync {
                         }
                         succeededSources++
                         if (list.isNotEmpty() || !isAuto) {
-                            request.activeSource = AuthSource.MI_FITNESS
-                            request.identity = MI_FITNESS_IDENTITY
-                            request.devices = list
-                            request.discovered = list.map { DiscoveredDevice(it, AuthSource.MI_FITNESS) }
-                            request.state = "LISTED"
-                            request.message = if (list.isEmpty()) {
-                                "小米运动健康未找到该型号体脂秤，请先绑定并至少连接一次"
-                            } else {
-                                "已从小米运动健康发现 ${list.size} 台设备，请选择"
+                            synchronized(request) {
+                                if (!request.active) return@work
+                                request.activeSource = AuthSource.MI_FITNESS
+                                request.identity = MI_FITNESS_IDENTITY
+                                request.devices = list
+                                request.discovered = list.map { DiscoveredDevice(it, AuthSource.MI_FITNESS) }
+                                request.state = "LISTED"
+                                request.message = if (list.isEmpty()) {
+                                    "小米运动健康未找到该型号体脂秤，请先绑定并至少连接一次"
+                                } else {
+                                    "已从小米运动健康发现 ${list.size} 台设备，请选择"
+                                }
                             }
                             return@work
                         }
@@ -149,15 +166,18 @@ internal object MiHomeSync {
                             .filter { it.model == request.model }
                         succeededSources++
                         if (list.isNotEmpty() || !isAuto) {
-                            request.activeSource = AuthSource.MI_HOME
-                            request.identity = session.identity
-                            request.devices = list
-                            request.discovered = list.map { DiscoveredDevice(it, AuthSource.MI_HOME) }
-                            request.state = "LISTED"
-                            request.message = if (list.isEmpty()) {
-                                "米家当前地区未找到该型号体脂秤，请确认已在米家绑定"
-                            } else {
-                                "已从米家发现 ${list.size} 台设备，请选择"
+                            synchronized(request) {
+                                if (!request.active) return@work
+                                request.activeSource = AuthSource.MI_HOME
+                                request.identity = session.identity
+                                request.devices = list
+                                request.discovered = list.map { DiscoveredDevice(it, AuthSource.MI_HOME) }
+                                request.state = "LISTED"
+                                request.message = if (list.isEmpty()) {
+                                    "米家当前地区未找到该型号体脂秤，请确认已在米家绑定"
+                                } else {
+                                    "已从米家发现 ${list.size} 台设备，请选择"
+                                }
                             }
                             return@work
                         }
@@ -173,29 +193,37 @@ internal object MiHomeSync {
         }
 
         if (succeededSources > 0) {
-            request.activeSource = null
-            request.devices = emptyList()
-            request.discovered = emptyList()
-            request.state = "LISTED"
-            request.message = "在小米运动健康和米家中均未找到该型号体脂秤，请先在对应 App 中完成绑定"
+            synchronized(request) {
+                if (!request.active) return@work
+                request.activeSource = null
+                request.devices = emptyList()
+                request.discovered = emptyList()
+                request.state = "LISTED"
+                request.message = "在小米运动健康和米家中均未找到该型号体脂秤，请先在对应 App 中完成绑定"
+            }
         } else {
             throw firstFailure ?: MiHomeFailure("UNAVAILABLE", "未能从小米运动健康或米家读取设备")
         }
     }
 
     fun select(context: Context, request: Request, device: MiCloudDevice, done: () -> Unit) {
-        val discovered = request.discovered.firstOrNull { it.device == device }
-            ?: DiscoveredDevice(
-                device,
-                request.activeSource
-                    ?: if (request.identity == MI_FITNESS_IDENTITY) AuthSource.MI_FITNESS else AuthSource.MI_HOME,
-            )
+        val discovered = synchronized(request) {
+            request.discovered.firstOrNull { it.device == device }
+                ?: DiscoveredDevice(
+                    device,
+                    request.activeSource
+                        ?: if (request.identity == MI_FITNESS_IDENTITY) AuthSource.MI_FITNESS else AuthSource.MI_HOME,
+                )
+        }
         select(context, request, discovered, done)
     }
 
     fun select(context: Context, request: Request, item: DiscoveredDevice, done: () -> Unit) = work(request, done) {
         val device = item.device
-        check(item in request.discovered || device in request.devices)
+        val expectedIdentity = synchronized(request) {
+            check(item in request.discovered || device in request.devices)
+            request.identity
+        }
         val spec = XiaomiModels.spec(request.model)
             ?: throw MiHomeFailure("UNSUPPORTED_MODEL", "不支持的体脂秤型号")
 
@@ -206,16 +234,19 @@ internal object MiHomeSync {
                     device.mac,
                     spec.ecoCloudModel!!,
                 )
-                if (!request.active) {
-                    verified.wipe()
-                    throw MiHomeFailure("CANCELLED", "已取消读取")
+                val chipseaPath = MiFitnessRootReader.chipseaLibraryPath(context)
+                synchronized(request) {
+                    if (!request.active) {
+                        verified.wipe()
+                        throw MiHomeFailure("CANCELLED", "已取消读取")
+                    }
+                    clearSecretsLocked(request)
+                    request.ecoCredential = verified
+                    request.chipseaLibPath = chipseaPath
+                    request.selected = device
+                    request.state = "READY"
+                    request.message = "已获取并缓存本地蓝牙凭证，返回 OPPO 健康完成绑定"
                 }
-                clearSecrets(request)
-                request.ecoCredential = verified
-                request.chipseaLibPath = MiFitnessRootReader.chipseaLibraryPath(context)
-                request.selected = device
-                request.state = "READY"
-                request.message = "已获取并缓存本地蓝牙凭证，返回 OPPO 健康完成绑定"
                 return@work
             }
 
@@ -226,15 +257,21 @@ internal object MiHomeSync {
                     request.account,
                     MiCredential(device, beacon.beaconKey, MI_FITNESS_IDENTITY),
                 )
-                if (!request.active) {
-                    MiCredentialStore(context).remove(request.account, device.mac)
-                    return@work
+                var abortedAfterPut = false
+                synchronized(request) {
+                    if (!request.active) {
+                        abortedAfterPut = true
+                    } else {
+                        clearSecretsLocked(request)
+                        request.beaconKey = beacon.beaconKey.copyOf()
+                        request.selected = device
+                        request.state = "READY"
+                        request.message = "已从小米运动健康缓存本地密钥，返回 OPPO 健康后请站上体脂秤完成验证"
+                    }
                 }
-                clearSecrets(request)
-                request.beaconKey = beacon.beaconKey.copyOf()
-                request.selected = device
-                request.state = "READY"
-                request.message = "已从小米运动健康缓存本地密钥，返回 OPPO 健康后请站上体脂秤完成验证"
+                if (abortedAfterPut) {
+                    MiCredentialStore(context).remove(request.account, device.mac)
+                }
                 return@work
             } finally {
                 beacon.wipe()
@@ -243,7 +280,7 @@ internal object MiHomeSync {
 
         val session = MiHomeRootReader.read(context)
         MiCredentialStore(context).invalidateIdentity(session.identity)
-        if (request.identity != session.identity) {
+        if (expectedIdentity != session.identity) {
             throw MiHomeFailure("ACCOUNT_CHANGED", "米家账号或地区发生变化，请重新读取")
         }
         val client = MiCloudClient(session, cancelled = { !request.active })
@@ -260,84 +297,114 @@ internal object MiHomeSync {
             }
         }
         try {
+            if (!request.active) throw MiHomeFailure("CANCELLED", "已取消读取")
             MiCredentialStore(context).put(request.account, MiCredential(actual, key, session.identity))
-            if (!request.active) {
+            var abortedAfterPut = false
+            synchronized(request) {
+                if (!request.active) {
+                    abortedAfterPut = true
+                } else {
+                    clearSecretsLocked(request)
+                    if (key.size == 16 && XiaomiModels.requiresBeaconKey(actual.model)) {
+                        request.beaconKey = key.copyOf()
+                    }
+                    request.selected = actual
+                    request.state = "READY"
+                    request.message = when {
+                        actual.model == XiaomiModels.MS3001 -> "已从米家获取设备信息（云端同步模式），返回 OPPO 健康完成绑定"
+                        XiaomiModels.requiresBeaconKey(actual.model) -> "凭证已读取，返回 OPPO 健康后请站上体脂秤完成验证"
+                        else -> "凭证已读取，返回 OPPO 健康即可完成绑定"
+                    }
+                }
+            }
+            if (abortedAfterPut) {
                 MiCredentialStore(context).remove(request.account, actual.mac)
-                return@work
-            }
-            clearSecrets(request)
-            if (key.size == 16 && XiaomiModels.requiresBeaconKey(actual.model)) {
-                request.beaconKey = key.copyOf()
-            }
-            request.selected = actual
-            request.state = "READY"
-            request.message = when {
-                actual.model == XiaomiModels.MS3001 -> "已从米家获取设备信息（云端同步模式），返回 OPPO 健康完成绑定"
-                XiaomiModels.requiresBeaconKey(actual.model) -> "凭证已读取，返回 OPPO 健康后请站上体脂秤完成验证"
-                else -> "凭证已读取，返回 OPPO 健康即可完成绑定"
             }
         } finally {
             key.fill(0)
         }
     }
 
-    @Synchronized
     private fun work(request: Request, done: () -> Unit, block: () -> Unit) {
-        if (request.busy || !request.active) return
-        request.busy = true
-        request.state = "RUNNING"
-        request.message = when (request.sourcePreference) {
-            SourcePreference.MI_FITNESS -> "正在读取小米运动健康本地数据库…"
-            SourcePreference.MI_HOME -> "正在读取米家设备列表…"
-            SourcePreference.AUTO -> "正在自动检测小米运动健康 / 米家设备…"
+        synchronized(request) {
+            if (request.busy || !request.active) return
+            request.busy = true
+            request.state = "RUNNING"
+            request.message = when (request.sourcePreference) {
+                SourcePreference.MI_FITNESS -> "正在读取小米运动健康本地数据库…"
+                SourcePreference.MI_HOME -> "正在读取米家设备列表…"
+                SourcePreference.AUTO -> "正在自动检测小米运动健康 / 米家设备…"
+            }
         }
         try {
-            executor.execute {
+            val future = executor.submit {
                 try {
                     if (request.active) block()
                 } catch (error: MiHomeFailure) {
                     Log.e(BridgeConstants.LOG_TAG, "MiHomeSync failure: code=${error.code}")
-                    if (request.active) {
-                        request.state = "ERROR"
-                        request.message = "${error.message ?: "读取失败"} [${error.code}]"
+                    synchronized(request) {
+                        if (request.active) {
+                            request.state = "ERROR"
+                            request.message = "${error.message ?: "读取失败"} [${error.code}]"
+                        }
                     }
                 } catch (error: Exception) {
                     Log.e(BridgeConstants.LOG_TAG, "MiHomeSync unexpected error: ${error.javaClass.simpleName}")
-                    if (request.active) {
-                        request.state = "ERROR"
-                        request.message = "读取失败，请检查 root 授权、网络和客户端登录后重试"
+                    synchronized(request) {
+                        if (request.active) {
+                            request.state = "ERROR"
+                            request.message = "读取失败，请检查 root 授权、网络和客户端登录后重试"
+                        }
                     }
                 } finally {
-                    request.busy = false
+                    Thread.interrupted()
+                    synchronized(request) {
+                        request.busy = false
+                        request.workerFuture = null
+                    }
                     done()
                 }
             }
+            synchronized(request) {
+                if (!request.active) {
+                    future.cancel(true)
+                    request.workerFuture = null
+                } else {
+                    request.workerFuture = future
+                }
+            }
         } catch (_: java.util.concurrent.RejectedExecutionException) {
-            request.busy = false
-            request.state = "ERROR"
-            request.message = "上一项读取尚未结束，请稍后重试"
+            synchronized(request) {
+                request.busy = false
+                if (request.active) {
+                    request.state = "ERROR"
+                    request.message = "上一项读取尚未结束，请稍后重试"
+                }
+            }
             done()
         }
     }
 
-    fun status(request: Request) = Bundle().apply {
-        putString("state", request.state)
-        putString("message", request.message)
-        request.selected?.let {
-            putString("mac", it.mac)
-            putString("name", it.name)
-            putString("model", it.model)
-        }
-        if (request.state == "READY") {
-            request.ecoCredential?.let { eco ->
-                putByteArray("ecoToken", eco.token.copyOf())
-                eco.fallbackToken?.let { putByteArray("ecoFallbackToken", it.copyOf()) }
-                putString("ecoUserId", eco.userId)
-                putBoolean("ecoIsOwner", eco.isOwner)
-                putString("ecoDid", eco.did)
+    fun status(request: Request): Bundle = synchronized(request) {
+        Bundle().apply {
+            putString("state", request.state)
+            putString("message", request.message)
+            request.selected?.let {
+                putString("mac", it.mac)
+                putString("name", it.name)
+                putString("model", it.model)
             }
-            request.chipseaLibPath?.let { putString("ecoChipseaLibPath", it) }
-            request.beaconKey?.let { putByteArray("beaconKey", it.copyOf()) }
+            if (request.state == "READY") {
+                request.ecoCredential?.let { eco ->
+                    putByteArray("ecoToken", eco.token.copyOf())
+                    eco.fallbackToken?.let { putByteArray("ecoFallbackToken", it.copyOf()) }
+                    putString("ecoUserId", eco.userId)
+                    putBoolean("ecoIsOwner", eco.isOwner)
+                    putString("ecoDid", eco.did)
+                }
+                request.chipseaLibPath?.let { putString("ecoChipseaLibPath", it) }
+                request.beaconKey?.let { putByteArray("beaconKey", it.copyOf()) }
+            }
         }
     }
 

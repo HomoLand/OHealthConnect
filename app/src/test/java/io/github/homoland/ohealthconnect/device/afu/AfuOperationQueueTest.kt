@@ -80,4 +80,39 @@ class AfuOperationQueueTest {
         assertEquals(2, started)
         assertEquals(1, done)
     }
+
+    @Test fun busyStartRetriesInsideTimeoutAndSucceedsOnceCleared() {
+        val clock = Clock(); val errors = mutableListOf<Exception>(); var attempts = 0; var done = 0
+        val queue = AfuOperationQueue(clock::schedule, errors::add)
+        queue.enqueueResult(
+            key = "busy-op",
+            description = "write",
+            start = {
+                attempts++
+                if (attempts < 4) AfuOperationQueue.StartStatus.BUSY else AfuOperationQueue.StartStatus.STARTED
+            },
+            done = { done++ },
+        )
+        assertEquals(1, attempts)
+        clock.advance(AfuOperationQueue.RETRY_BUSY_MS)
+        assertEquals(2, attempts)
+        clock.advance(AfuOperationQueue.RETRY_BUSY_MS)
+        assertEquals(3, attempts)
+        clock.advance(AfuOperationQueue.RETRY_BUSY_MS)
+        assertEquals(4, attempts)
+        queue.complete("busy-op", true)
+        assertEquals(1, done)
+        assertTrue(errors.isEmpty())
+    }
+
+    @Test fun resetCancelsPendingBusyRetryTimer() {
+        val clock = Clock(); val errors = mutableListOf<Exception>(); var attempts = 0
+        val queue = AfuOperationQueue(clock::schedule, errors::add)
+        queue.enqueueResult("busy-op", "write", { attempts++; AfuOperationQueue.StartStatus.BUSY })
+        assertEquals(1, attempts)
+        queue.reset()
+        clock.advance(5000)
+        assertEquals(1, attempts)
+        assertTrue(errors.isEmpty())
+    }
 }

@@ -23,7 +23,12 @@ class MiCredentialStoreTest {
                 }
             } as SharedPreferences.Editor
             return Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences::class.java)) { _, method, args ->
-                when (method.name) { "edit" -> editor; "getString" -> values[args!![0]] ?: args[1]; else -> null }
+                when (method.name) {
+                    "edit" -> editor
+                    "getString" -> values[args!![0]] ?: args[1]
+                    "getAll" -> HashMap(values)
+                    else -> null
+                }
             } as SharedPreferences
         }
     }
@@ -51,5 +56,18 @@ class MiCredentialStoreTest {
         assertNull(store().get("oppo-A", device.mac, "mi-A-cn"))
         store().put("oppo-A", MiCredential(device, key, "mi-A-cn"))
         assertNull(store().get("oppo-A", device.mac, "mi-B-cn"))
+    }
+
+    @Test fun miFitnessCredentialsSurviveMiHomeClearMismatchAndNormalizeMac() {
+        store().put("oppo-A", MiCredential(device, key, MiCredentialStore.IDENTITY_MI_FITNESS))
+        // Querying with a Mi Home identity returns null without deleting Mi Fitness entry
+        assertNull(store().get("oppo-A", device.mac, "mi-A-cn"))
+        store().invalidateIdentity("mi-A-cn")
+        store().clearMiHome()
+
+        val retrieved = store().get("oppo-A", "aa-bb-cc-dd-ee-ff", MiCredentialStore.IDENTITY_MI_FITNESS)
+        assertNotNull(retrieved)
+        assertEquals("AA:BB:CC:DD:EE:FF", retrieved!!.device.mac)
+        assertEquals(MiCredentialStore.IDENTITY_MI_FITNESS, retrieved.identity)
     }
 }

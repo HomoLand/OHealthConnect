@@ -1,6 +1,7 @@
 package io.github.homoland.ohealthconnect.healthconnect
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -82,5 +83,14 @@ class ScaleBodyCompositionExtractorTest {
         assertNull(ScaleBodyCompositionExtractor.parseHeartRateBpm("999"))
         assertTrue(ScaleBodyCompositionExtractor.isNearEqual(83.68, ScaleBodyCompositionExtractor.kcalPerDayToWatts(1728.0), 1e-6))
         assertTrue(ScaleBodyCompositionExtractor.isNearEqual(80.7672, ScaleBodyCompositionExtractor.kcalPerDayToWatts(1667.85), 1e-4))
+    }
+
+    @Test
+    fun hasCompanionMetrics_reflectsOptionalDetailFields() {
+        val weightOnly = ScaleBodyCompositionExtractor.extract(1_765_000_000_000L, "68.5", null, null, null, "XIAOMI-S200", 0)!!
+        assertFalse(weightOnly.hasCompanionMetrics)
+
+        val withBone = weightOnly.copy(boneMassKg = 2.8)
+        assertTrue(withBone.hasCompanionMetrics)
     }
 }

@@ -1,29 +1,45 @@
 package io.github.homoland.ohealthconnect.healthconnect
 
 import android.content.Context
+import android.content.SharedPreferences
 
 internal object HealthConnectCompanionStore {
     private const val PREFS = "ohealthconnect_hc_companion"
     private const val KEY_PAYLOAD = "pending_payload_v1"
+    private const val KEY_PENDING_COUNT = "pending_count_v1"
     private const val KEY_LAST_SYNC_MS = "last_sync_ms"
     private const val KEY_LAST_INSERTED = "last_inserted_count"
+    private const val KEY_BG_IPC_BLOCKED_MS = "bg_ipc_blocked_ms"
+    private const val KEY_EXCLUDE_FROM_RECENTS = "exclude_from_recents"
 
     fun load(context: Context): CompanionSyncPayload {
-        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_PAYLOAD, null)
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_PAYLOAD, null)
             ?.takeIf { it.isNotBlank() }
             ?: return CompanionSyncPayload()
-        return HealthConnectPayloadCodec.decode(raw)
+        val decoded = HealthConnectPayloadCodec.decodeOrNull(raw)
+        if (decoded == null) {
+            prefs.edit().remove(KEY_PAYLOAD).putInt(KEY_PENDING_COUNT, 0).commit()
+            return CompanionSyncPayload()
+        }
+        return decoded
     }
 
     fun save(context: Context, payload: CompanionSyncPayload) {
-        val editor = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         if (payload.isEmpty) {
+            prefs.edit().putInt(KEY_PENDING_COUNT, 0).remove(KEY_PAYLOAD).commit()
+            return
+        }
+        val (bounded, encoded) = HealthConnectPayloadCodec.encodeBounded(payload)
+        val count = bounded.scaleSamples.size + bounded.wristTempSessions.size
+        val editor = prefs.edit().putInt(KEY_PENDING_COUNT, count)
+        if (bounded.isEmpty) {
             editor.remove(KEY_PAYLOAD)
         } else {
-            editor.putString(KEY_PAYLOAD, HealthConnectPayloadCodec.encode(payload))
+            editor.putString(KEY_PAYLOAD, encoded)
         }
-        editor.apply()
+        editor.commit()
     }
 
     fun merge(existing: CompanionSyncPayload, incoming: CompanionSyncPayload): CompanionSyncPayload {
@@ -56,12 +72,25 @@ internal object HealthConnectCompanionStore {
             .take(HealthConnectPayloadCodec.MAX_TEMP_SESSIONS)
             .sortedBy { it.startTimeMs }
 
-        return CompanionSyncPayload(scaleSamples = mergedScales, wristTempSessions = mergedTemps)
+        val mergedSuperseded = (existing.supersededSkinTempClientIds + incoming.supersededSkinTempClientIds)
+            .distinct()
+            .takeLast(HealthConnectPayloadCodec.MAX_SUPERSEDED_TEMP_IDS)
+
+        return CompanionSyncPayload(
+            scaleSamples = mergedScales,
+            wristTempSessions = mergedTemps,
+            supersededSkinTempClientIds = mergedSuperseded,
+        )
     }
 
     fun pendingCount(context: Context): Int {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val cached = prefs.getInt(KEY_PENDING_COUNT, -1)
+        if (cached >= 0) return cached
         val pending = load(context)
-        return pending.scaleSamples.size + pending.wristTempSessions.size
+        val computed = pending.scaleSamples.size + pending.wristTempSessions.size
+        prefs.edit().putInt(KEY_PENDING_COUNT, computed).commit()
+        return computed
     }
 
     fun recordSuccess(context: Context, insertedCount: Int, timestampMs: Long) {
@@ -69,7 +98,7 @@ internal object HealthConnectCompanionStore {
             .edit()
             .putLong(KEY_LAST_SYNC_MS, timestampMs)
             .putInt(KEY_LAST_INSERTED, insertedCount)
-            .apply()
+            .commit()
     }
 
     fun lastSyncTimeMs(context: Context): Long =
@@ -77,4 +106,42 @@ internal object HealthConnectCompanionStore {
 
     fun lastInsertedCount(context: Context): Int =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(KEY_LAST_INSERTED, 0)
+
+    fun lastBackgroundIpcBlockedMs(context: Context): Long =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong(KEY_BG_IPC_BLOCKED_MS, 0L)
+
+    fun recordBackgroundIpcBlocked(context: Context, timestampMs: Long) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_BG_IPC_BLOCKED_MS, timestampMs)
+            .commit()
+    }
+
+    fun clearBackgroundIpcBlocked(context: Context) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_BG_IPC_BLOCKED_MS)
+            .commit()
+    }
+
+    fun isExcludeFromRecents(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_EXCLUDE_FROM_RECENTS, false)
+
+    fun setExcludeFromRecents(context: Context, exclude: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_EXCLUDE_FROM_RECENTS, exclude)
+            .commit()
+    }
+
+    fun isStatusPrefKey(key: String?): Boolean =
+        key == KEY_BG_IPC_BLOCKED_MS || key == KEY_LAST_SYNC_MS || key == KEY_PENDING_COUNT
+
+    fun registerPrefsListener(context: Context, listener: SharedPreferences.OnSharedPreferenceChangeListener) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).registerOnSharedPreferenceChangeListener(listener)
+    }
+
+    fun unregisterPrefsListener(context: Context, listener: SharedPreferences.OnSharedPreferenceChangeListener) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(listener)
+    }
 }

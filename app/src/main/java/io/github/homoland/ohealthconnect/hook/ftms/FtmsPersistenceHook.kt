@@ -15,48 +15,58 @@ object FtmsPersistenceHook {
         XposedApi.hookAfter(managerClass, "b") { chain, res ->
             val sport = res ?: return@hookAfter res
             val runSession = chain.args.firstOrNull() ?: return@hookAfter res
-            val deviceUniqueId = OppoReflect.readFieldString(runSession, "c")
-            val summary = FtmsSessionRuntime.findSnapshot(deviceUniqueId) ?: return@hookAfter res
+            runCatching {
+                val deviceUniqueId = OppoReflect.readFieldString(runSession, "c")
+                val summary = FtmsSessionRuntime.findSnapshot(deviceUniqueId) ?: return@runCatching
 
-            if (summary.machineType != FtmsMachineType.TREADMILL) {
-                OppoReflect.call(sport, "setSportMode", summary.machineType.oppoSportMode)
+                if (summary.machineType != FtmsMachineType.TREADMILL) {
+                    OppoReflect.call(sport, "setSportMode", summary.machineType.oppoSportMode)
+                }
+
+                val oldData = OppoReflect.read(sport, "getData", "data") as? String
+                val newData = FtmsSportPayloadBuilder.enrichOneTimeSportDataJson(oldData, summary)
+                if (newData != null && newData != oldData) {
+                    OppoReflect.call(sport, "setData", newData)
+                }
+
+                val oldMeta = OppoReflect.read(sport, "getMetaData", "metaData") as? String
+                val newMeta = FtmsSportPayloadBuilder.enrichTrackMetaDataJson(oldMeta, summary)
+                if (newMeta != null && newMeta != oldMeta) {
+                    OppoReflect.call(sport, "setMetaData", newMeta)
+                }
+
+                BridgeLog.i(
+                    "ftms persisted OneTimeSport mode=${summary.machineType.oppoSportMode} " +
+                        "hrPts=${summary.heartRateSeries.size} slopePts=${summary.slopePct10Series.size} " +
+                        "climbM=${summary.totalClimbMeters}",
+                )
+            }.onFailure { err ->
+                BridgeLog.e("ftms persistence enrich failed", err)
             }
-
-            val oldData = OppoReflect.read(sport, "getData", "data") as? String
-            val newData = FtmsSportPayloadBuilder.enrichOneTimeSportDataJson(oldData, summary)
-            if (newData != null && newData != oldData) {
-                OppoReflect.call(sport, "setData", newData)
-            }
-
-            val oldMeta = OppoReflect.read(sport, "getMetaData", "metaData") as? String
-            val newMeta = FtmsSportPayloadBuilder.enrichTrackMetaDataJson(oldMeta, summary)
-            if (newMeta != null && newMeta != oldMeta) {
-                OppoReflect.call(sport, "setMetaData", newMeta)
-            }
-
-            BridgeLog.i(
-                "ftms persisted OneTimeSport mode=${summary.machineType.oppoSportMode} " +
-                    "hrPts=${summary.heartRateSeries.size} slopePts=${summary.slopePct10Series.size} " +
-                    "climbM=${summary.totalClimbMeters}",
-            )
             sport
         }
 
         XposedApi.hookAfter(managerClass, "a") { chain, res ->
             val detail = res ?: return@hookAfter res
             val runSession = chain.args.getOrNull(0) ?: return@hookAfter res
-            val deviceUniqueId = OppoReflect.readFieldString(runSession, "c")
-            val summary = FtmsSessionRuntime.findSnapshot(deviceUniqueId) ?: return@hookAfter res
+            runCatching {
+                val deviceUniqueId = OppoReflect.readFieldString(runSession, "c")
+                val summary = FtmsSessionRuntime.findSnapshot(deviceUniqueId) ?: return@runCatching
 
-            if (summary.machineType != FtmsMachineType.TREADMILL) {
-                OppoReflect.call(detail, "setSportMode", summary.machineType.oppoSportMode)
-            }
-            val startTs = (OppoReflect.read(detail, "getStartTimestamp", "startTimestamp") as? Number)?.toLong()
-            if (startTs != null) {
-                val climb = summary.minuteClimbMeters(startTs)
-                if (climb > 0) {
-                    OppoReflect.call(detail, "setAltitudeOffset", climb)
+                if (summary.machineType != FtmsMachineType.TREADMILL) {
+                    OppoReflect.call(detail, "setSportMode", summary.machineType.oppoSportMode)
                 }
+                val startTs = (OppoReflect.read(detail, "getStartTimestamp", "startTimestamp") as? Number)?.toLong()
+                val endTs = (OppoReflect.read(detail, "getEndTimestamp", "endTimestamp") as? Number)?.toLong()
+                    ?.takeIf { startTs != null && it > startTs }
+                if (startTs != null) {
+                    val climb = summary.climbMetersInWindow(startTs, endTs ?: (startTs + 60_000L))
+                    if (climb > 0) {
+                        OppoReflect.call(detail, "setAltitudeOffset", climb)
+                    }
+                }
+            }.onFailure { err ->
+                BridgeLog.e("ftms persistence detail enrich failed", err)
             }
             detail
         }

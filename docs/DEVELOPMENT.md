@@ -1,6 +1,6 @@
 # 技术与开发说明
 
-基于 Kotlin 与 **libxposed API 102** 实现的 OPPO 健康设备桥接与 Health Connect 数据扩展模块（`OHealth Connect`，包名 `io.github.homoland.ohealthconnect`），当前适配基线为 **OPPO 健康 (`com.heytap.health`) `6.11.11_ef2b993_261127`**。
+基于 Kotlin 与 **libxposed API 102** 实现的 OPPO 健康设备桥接与 Health Connect 数据扩展模块（`OHealth Connect`，包名 `io.github.homoland.ohealthconnect`），当前适配基线为 **OPPO 健康**（`com.heytap.health` `6.11.11_ef2b993_261127`）。
 
 ## 模块结构
 
@@ -13,6 +13,7 @@ OPPO Health (6.11.11)
   |       |-- ScaleDisplayHook         对齐设备名称、来源标签与高清产品图加载缓存
   |       |-- ScaleFaqHook             调整体脂秤常见问题并注入已绑定设备使用提示
   |       |-- HealthConnectHook        增强 OPPO 健康 HC 写入，并触发伴侣通道同步
+  |       |-- OHealthConnectEntryHook  在「我的」页 Health Connect 上方注入 OHealth Connect 入口
   |       |-- BooheeSearchHook         搜索页接管与蓝牙搜索流程调度
   |       |-- BooheeBindHook           本地绑定校验、账号级绑定表与凭证缓存写入
   |       |-- BooheeMeasureHook        测脂入口接管、实时体重、阻抗算脂与八电极提交
@@ -43,33 +44,33 @@ OPPO Health (6.11.11)
 
 ## FTMS 有氧器材桥接与心率联动
 
-- **发现与连接（[FtmsCatalogHook.kt](../app/src/main/java/io/github/homoland/ohealthconnect/hook/ftms/FtmsCatalogHook.kt)、[FtmsScanFilterHook.kt](../app/src/main/java/io/github/homoland/ohealthconnect/hook/ftms/FtmsScanFilterHook.kt)）**：
-  - 在设备分类目录（`ProductCategorFragment`）注入「通用有氧器材 (FTMS)」入口，惰性扩展宿主设备支持白名单；在引导页与扫描页工具栏注入扫码入口，并 Hook 宿主二维码解析支持 `halo.fitness` 及 `ftms://` / `ohealth-ftms://` 直连。
-  - [FtmsAdvertParser.kt](../app/src/main/java/io/github/homoland/ohealthconnect/device/ftms/FtmsAdvertParser.kt) 按 `0x1826` Service UUID 与 3 字节 Service Data 位图识别跑步机、椭圆机、踏步机、划船机、室内单车，并按 RSSI 排序展示。
-- **遥测解码与聚合（[FtmsPayloadDecoder.kt](../app/src/main/java/io/github/homoland/ohealthconnect/device/ftms/FtmsPayloadDecoder.kt)、[FtmsSampleAggregator.kt](../app/src/main/java/io/github/homoland/ohealthconnect/device/ftms/FtmsSampleAggregator.kt)）**：
-  - 按 Bluetooth SIG FTMS 1.0 小端序完整解析 `0x2ACD`、`0x2ACE`（24-bit Flags）、`0x2AD0`、`0x2AD1`、`0x2AD2`，并兼容标准 `0x1818`（Cycling Power）、`0x1816`（CSC）与 `0x180D`（HRS）。
-  - 修复 OPPO 健康原生对 `0x2ACD` Bit 0 (`More Data`) 判断反转的问题，支持交替分包字段合并、缺省累计距离的速度积分估算、无累计时间时的本地经过时间兜底，并将坡度/累计爬升/功率/阻力实时渲染到运行态界面。
-- **厂商扩展与手表心率（[LifeFitnessPlugin.kt](../app/src/main/java/io/github/homoland/ohealthconnect/device/ftms/vendor/LifeFitnessPlugin.kt)、[WatchHrBridge.kt](../app/src/main/java/io/github/homoland/ohealthconnect/hook/ftms/watch/WatchHrBridge.kt)、[BleHrsGattServer.kt](../app/src/main/java/io/github/homoland/ohealthconnect/hook/ftms/watch/BleHrsGattServer.kt)）**：
-  - 发现力健（Life Fitness）私有服务 `fb694b91-f49e-4597-8306-171bba78f846` 时，以无响应异步写入（`WRITE_TYPE_NO_RESPONSE`）同步用户年龄/性别/体重/身高至器材。
-  - 从宿主手表运动协议与 `HeartRateStore` 提取实时心率（15s/60s 新鲜度失效保护，优先手表心率、回落器材心率），并通过 `BluetoothGattServer` 对外提供标准 `0x180D` BLE 心率广播。
-- **持久化写入（[FtmsPersistenceHook.kt](../app/src/main/java/io/github/homoland/ohealthconnect/hook/ftms/FtmsPersistenceHook.kt)）**：
+- **发现与连接**（[FtmsCatalogHook.kt](../app/src/main/java/io/github/homoland/ohealthconnect/hook/ftms/FtmsCatalogHook.kt)、[FtmsScanFilterHook.kt](../app/src/main/java/io/github/homoland/ohealthconnect/hook/ftms/FtmsScanFilterHook.kt)）：
+  - 在设备分类目录（`ProductCategorFragment`）注入「通用有氧器材（FTMS）」入口并统一图标为 `36dp`，惰性扩展宿主设备支持白名单；在引导页与扫描页工具栏注入扫码入口，并 Hook 宿主二维码解析支持 `halo.fitness` 及 `ftms://` / `ohealth-ftms://` 直连。
+  - [FtmsAdvertParser.kt](../app/src/main/java/io/github/homoland/ohealthconnect/device/ftms/FtmsAdvertParser.kt) 按 `0x1826` Service UUID 与 3 字节 Service Data 位图识别跑步机、椭圆机、踏步机、爬楼机、划船机、室内单车，并按 RSSI 排序展示。
+- **遥测解码与聚合**（[FtmsPayloadDecoder.kt](../app/src/main/java/io/github/homoland/ohealthconnect/device/ftms/FtmsPayloadDecoder.kt)、[FtmsSampleAggregator.kt](../app/src/main/java/io/github/homoland/ohealthconnect/device/ftms/FtmsSampleAggregator.kt)）：
+  - 按 Bluetooth SIG FTMS 1.0 小端序完整解析 `0x2ACD`、`0x2ACE`（24-bit Flags）、`0x2ACF`、`0x2AD0`、`0x2AD1`、`0x2AD2`，并兼容标准 `0x1818`（Cycling Power）、`0x1816`（CSC）与 `0x180D`（HRS）。
+  - 修复 OPPO 健康原生对 `0x2ACD` Bit 0（`More Data`）判断反转的问题，支持交替分包字段合并、缺省累计距离的速度积分估算、无累计时间时的本地经过时间兜底，并将坡度/累计爬升/功率/阻力实时渲染到运行态界面。
+- **厂商扩展与手表心率**（[LifeFitnessPlugin.kt](../app/src/main/java/io/github/homoland/ohealthconnect/device/ftms/vendor/LifeFitnessPlugin.kt)、[WatchHrBridge.kt](../app/src/main/java/io/github/homoland/ohealthconnect/hook/ftms/watch/WatchHrBridge.kt)、[BleHrsGattServer.kt](../app/src/main/java/io/github/homoland/ohealthconnect/hook/ftms/watch/BleHrsGattServer.kt)）：
+  - 发现力健（Life Fitness）控制服务 `fb694b90` / 数据服务 `fb694b91` 时，自动执行 LFOpen2 登录握手并以异步写入同步用户年龄/性别/体重/身高至器材。
+  - 从宿主手表运动协议与 `HeartRateStore` 提取实时心率（15s 实时播报 / 300s 历史存储 TTL 保护，按「实时手表心率 > 器材心率 > 被动存储手表心率」优先级合并），并通过 `BluetoothGattServer` 对外提供标准 `0x180D` BLE 心率广播。
+- **持久化写入**（[FtmsPersistenceHook.kt](../app/src/main/java/io/github/homoland/ohealthconnect/hook/ftms/FtmsPersistenceHook.kt)）：
   - 在宿主保存单次运动明细与轨迹元数据时写入对应 `sportMode`，补全 `heartRate`、`treadmillSlope`（坡度×10）、`elevation`、`pace`、`ellipticalFreq` / `rowingFreq` / `runningPower` 等时间序列及 `TrackMetaData` / `runExtra` 统计字段。
 
 ## Health Connect 双通道增强
 
-- **宿主内通道（[HealthConnectHook.kt](../app/src/main/java/io/github/homoland/ohealthconnect/hook/oppo/HealthConnectHook.kt)）**：
-  - **HRV（`1073` `PhysicalMentalStatus`）**：读取手表写入的 `1073` 表，补齐原生 `HCHrvStore` 查询旧表 `1032` 造成的缺失，并在本地入库时即时触发同步（配合 `:SportDaemonService` 与主进程间的文件锁和 48 小时回溯窗口）。
-  - **逐次称重（`1021` `WeightBodyFat`）**：为每次称重写入 `WeightRecord`、`BodyFatRecord` 与秤端 `HeartRateRecord`。
-  - **全分辨率心率（`1008` `HeartRate`）**：对单分钟超过 4 个采样点的区间沿用原生 `hr-<hash>-<bucketStart>` 标识并递增 `clientRecordVersion`，完整替换官方降采样桶（24 小时回溯窗口）。
-  - **睡眠呼吸监测秒级血氧（`1014` `BloodOxygenSaturation`）**：补写 `readHealthDataType = 4` 的血氧样本（48 小时回溯窗口）。
-  - **日常活动距离（`1001` `SportDataDetail`）**：补写 `workout == 0` 的非锻炼日常距离记录（24 小时回溯窗口）。
-- **伴侣通道（`MiHomeProvider` + `HealthConnectCompanionWriter`）**：
+- **宿主内通道**（[HealthConnectHook.kt](../app/src/main/java/io/github/homoland/ohealthconnect/hook/oppo/HealthConnectHook.kt)、[OHealthConnectEntryHook.kt](../app/src/main/java/io/github/homoland/ohealthconnect/hook/oppo/OHealthConnectEntryHook.kt)）：
+  - **HRV**（`1073` `PhysicalMentalStatus`）：读取手表写入的 `1073` 表，补齐原生 `HCHrvStore` 查询旧表 `1032` 造成的缺失，并在本地入库时即时触发同步（配合 `:SportDaemonService` 与主进程间的文件锁和 48 小时回溯窗口）。
+  - **逐次称重**（`1021` `WeightBodyFat`）：Hook `BooheeWeightMapper.d`、`WeightScaleServiceImpl.r0` 与 `BodyFatStore.b`，每次称重或认领即时写入 `WeightRecord`、`BodyFatRecord` 与秤端 `HeartRateRecord`（附 15s 成功指纹去重，批量导入大于 3 条时收敛为单次增量同步）。
+  - **全分辨率心率**（`1008` `HeartRate`）：对单分钟超过 4 个采样点的区间沿用原生 `hr-<hash>-<bucketStart>` 标识并递增 `clientRecordVersion`，完整替换官方降采样桶（24 小时回溯窗口）。
+  - **睡眠呼吸监测秒级血氧**（`1014` `BloodOxygenSaturation`）：补写 `readHealthDataType = 4` 的血氧样本（48 小时回溯窗口）。
+  - **日常活动距离**（`1001` `SportDataDetail`）：补写 `workout == 0` 的非锻炼日常距离记录（24 小时回溯窗口）。
+- **伴侣通道**（`MiHomeProvider` + `HealthConnectCompanionWriter`）：
   - 由 `OHealth Connect` 声明 OPPO 健康 Manifest 缺失的 5 项权限，经本地 IPC `"hc_sync_records"` 写入 `LeanBodyMassRecord`、`BoneMassRecord`、`BodyWaterMassRecord`、`BasalMetabolicRateRecord` 与 Android 15+ `SkinTemperatureRecord`（`1063` `WristTemperature` 按 2 小时最大间隔与相同基线聚合为夜间睡眠段落）。
-  - 伴侣页面打开或授权后自动触发增量同步，支持「同步历史数据」强制全量回溯、实时分指标进度回传及直接拉起 `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`。
+  - 支持在 OPPO 健康「我的」页面 `Health Connect` 上方直接进入，伴侣页支持「显示桌面图标」、「从最近任务隐藏」、后台关联启动拦截检测与即时状态刷新、「同步历史数据」30 天全量回溯及直接拉起 `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`。
 
 ## Xposed API 102 配置
 
-- 编译依赖声明 `compileOnly("io.github.libxposed:api:102.0.0")`，Root 能力通过 `com.github.topjohnwu.libsu:core:6.0.0` 提供，加密原语由 `org.bouncycastle:bcprov-jdk18on:1.83` 提供。
+- 编译依赖声明 `compileOnly("io.github.libxposed:api:102.0.0")`，Root 能力通过 `com.github.topjohnwu.libsu:core:6.0.0` 提供，加密原语由 `org.bouncycastle:bcprov-jdk18on:1.87` 提供。
 - `META-INF/xposed/module.prop` 声明 `minApiVersion=102`、`targetApiVersion=102`、`staticScope=true`。
 - Hook 统一通过 [XposedApi.kt](../app/src/main/java/io/github/homoland/ohealthconnect/hook/XposedApi.kt) 封装 `XposedModule.hook(method).intercept { ... }`；`chipsea/bias/v432/CSBiasAPI.java` 保留原始包名与方法签名以直接绑定本机 JNI 库。
 
@@ -97,7 +98,7 @@ GitHub Actions 工作流位于 [.github/workflows/android.yml](../.github/workfl
   - `ANDROID_KEYSTORE_PASSWORD`
   - `ANDROID_KEY_ALIAS`（用于 Android 13–16 经典签名及轮换起点）
   - `ANDROID_KEY_PASSWORD`
-- 若需启用 **Android 17+ APK Signature Scheme v3.2 混合后量子签名（经典 + ML-DSA）**，在同一 keystore 中包含 `hybrid-classical` 与 `hybrid-pqc` 两个别名（亦可通过 `ANDROID_HYBRID_CLASSICAL_ALIAS` / `ANDROID_HYBRID_PQC_ALIAS` 自定义），CI 会在 JDK 25 + Build-Tools 37 环境下自动签入 v3.2 混合块；所有发行包均禁用 v1 JAR 签名（`--v1-signing-enabled false`）。
+- 若需启用 **Android 17+ APK Signature Scheme v3.2 混合后量子签名**（经典 + ML-DSA），在同一 keystore 中包含 `hybrid-classical` 与 `hybrid-pqc` 两个别名（亦可通过 `ANDROID_HYBRID_CLASSICAL_ALIAS` / `ANDROID_HYBRID_PQC_ALIAS` 自定义），CI 会在 JDK 25 + Build-Tools 37 环境下自动签入 v3.2 混合块；所有发行包均禁用 v1 JAR 签名（`--v1-signing-enabled false`）。
 
 使用 JDK 24/25 生成支持混合后量子签名的密钥库并转为 Base64（`.jks` / `.keystore` 已加入 `.gitignore`，请勿提交到仓库）：
 

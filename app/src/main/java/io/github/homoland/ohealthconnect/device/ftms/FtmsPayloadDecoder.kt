@@ -1,5 +1,8 @@
 package io.github.homoland.ohealthconnect.device.ftms
 
+import io.github.homoland.ohealthconnect.BridgeFormat
+import kotlin.math.roundToInt
+
 data class FtmsSample(
     val machineType: FtmsMachineType,
     val moreData: Boolean,
@@ -160,116 +163,45 @@ object FtmsPayloadDecoder {
      */
     fun decodeTreadmillData(bytes: ByteArray): FtmsSample? {
         if (bytes.size < 2) return null
+        val c = FtmsByteCursor(bytes, start = 2)
         val flags = u16(bytes, 0)
-        var cursor = 2
         val moreData = (flags and 0x0001) != 0
 
-        var speed: Int? = null
-        var avgSpeed: Int? = null
-        var distance: Int? = null
-        var incline: Int? = null
-        var rampAngle: Int? = null
-        var posElev: Int? = null
-        var negElev: Int? = null
-        var paceSecKm: Int? = null
-        var energy: Int? = null
-        var hr: Int? = null
-        var elapsed: Int? = null
-        var power: Int? = null
+        val speed = if (!moreData) c.readU16OrNull() else null
+        val avgSpeed = if ((flags and 0x0002) != 0) c.readU16OrNull() else null
+        val distance = if ((flags and 0x0004) != 0) c.readU24OrNull() else null
+        val incline = if ((flags and 0x0008) != 0) c.readS16OrNull() else null
+        val rampAngle = if ((flags and 0x0008) != 0) c.readS16OrNull() else null
+        val posElev = if ((flags and 0x0010) != 0) c.readU16OrNull()?.let { (it + 5) / 10 } else null
+        val negElev = if ((flags and 0x0010) != 0) c.readU16OrNull()?.let { (it + 5) / 10 } else null
 
-        if (!moreData) {
-            if (cursor + 2 > bytes.size) return FtmsSample(FtmsMachineType.TREADMILL, moreData)
-            val rawSpeed = u16(bytes, cursor)
-            if (rawSpeed != U16_NOT_AVAILABLE) speed = rawSpeed
-            cursor += 2
-        }
-        if ((flags and 0x0002) != 0) {
-            if (cursor + 2 <= bytes.size) {
-                val rawAvg = u16(bytes, cursor)
-                if (rawAvg != U16_NOT_AVAILABLE) avgSpeed = rawAvg
-            }
-            cursor += 2
-        }
-        if ((flags and 0x0004) != 0) {
-            if (cursor + 3 <= bytes.size) {
-                val rawDist = u24(bytes, cursor)
-                if (rawDist != U24_NOT_AVAILABLE) distance = rawDist
-            }
-            cursor += 3
-        }
-        if ((flags and 0x0008) != 0) {
-            if (cursor + 4 <= bytes.size) {
-                val rawInc = s16(bytes, cursor)
-                if (rawInc != S16_NOT_AVAILABLE) incline = rawInc
-                val rawRamp = s16(bytes, cursor + 2)
-                if (rawRamp != S16_NOT_AVAILABLE) rampAngle = rawRamp
-            }
-            cursor += 4
-        }
-        if ((flags and 0x0010) != 0) {
-            if (cursor + 4 <= bytes.size) {
-                // Positive & negative elevation gain in 0.1m resolution -> meters
-                val rawPos = u16(bytes, cursor)
-                if (rawPos != U16_NOT_AVAILABLE) posElev = (rawPos + 5) / 10
-                val rawNeg = u16(bytes, cursor + 2)
-                if (rawNeg != U16_NOT_AVAILABLE) negElev = (rawNeg + 5) / 10
-            }
-            cursor += 4
-        }
         val lfTwoBytePace = ((flags and 0x0060) != 0) &&
             bytes.size == expectedTreadmillLength(flags, paceByteWidth = 2) &&
             bytes.size != expectedTreadmillLength(flags, paceByteWidth = 1)
         val paceWidth = if (lfTwoBytePace) 2 else 1
 
-        if ((flags and 0x0020) != 0) {
-            if (cursor + paceWidth <= bytes.size) {
-                if (lfTwoBytePace) {
-                    // Life Fitness FTMTreadmillData quirk: uint16 sec/500m => *2 sec/km
-                    val rawPace = u16(bytes, cursor)
-                    if (rawPace in 1 until U16_NOT_AVAILABLE) paceSecKm = rawPace * 2
-                } else {
-                    // Instantaneous Pace: uint8 in 0.1 min/km = 6 seconds/km per raw unit
-                    val rawPace = u8(bytes, cursor)
-                    if (rawPace in 1 until U8_NOT_AVAILABLE) paceSecKm = rawPace * 6
-                }
+        val paceSecKm = if ((flags and 0x0020) != 0) {
+            if (lfTwoBytePace) {
+                // Life Fitness FTMTreadmillData quirk: uint16 sec/500m => *2 sec/km
+                c.readU16OrNull()?.takeIf { it > 0 }?.times(2)
+            } else {
+                // Instantaneous Pace: uint8 in 0.1 km/min => sec/km = 600.0 / raw
+                c.readU8OrNull()?.takeIf { it > 0 }?.let { (600.0 / it).roundToInt() }
             }
-            cursor += paceWidth
+        } else {
+            null
         }
-        if ((flags and 0x0040) != 0) {
-            cursor += paceWidth
-        }
-        if ((flags and 0x0080) != 0) {
-            if (cursor + 2 <= bytes.size) {
-                val rawTotal = u16(bytes, cursor)
-                if (rawTotal != ENERGY_NOT_AVAILABLE) energy = rawTotal
-            }
-            cursor += 5
-        }
-        if ((flags and 0x0100) != 0) {
-            if (cursor + 1 <= bytes.size) {
-                val bpm = u8(bytes, cursor)
-                if (bpm in 1 until U8_NOT_AVAILABLE) hr = bpm
-            }
-            cursor += 1
-        }
-        if ((flags and 0x0200) != 0) {
-            cursor += 1
-        }
-        if ((flags and 0x0400) != 0) {
-            if (cursor + 2 <= bytes.size) {
-                val rawElapsed = u16(bytes, cursor)
-                if (rawElapsed != U16_NOT_AVAILABLE) elapsed = rawElapsed
-            }
-            cursor += 2
-        }
-        if ((flags and 0x0800) != 0) {
-            cursor += 2
-        }
-        if ((flags and 0x1000) != 0) {
-            if (cursor + 4 <= bytes.size) {
-                val rawPower = s16(bytes, cursor + 2)
-                if (rawPower != S16_NOT_AVAILABLE && rawPower >= 0) power = rawPower
-            }
+        if ((flags and 0x0040) != 0) c.skip(paceWidth)
+        val energy = if ((flags and 0x0080) != 0) c.readExpendedEnergyOrNull() else null
+        val hr = if ((flags and 0x0100) != 0) c.readHeartRateOrNull() else null
+        if ((flags and 0x0200) != 0) c.skip(1)
+        val elapsed = if ((flags and 0x0400) != 0) c.readU16OrNull() else null
+        if ((flags and 0x0800) != 0) c.skip(2)
+        val power = if ((flags and 0x1000) != 0) {
+            c.skip(2) // Belt Force
+            c.readNonNegS16OrNull()
+        } else {
+            null
         }
 
         return FtmsSample(
@@ -294,112 +226,29 @@ object FtmsPayloadDecoder {
     fun decodeCrossTrainerData(bytes: ByteArray): FtmsSample? {
         if (bytes.size < 3) return null
         val flags = u24(bytes, 0)
-        var cursor = 3
+        val c = FtmsByteCursor(bytes, start = 3)
         val moreData = (flags and 0x0001) != 0
 
-        var speed: Int? = null
-        var avgSpeed: Int? = null
-        var distance: Int? = null
-        var stepPerMin: Int? = null
-        var strideCount: Int? = null
-        var posElev: Int? = null
-        var negElev: Int? = null
-        var incline: Int? = null
-        var rampAngle: Int? = null
-        var resistance: Int? = null
-        var power: Int? = null
-        var energy: Int? = null
-        var hr: Int? = null
-        var elapsed: Int? = null
-
-        if (!moreData && cursor + 2 <= bytes.size) {
-            val rawSpeed = u16(bytes, cursor)
-            if (rawSpeed != U16_NOT_AVAILABLE) speed = rawSpeed
-            cursor += 2
+        val speed = if (!moreData) c.readU16OrNull() else null
+        val avgSpeed = if ((flags and 0x0002) != 0) c.readU16OrNull() else null
+        val distance = if ((flags and 0x0004) != 0) c.readU24OrNull() else null
+        val stepPerMin = if ((flags and 0x0008) != 0) {
+            c.readU16OrNull().also { c.skip(2) } // + Avg Step Rate
+        } else {
+            null
         }
-        if ((flags and 0x0002) != 0) {
-            if (cursor + 2 <= bytes.size) {
-                val rawAvg = u16(bytes, cursor)
-                if (rawAvg != U16_NOT_AVAILABLE) avgSpeed = rawAvg
-            }
-            cursor += 2
-        }
-        if ((flags and 0x0004) != 0) {
-            if (cursor + 3 <= bytes.size) {
-                val rawDist = u24(bytes, cursor)
-                if (rawDist != U24_NOT_AVAILABLE) distance = rawDist
-            }
-            cursor += 3
-        }
-        if ((flags and 0x0008) != 0) {
-            if (cursor + 4 <= bytes.size) {
-                val spm = u16(bytes, cursor)
-                if (spm != U16_NOT_AVAILABLE) stepPerMin = spm
-            }
-            cursor += 4
-        }
-        if ((flags and 0x0010) != 0) {
-            if (cursor + 2 <= bytes.size) {
-                // Stride Count: uint16 in 0.1 stride resolution -> whole strides
-                val rawStride = u16(bytes, cursor)
-                if (rawStride != U16_NOT_AVAILABLE) strideCount = rawStride / 10
-            }
-            cursor += 2
-        }
-        if ((flags and 0x0020) != 0) {
-            if (cursor + 4 <= bytes.size) {
-                val rawPos = u16(bytes, cursor)
-                if (rawPos != U16_NOT_AVAILABLE) posElev = rawPos
-                val rawNeg = u16(bytes, cursor + 2)
-                if (rawNeg != U16_NOT_AVAILABLE) negElev = rawNeg
-            }
-            cursor += 4
-        }
-        if ((flags and 0x0040) != 0) {
-            if (cursor + 4 <= bytes.size) {
-                val rawInc = s16(bytes, cursor)
-                if (rawInc != S16_NOT_AVAILABLE) incline = rawInc
-                val rawRamp = s16(bytes, cursor + 2)
-                if (rawRamp != S16_NOT_AVAILABLE) rampAngle = rawRamp
-            }
-            cursor += 4
-        }
-        if ((flags and 0x0080) != 0) {
-            if (cursor + 2 <= bytes.size) {
-                val rawRes = s16(bytes, cursor)
-                if (rawRes != S16_NOT_AVAILABLE) resistance = rawRes / 10
-            }
-            cursor += 2
-        }
-        if ((flags and 0x0100) != 0) {
-            if (cursor + 2 <= bytes.size) {
-                val rawPower = s16(bytes, cursor)
-                if (rawPower != S16_NOT_AVAILABLE && rawPower >= 0) power = rawPower
-            }
-            cursor += 2
-        }
-        if ((flags and 0x0200) != 0) cursor += 2
-        if ((flags and 0x0400) != 0) {
-            if (cursor + 2 <= bytes.size) {
-                val rawTotal = u16(bytes, cursor)
-                if (rawTotal != ENERGY_NOT_AVAILABLE) energy = rawTotal
-            }
-            cursor += 5
-        }
-        if ((flags and 0x0800) != 0) {
-            if (cursor + 1 <= bytes.size) {
-                val bpm = u8(bytes, cursor)
-                if (bpm in 1 until U8_NOT_AVAILABLE) hr = bpm
-            }
-            cursor += 1
-        }
-        if ((flags and 0x1000) != 0) cursor += 1
-        if ((flags and 0x2000) != 0) {
-            if (cursor + 2 <= bytes.size) {
-                val rawElapsed = u16(bytes, cursor)
-                if (rawElapsed != U16_NOT_AVAILABLE) elapsed = rawElapsed
-            }
-        }
+        val strideCount = if ((flags and 0x0010) != 0) c.readU16OrNull()?.div(10) else null
+        val posElev = if ((flags and 0x0020) != 0) c.readU16OrNull() else null
+        val negElev = if ((flags and 0x0020) != 0) c.readU16OrNull() else null
+        val incline = if ((flags and 0x0040) != 0) c.readS16OrNull() else null
+        val rampAngle = if ((flags and 0x0040) != 0) c.readS16OrNull() else null
+        val resistance = if ((flags and 0x0080) != 0) c.readS16OrNull()?.div(10) else null
+        val power = if ((flags and 0x0100) != 0) c.readNonNegS16OrNull() else null
+        if ((flags and 0x0200) != 0) c.skip(2)
+        val energy = if ((flags and 0x0400) != 0) c.readExpendedEnergyOrNull() else null
+        val hr = if ((flags and 0x0800) != 0) c.readHeartRateOrNull() else null
+        if ((flags and 0x1000) != 0) c.skip(1)
+        val elapsed = if ((flags and 0x2000) != 0) c.readU16OrNull() else null
 
         return FtmsSample(
             machineType = FtmsMachineType.CROSS_TRAINER,
@@ -428,60 +277,18 @@ object FtmsPayloadDecoder {
     fun decodeStepClimberData(bytes: ByteArray): FtmsSample? {
         if (bytes.size < 2) return null
         val flags = u16(bytes, 0)
-        var cursor = 2
+        val c = FtmsByteCursor(bytes, start = 2)
         val moreData = (flags and 0x0001) != 0
 
-        var floors: Int? = null
-        var steps: Int? = null
-        var stepPerMin: Int? = null
-        var posElev: Int? = null
-        var energy: Int? = null
-        var hr: Int? = null
-        var elapsed: Int? = null
-
-        if (!moreData && cursor + 4 <= bytes.size) {
-            val rawFloors = u16(bytes, cursor)
-            if (rawFloors != U16_NOT_AVAILABLE) floors = rawFloors
-            val rawSteps = u16(bytes, cursor + 2)
-            if (rawSteps != U16_NOT_AVAILABLE) steps = rawSteps
-            cursor += 4
-        }
-        if ((flags and 0x0002) != 0) {
-            if (cursor + 2 <= bytes.size) {
-                val rawSpm = u16(bytes, cursor)
-                if (rawSpm != U16_NOT_AVAILABLE) stepPerMin = rawSpm
-            }
-            cursor += 2
-        }
-        if ((flags and 0x0004) != 0) cursor += 2
-        if ((flags and 0x0008) != 0) {
-            if (cursor + 2 <= bytes.size) {
-                val rawPos = u16(bytes, cursor)
-                if (rawPos != U16_NOT_AVAILABLE) posElev = rawPos
-            }
-            cursor += 2
-        }
-        if ((flags and 0x0010) != 0) {
-            if (cursor + 2 <= bytes.size) {
-                val rawTotal = u16(bytes, cursor)
-                if (rawTotal != ENERGY_NOT_AVAILABLE) energy = rawTotal
-            }
-            cursor += 5
-        }
-        if ((flags and 0x0020) != 0) {
-            if (cursor + 1 <= bytes.size) {
-                val bpm = u8(bytes, cursor)
-                if (bpm in 1 until U8_NOT_AVAILABLE) hr = bpm
-            }
-            cursor += 1
-        }
-        if ((flags and 0x0040) != 0) cursor += 1
-        if ((flags and 0x0080) != 0) {
-            if (cursor + 2 <= bytes.size) {
-                val rawElapsed = u16(bytes, cursor)
-                if (rawElapsed != U16_NOT_AVAILABLE) elapsed = rawElapsed
-            }
-        }
+        val floors = if (!moreData) c.readU16OrNull() else null
+        val steps = if (!moreData) c.readU16OrNull() else null
+        val stepPerMin = if ((flags and 0x0002) != 0) c.readU16OrNull() else null
+        if ((flags and 0x0004) != 0) c.skip(2)
+        val posElev = if ((flags and 0x0008) != 0) c.readU16OrNull() else null
+        val energy = if ((flags and 0x0010) != 0) c.readExpendedEnergyOrNull() else null
+        val hr = if ((flags and 0x0020) != 0) c.readHeartRateOrNull() else null
+        if ((flags and 0x0040) != 0) c.skip(1)
+        val elapsed = if ((flags and 0x0080) != 0) c.readU16OrNull() else null
 
         return FtmsSample(
             machineType = FtmsMachineType.STEP_CLIMBER,
@@ -500,65 +307,18 @@ object FtmsPayloadDecoder {
     fun decodeStairClimberData(bytes: ByteArray): FtmsSample? {
         if (bytes.size < 2) return null
         val flags = u16(bytes, 0)
-        var cursor = 2
+        val c = FtmsByteCursor(bytes, start = 2)
         val moreData = (flags and 0x0001) != 0
 
-        var floors: Int? = null
-        var stepPerMin: Int? = null
-        var steps: Int? = null
-        var posElev: Int? = null
-        var energy: Int? = null
-        var hr: Int? = null
-        var elapsed: Int? = null
-
-        if (!moreData && cursor + 2 <= bytes.size) {
-            val rawFloors = u16(bytes, cursor)
-            if (rawFloors != U16_NOT_AVAILABLE) floors = rawFloors
-            cursor += 2
-        }
-        if ((flags and 0x0002) != 0) {
-            if (cursor + 2 <= bytes.size) {
-                val rawSpm = u16(bytes, cursor)
-                if (rawSpm != U16_NOT_AVAILABLE) stepPerMin = rawSpm
-            }
-            cursor += 2
-        }
-        if ((flags and 0x0004) != 0) cursor += 2
-        if ((flags and 0x0008) != 0) {
-            if (cursor + 2 <= bytes.size) {
-                val rawPos = u16(bytes, cursor)
-                if (rawPos != U16_NOT_AVAILABLE) posElev = rawPos
-            }
-            cursor += 2
-        }
-        if ((flags and 0x0010) != 0) {
-            if (cursor + 2 <= bytes.size) {
-                val rawSteps = u16(bytes, cursor)
-                if (rawSteps != U16_NOT_AVAILABLE) steps = rawSteps
-            }
-            cursor += 2
-        }
-        if ((flags and 0x0020) != 0) {
-            if (cursor + 2 <= bytes.size) {
-                val rawTotal = u16(bytes, cursor)
-                if (rawTotal != ENERGY_NOT_AVAILABLE) energy = rawTotal
-            }
-            cursor += 5
-        }
-        if ((flags and 0x0040) != 0) {
-            if (cursor + 1 <= bytes.size) {
-                val bpm = u8(bytes, cursor)
-                if (bpm in 1 until U8_NOT_AVAILABLE) hr = bpm
-            }
-            cursor += 1
-        }
-        if ((flags and 0x0080) != 0) cursor += 1
-        if ((flags and 0x0100) != 0) {
-            if (cursor + 2 <= bytes.size) {
-                val rawElapsed = u16(bytes, cursor)
-                if (rawElapsed != U16_NOT_AVAILABLE) elapsed = rawElapsed
-            }
-        }
+        val floors = if (!moreData) c.readU16OrNull() else null
+        val stepPerMin = if ((flags and 0x0002) != 0) c.readU16OrNull() else null
+        if ((flags and 0x0004) != 0) c.skip(2)
+        val posElev = if ((flags and 0x0008) != 0) c.readU16OrNull() else null
+        val steps = if ((flags and 0x0010) != 0) c.readU16OrNull() else null
+        val energy = if ((flags and 0x0020) != 0) c.readExpendedEnergyOrNull() else null
+        val hr = if ((flags and 0x0040) != 0) c.readHeartRateOrNull() else null
+        if ((flags and 0x0080) != 0) c.skip(1)
+        val elapsed = if ((flags and 0x0100) != 0) c.readU16OrNull() else null
 
         return FtmsSample(
             machineType = FtmsMachineType.STAIR_CLIMBER,
@@ -577,83 +337,26 @@ object FtmsPayloadDecoder {
     fun decodeRowerData(bytes: ByteArray): FtmsSample? {
         if (bytes.size < 2) return null
         val flags = u16(bytes, 0)
-        var cursor = 2
+        val c = FtmsByteCursor(bytes, start = 2)
         val moreData = (flags and 0x0001) != 0
 
-        var strokeRate: Int? = null
-        var strokeCount: Int? = null
-        var distance: Int? = null
-        var pace500mSec: Int? = null
-        var power: Int? = null
-        var resistance: Int? = null
-        var energy: Int? = null
-        var hr: Int? = null
-        var elapsed: Int? = null
+        // Stroke Rate: 0.5 stroke/min resolution; followed by uint16 Stroke Count
+        val strokeRate = if (!moreData) c.readU8OrNull()?.div(2) else null
+        val strokeCount = if (!moreData) c.readU16OrNull() else null
+        if ((flags and 0x0002) != 0) c.skip(1)
+        val distance = if ((flags and 0x0004) != 0) c.readU24OrNull() else null
+        val pace500mSec = if ((flags and 0x0008) != 0) c.readU16OrNull()?.takeIf { it > 0 } else null
+        if ((flags and 0x0010) != 0) c.skip(2)
+        val power = if ((flags and 0x0020) != 0) c.readNonNegS16OrNull() else null
+        if ((flags and 0x0040) != 0) c.skip(2)
+        val resistance = if ((flags and 0x0080) != 0) c.readS16OrNull() else null
+        val energy = if ((flags and 0x0100) != 0) c.readExpendedEnergyOrNull() else null
+        val hr = if ((flags and 0x0200) != 0) c.readHeartRateOrNull() else null
+        if ((flags and 0x0400) != 0) c.skip(1)
+        val elapsed = if ((flags and 0x0800) != 0) c.readU16OrNull() else null
 
-        if (!moreData && cursor + 3 <= bytes.size) {
-            // Stroke Rate: 0.5 stroke/min resolution; followed by uint16 Stroke Count
-            val rawRate = u8(bytes, cursor)
-            if (rawRate != U8_NOT_AVAILABLE) strokeRate = rawRate / 2
-            val rawCount = u16(bytes, cursor + 1)
-            if (rawCount != U16_NOT_AVAILABLE) strokeCount = rawCount
-            cursor += 3
-        }
-        if ((flags and 0x0002) != 0) cursor += 1
-        if ((flags and 0x0004) != 0) {
-            if (cursor + 3 <= bytes.size) {
-                val rawDist = u24(bytes, cursor)
-                if (rawDist != U24_NOT_AVAILABLE) distance = rawDist
-            }
-            cursor += 3
-        }
-        if ((flags and 0x0008) != 0) {
-            if (cursor + 2 <= bytes.size) {
-                val rawPace = u16(bytes, cursor)
-                if (rawPace in 1 until U16_NOT_AVAILABLE) pace500mSec = rawPace
-            }
-            cursor += 2
-        }
-        if ((flags and 0x0010) != 0) cursor += 2
-        if ((flags and 0x0020) != 0) {
-            if (cursor + 2 <= bytes.size) {
-                val rawPower = s16(bytes, cursor)
-                if (rawPower != S16_NOT_AVAILABLE && rawPower >= 0) power = rawPower
-            }
-            cursor += 2
-        }
-        if ((flags and 0x0040) != 0) cursor += 2
-        if ((flags and 0x0080) != 0) {
-            if (cursor + 2 <= bytes.size) {
-                val rawRes = s16(bytes, cursor)
-                if (rawRes != S16_NOT_AVAILABLE) resistance = rawRes
-            }
-            cursor += 2
-        }
-        if ((flags and 0x0100) != 0) {
-            if (cursor + 2 <= bytes.size) {
-                val rawTotal = u16(bytes, cursor)
-                if (rawTotal != ENERGY_NOT_AVAILABLE) energy = rawTotal
-            }
-            cursor += 5
-        }
-        if ((flags and 0x0200) != 0) {
-            if (cursor + 1 <= bytes.size) {
-                val bpm = u8(bytes, cursor)
-                if (bpm in 1 until U8_NOT_AVAILABLE) hr = bpm
-            }
-            cursor += 1
-        }
-        if ((flags and 0x0400) != 0) cursor += 1
-        if ((flags and 0x0800) != 0) {
-            if (cursor + 2 <= bytes.size) {
-                val rawElapsed = u16(bytes, cursor)
-                if (rawElapsed != U16_NOT_AVAILABLE) elapsed = rawElapsed
-            }
-        }
-
-        // Convert 500m pace (s/500m) to speed (0.01 km/h) when present
-        val speedX100 = pace500mSec?.takeIf { it > 0 }?.let { (180_000 / it).coerceAtLeast(0) }
-        val paceKmSec = pace500mSec?.takeIf { it > 0 }?.times(2)
+        val speedX100 = pace500mSec?.let { (180_000 / it).coerceAtLeast(0) }
+        val paceKmSec = pace500mSec?.times(2)
 
         return FtmsSample(
             machineType = FtmsMachineType.ROWER,
@@ -676,85 +379,25 @@ object FtmsPayloadDecoder {
     fun decodeIndoorBikeData(bytes: ByteArray): FtmsSample? {
         if (bytes.size < 2) return null
         val flags = u16(bytes, 0)
-        var cursor = 2
+        val c = FtmsByteCursor(bytes, start = 2)
         val moreData = (flags and 0x0001) != 0
-        val lfInvertedCadence = bytes.size == expectedIndoorBikeLength(flags, invertCadenceBit = true) &&
-            bytes.size != expectedIndoorBikeLength(flags, invertCadenceBit = false)
+        val stdLen = expectedIndoorBikeLength(flags, invertCadenceBit = false)
+        val lfLen = expectedIndoorBikeLength(flags, invertCadenceBit = true)
+        val lfInvertedCadence = bytes.size == lfLen && bytes.size != stdLen
         val hasInstantCadence = if (lfInvertedCadence) (flags and 0x0004) == 0 else (flags and 0x0004) != 0
 
-        var speed: Int? = null
-        var avgSpeed: Int? = null
-        var cadenceRpm: Int? = null
-        var distance: Int? = null
-        var resistance: Int? = null
-        var power: Int? = null
-        var energy: Int? = null
-        var hr: Int? = null
-        var elapsed: Int? = null
-
-        if (!moreData && cursor + 2 <= bytes.size) {
-            val rawSpeed = u16(bytes, cursor)
-            if (rawSpeed != U16_NOT_AVAILABLE) speed = rawSpeed
-            cursor += 2
-        }
-        if ((flags and 0x0002) != 0) {
-            if (cursor + 2 <= bytes.size) {
-                val rawAvg = u16(bytes, cursor)
-                if (rawAvg != U16_NOT_AVAILABLE) avgSpeed = rawAvg
-            }
-            cursor += 2
-        }
-        if (hasInstantCadence) {
-            if (cursor + 2 <= bytes.size) {
-                val rawCad = u16(bytes, cursor)
-                if (rawCad != U16_NOT_AVAILABLE) cadenceRpm = rawCad / 2 // 0.5 rpm
-            }
-            cursor += 2
-        }
-        if ((flags and 0x0008) != 0) cursor += 2
-        if ((flags and 0x0010) != 0) {
-            if (cursor + 3 <= bytes.size) {
-                val rawDist = u24(bytes, cursor)
-                if (rawDist != U24_NOT_AVAILABLE) distance = rawDist
-            }
-            cursor += 3
-        }
-        if ((flags and 0x0020) != 0) {
-            if (cursor + 2 <= bytes.size) {
-                val rawRes = s16(bytes, cursor)
-                if (rawRes != S16_NOT_AVAILABLE) resistance = rawRes
-            }
-            cursor += 2
-        }
-        if ((flags and 0x0040) != 0) {
-            if (cursor + 2 <= bytes.size) {
-                val rawPower = s16(bytes, cursor)
-                if (rawPower != S16_NOT_AVAILABLE && rawPower >= 0) power = rawPower
-            }
-            cursor += 2
-        }
-        if ((flags and 0x0080) != 0) cursor += 2
-        if ((flags and 0x0100) != 0) {
-            if (cursor + 2 <= bytes.size) {
-                val rawTotal = u16(bytes, cursor)
-                if (rawTotal != ENERGY_NOT_AVAILABLE) energy = rawTotal
-            }
-            cursor += 5
-        }
-        if ((flags and 0x0200) != 0) {
-            if (cursor + 1 <= bytes.size) {
-                val bpm = u8(bytes, cursor)
-                if (bpm in 1 until U8_NOT_AVAILABLE) hr = bpm
-            }
-            cursor += 1
-        }
-        if ((flags and 0x0400) != 0) cursor += 1
-        if ((flags and 0x0800) != 0) {
-            if (cursor + 2 <= bytes.size) {
-                val rawElapsed = u16(bytes, cursor)
-                if (rawElapsed != U16_NOT_AVAILABLE) elapsed = rawElapsed
-            }
-        }
+        val speed = if (!moreData) c.readU16OrNull() else null
+        val avgSpeed = if ((flags and 0x0002) != 0) c.readU16OrNull() else null
+        val cadenceRpm = if (hasInstantCadence) c.readU16OrNull()?.div(2) else null
+        if ((flags and 0x0008) != 0) c.skip(2)
+        val distance = if ((flags and 0x0010) != 0) c.readU24OrNull() else null
+        val resistance = if ((flags and 0x0020) != 0) c.readS16OrNull() else null
+        val power = if ((flags and 0x0040) != 0) c.readNonNegS16OrNull() else null
+        if ((flags and 0x0080) != 0) c.skip(2)
+        val energy = if ((flags and 0x0100) != 0) c.readExpendedEnergyOrNull() else null
+        val hr = if ((flags and 0x0200) != 0) c.readHeartRateOrNull() else null
+        if ((flags and 0x0400) != 0) c.skip(1)
+        val elapsed = if ((flags and 0x0800) != 0) c.readU16OrNull() else null
 
         return FtmsSample(
             machineType = FtmsMachineType.INDOOR_BIKE,
@@ -782,7 +425,7 @@ object FtmsPayloadDecoder {
         } else {
             u8(bytes, 1)
         }
-        return hr.takeIf { it in 35..230 }
+        return hr.takeIf { it in BridgeFormat.VALID_HR_RANGE }
     }
 
     /** Bluetooth SIG 0x2A63 Cycling Power Measurement fallback for indoor bikes. */
@@ -836,6 +479,8 @@ object FtmsPayloadDecoder {
                     val meters = ((revs - prevRevs) * wheelCircumferenceMm) / 1000.0
                     val kmh = (meters / dtSec) * 3.6
                     speedKmhX100 = (kmh * 100.0).toInt().coerceIn(0, 10_000)
+                } else if (revs == prevRevs) {
+                    speedKmhX100 = 0
                 }
             }
             newWheelRevs = revs
@@ -857,6 +502,8 @@ object FtmsPayloadDecoder {
                 if (dt1024 > 0 && dRevs in 0..30) {
                     val dtMin = dt1024 / (1024.0 * 60.0)
                     cadenceRpm = (dRevs / dtMin).toInt().coerceIn(0, 220)
+                } else if (dt1024 == 0 && dRevs == 0) {
+                    cadenceRpm = 0
                 }
             }
             newCrankRevs = revs
@@ -914,6 +561,74 @@ object FtmsPayloadDecoder {
         if ((flags and 0x0800) != 0) len += 2
         if ((flags and 0x1000) != 0) len += 2
         return len
+    }
+
+    private class FtmsByteCursor(
+        private val bytes: ByteArray,
+        start: Int = 0,
+    ) {
+        var pos: Int = start
+            private set
+        var truncated: Boolean = false
+            private set
+
+        private fun consume(count: Int): Int? {
+            if (truncated || pos + count > bytes.size) {
+                truncated = true
+                return null
+            }
+            val off = pos
+            pos += count
+            return off
+        }
+
+        fun skip(count: Int) {
+            if (truncated) return
+            if (pos + count > bytes.size) {
+                truncated = true
+            } else {
+                pos += count
+            }
+        }
+
+        fun readU8OrNull(): Int? {
+            val off = consume(1) ?: return null
+            val raw = u8(bytes, off)
+            return raw.takeIf { it != U8_NOT_AVAILABLE }
+        }
+
+        fun readU16OrNull(): Int? {
+            val off = consume(2) ?: return null
+            val raw = u16(bytes, off)
+            return raw.takeIf { it != U16_NOT_AVAILABLE }
+        }
+
+        fun readS16OrNull(): Int? {
+            val off = consume(2) ?: return null
+            val raw = s16(bytes, off)
+            return raw.takeIf { it != S16_NOT_AVAILABLE }
+        }
+
+        fun readNonNegS16OrNull(): Int? = readS16OrNull()?.takeIf { it >= 0 }
+
+        fun readU24OrNull(): Int? {
+            val off = consume(3) ?: return null
+            val raw = u24(bytes, off)
+            return raw.takeIf { it != U24_NOT_AVAILABLE }
+        }
+
+        fun readExpendedEnergyOrNull(): Int? {
+            if (truncated) return null
+            val total = if (pos + 2 <= bytes.size) {
+                u16(bytes, pos).takeIf { it != ENERGY_NOT_AVAILABLE }
+            } else {
+                null
+            }
+            skip(5)
+            return total
+        }
+
+        fun readHeartRateOrNull(): Int? = readU8OrNull()?.takeIf { it > 0 }
     }
 
     private fun u8(bytes: ByteArray, off: Int): Int = bytes[off].toInt() and 0xFF

@@ -2,16 +2,13 @@ package io.github.homoland.ohealthconnect.xiaomi
 
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
-import android.os.Looper
-import android.os.UserManager
 import android.util.Log
-import com.topjohnwu.superuser.Shell
 import io.github.homoland.ohealthconnect.BridgeConstants
+import io.github.homoland.ohealthconnect.BridgeFormat
 import io.github.homoland.ohealthconnect.device.xiaomi.XiaomiModels
 import org.json.JSONObject
 import java.io.File
 import java.nio.file.Files
-import java.util.Base64
 import java.util.Locale
 
 /** Deliberately not a data class so generated toString()/copy() cannot leak secrets or PII. */
@@ -49,16 +46,9 @@ internal object MiFitnessRootReader {
     private const val MI_FITNESS_PACKAGE = "com.mi.health"
     private const val MAX_DB_SNAPSHOT_BYTES = 2 * 1024 * 1024
     private const val MAX_PREFS_SNAPSHOT_BYTES = 512 * 1024
+    private const val MSG_UNSUPPORTED = "无法读取小米运动健康缓存，请检查 root 权限和版本"
+    private const val MSG_UNAVAILABLE = "root 读取小米运动健康缓存失败，请检查模块授权后重试"
     private val HEX_TOKEN_REGEX = Regex("[0-9a-fA-F]{32}")
-    private val MAC_REGEX = Regex("([0-9A-F]{2}:){5}[0-9A-F]{2}")
-
-    init {
-        try {
-            Shell.setDefaultBuilder(Shell.Builder.create().setFlags(Shell.FLAG_MOUNT_MASTER))
-        } catch (_: IllegalStateException) {
-            // Global shell already initialized.
-        }
-    }
 
     fun chipseaLibraryPath(context: Context): String? = runCatching {
         val dir = context.packageManager.getApplicationInfo(MI_FITNESS_PACKAGE, 0).nativeLibraryDir ?: return null
@@ -158,20 +148,12 @@ internal object MiFitnessRootReader {
         loadPrefs: Boolean,
         block: (db: SQLiteDatabase, prefsMap: Map<String, String>, prefsMmkv: ByteArray?) -> T,
     ): T {
-        check(Looper.myLooper() != Looper.getMainLooper())
-        try {
-            context.packageManager.getApplicationInfo(MI_FITNESS_PACKAGE, 0)
-        } catch (_: android.content.pm.PackageManager.NameNotFoundException) {
-            throw MiHomeFailure("MI_FITNESS_NOT_INSTALLED", "请先安装小米运动健康并绑定体脂秤")
-        }
-        if (!context.getSystemService(UserManager::class.java).isUserUnlocked) {
-            throw MiHomeFailure("USER_LOCKED", "请先解锁手机")
-        }
-        val shell = Shell.getShell()
-        if (!shell.isRoot) {
-            shell.close()
-            throw MiHomeFailure("ROOT_DENIED", "模块未获得 root 权限，请在 root 管理器中授权桥接模块后重试")
-        }
+        val shell = RootShellSnapshot.requireRootShell(
+            context = context,
+            targetPackage = MI_FITNESS_PACKAGE,
+            notInstalledCode = "MI_FITNESS_NOT_INSTALLED",
+            notInstalledMessage = "请先安装小米运动健康并绑定体脂秤",
+        )
 
         val user = context.applicationInfo.uid / 100000
         require(user >= 0)
@@ -179,18 +161,35 @@ internal object MiFitnessRootReader {
         val dbPath = "$baseDir/databases/eco_device_db"
         val walPath = "$baseDir/databases/eco_device_db-wal"
 
-        val dbBytes = readFixedFileViaShell(shell, dbPath, MAX_DB_SNAPSHOT_BYTES)
-            ?: throw MiHomeFailure("ECO_CREDENTIAL_UNAVAILABLE", "小米运动健康设备数据库不存在，请先在小米运动健康中连接一次体脂秤")
-        val walBytes = readFixedFileViaShell(shell, walPath, MAX_DB_SNAPSHOT_BYTES)
-        val prefsXml = if (loadPrefs) readFixedFileViaShell(shell, "$baseDir/shared_prefs/ScaleConnectPreference.xml", MAX_PREFS_SNAPSHOT_BYTES) else null
-        val prefsMmkv = if (loadPrefs) readFixedFileViaShell(shell, "$baseDir/files/mmkv/ScaleConnectPreference", MAX_PREFS_SNAPSHOT_BYTES) else null
+        val dbBytes = RootShellSnapshot.readFixedFile(
+            shell, dbPath, MAX_DB_SNAPSHOT_BYTES, null, MSG_UNSUPPORTED, MSG_UNAVAILABLE,
+        ) ?: throw MiHomeFailure("ECO_CREDENTIAL_UNAVAILABLE", "小米运动健康设备数据库不存在，请先在小米运动健康中连接一次体脂秤")
+        val walBytes = RootShellSnapshot.readFixedFile(
+            shell, walPath, MAX_DB_SNAPSHOT_BYTES, null, MSG_UNSUPPORTED, MSG_UNAVAILABLE,
+        )
+        val prefsXml = if (loadPrefs) {
+            RootShellSnapshot.readFixedFile(
+                shell, "$baseDir/shared_prefs/ScaleConnectPreference.xml", MAX_PREFS_SNAPSHOT_BYTES, null, MSG_UNSUPPORTED, MSG_UNAVAILABLE,
+            )
+        } else {
+            null
+        }
+        val prefsMmkv = if (loadPrefs) {
+            RootShellSnapshot.readFixedFile(
+                shell, "$baseDir/files/mmkv/ScaleConnectPreference", MAX_PREFS_SNAPSHOT_BYTES, null, MSG_UNSUPPORTED, MSG_UNAVAILABLE,
+            )
+        } else {
+            null
+        }
         val prefsMap = prefsXml?.let { runCatching { MiHomeSessionCodec.preferences(it) }.getOrNull() }.orEmpty()
 
-        val tempDir = Files.createTempDirectory(context.cacheDir.toPath(), "eco_db_").toFile()
+        var tempDir: File? = null
         var db: SQLiteDatabase? = null
-        val materialized = materializeWalDatabase(dbBytes, walBytes)
-        Log.i(TAG, "MiFitnessRootReader snapshot db=${dbBytes.size} wal=${walBytes?.size ?: 0} materialized=${materialized.size}")
+        var materialized: ByteArray? = null
         return try {
+            materialized = materializeWalDatabase(dbBytes, walBytes)
+            Log.i(TAG, "MiFitnessRootReader snapshot db=${dbBytes.size} wal=${walBytes?.size ?: 0} materialized=${materialized.size}")
+            tempDir = Files.createTempDirectory(context.cacheDir.toPath(), "eco_db_").toFile()
             val tempDb = File(tempDir, "eco_device_db").apply { writeBytes(materialized) }
             db = SQLiteDatabase.openDatabase(
                 tempDb.absolutePath,
@@ -206,39 +205,13 @@ internal object MiFitnessRootReader {
             throw MiHomeFailure("ECO_DB_ERROR", "读取小米运动健康设备数据库失败（${error.javaClass.simpleName}），请确认已完成绑定")
         } finally {
             runCatching { db?.close() }
-            materialized.fill(0)
+            materialized?.fill(0)
             dbBytes.fill(0)
             walBytes?.fill(0)
             prefsXml?.fill(0)
             prefsMmkv?.fill(0)
-            runCatching { tempDir.deleteRecursively() }
+            runCatching { tempDir?.deleteRecursively() }
         }
-    }
-
-    private fun readFixedFileViaShell(shell: Shell, path: String, maxBytes: Int): ByteArray? {
-        val cmd = "if [ ! -e '$path' ]; then printf 'MISSING\\n'; " +
-            "elif [ -L '$path' ] || [ ! -f '$path' ]; then (exit 2); " +
-            "elif [ \"\$(wc -c < '$path')\" -gt $maxBytes ]; then (exit 3); " +
-            "else base64 '$path'; fi"
-        val out = ArrayList<String>()
-        val result = shell.newJob().add(cmd).to(out).exec()
-        if (result.code == 2 || result.code == 3) {
-            throw MiHomeFailure("CACHE_UNSUPPORTED", "无法读取小米运动健康缓存，请检查 root 权限和版本")
-        }
-        if (result.code != 0) {
-            throw MiHomeFailure("ROOT_UNAVAILABLE", "root 读取小米运动健康缓存失败，请检查模块授权后重试")
-        }
-        val text = result.out.joinToString("\n").trim()
-        if (text == "MISSING") return null
-        val decoded = try {
-            Base64.getMimeDecoder().decode(text)
-        } catch (_: IllegalArgumentException) {
-            throw MiHomeFailure("CACHE_UNSUPPORTED", "无法解码小米运动健康缓存")
-        }
-        if (decoded.size > maxBytes) {
-            throw MiHomeFailure("CACHE_UNSUPPORTED", "小米运动健康缓存超出读取上限")
-        }
-        return decoded
     }
 
     internal fun parseEcoDeviceRow(
@@ -400,6 +373,11 @@ internal object MiFitnessRootReader {
             code == '-'.code
     }
 
+    private fun isDidByte(byte: Byte): Boolean {
+        val code = byte.toInt() and 0xFF
+        return isUserIdByte(byte) || code == '.'.code || code == ':'.code
+    }
+
     internal fun extractScalePrefsAuthEntry(
         scalePrefsMap: Map<String, String>,
         scalePrefsMmkv: ByteArray?,
@@ -477,7 +455,7 @@ internal object MiFitnessRootReader {
             if (matched) {
                 var pos = i + prefixBytes.size
                 val didStart = pos
-                while (pos < end && pos - didStart < 64 && isUserIdByte(mmkv[pos])) pos++
+                while (pos < end && pos - didStart < 64 && isDidByte(mmkv[pos])) pos++
                 if (pos > didStart && pos < end && mmkv[pos] == '_'.code.toByte()) {
                     pos++
                     val uidStart = pos
@@ -538,23 +516,30 @@ internal object MiFitnessRootReader {
         if (dbBytes.size < 100 || !dbBytes.copyOfRange(0, magicHeader.size).contentEquals(magicHeader)) {
             return dbBytes.copyOf()
         }
-        if (walBytes == null || walBytes.size < 32) return dbBytes.copyOf()
+        fun clearWalFlags(copy: ByteArray): ByteArray {
+            if (copy.size >= 32) {
+                copy[18] = 1
+                copy[19] = 1
+            }
+            return copy
+        }
+        if (walBytes == null || walBytes.size < 32) return clearWalFlags(dbBytes.copyOf())
 
         val bigEndianChecksum = when (readBeInt(walBytes, 0)) {
             0x377f0682 -> false
             0x377f0683 -> true
-            else -> return dbBytes.copyOf()
+            else -> return clearWalFlags(dbBytes.copyOf())
         }
         val pageSize = readBeInt(walBytes, 8)
         if (pageSize < 512 || pageSize > 65536 || (pageSize and (pageSize - 1)) != 0) {
-            return dbBytes.copyOf()
+            return clearWalFlags(dbBytes.copyOf())
         }
         val salt1 = readBeInt(walBytes, 16)
         val salt2 = readBeInt(walBytes, 20)
         val hdrCk1 = readBeInt(walBytes, 24)
         val hdrCk2 = readBeInt(walBytes, 28)
         var (s0, s1) = walChecksum(walBytes, 0, 24, 0, 0, bigEndianChecksum)
-        if (s0 != hdrCk1 || s1 != hdrCk2) return dbBytes.copyOf()
+        if (s0 != hdrCk1 || s1 != hdrCk2) return clearWalFlags(dbBytes.copyOf())
 
         val committed = HashMap<Int, ByteArray>()
         val pending = HashMap<Int, ByteArray>()
@@ -594,12 +579,12 @@ internal object MiFitnessRootReader {
 
         if (finalDbPages <= 0) {
             for (unused in committed.values) unused.fill(0)
-            return dbBytes.copyOf()
+            return clearWalFlags(dbBytes.copyOf())
         }
         val totalBytes = finalDbPages.toLong() * pageSize.toLong()
         if (totalBytes <= 0L || totalBytes > MAX_DB_SNAPSHOT_BYTES * 2L) {
             for (unused in committed.values) unused.fill(0)
-            return dbBytes.copyOf()
+            return clearWalFlags(dbBytes.copyOf())
         }
 
         val out = ByteArray(totalBytes.toInt())
@@ -611,9 +596,8 @@ internal object MiFitnessRootReader {
             }
             pageBytes.fill(0)
         }
+        clearWalFlags(out)
         if (out.size >= 32) {
-            out[18] = 1
-            out[19] = 1
             writeBeInt(out, 28, finalDbPages)
         }
         return out
@@ -659,13 +643,5 @@ internal object MiFitnessRootReader {
         buf[offset + 3] = value.toByte()
     }
 
-    internal fun normalizeMac(raw: String?): String? {
-        val trimmed = raw?.trim()?.uppercase(Locale.ROOT) ?: return null
-        if (MAC_REGEX.matches(trimmed)) return trimmed
-        val hexOnly = trimmed.replace(":", "").replace("-", "")
-        if (hexOnly.length == 12 && hexOnly.all { it in '0'..'9' || it in 'A'..'F' }) {
-            return hexOnly.chunked(2).joinToString(":")
-        }
-        return null
-    }
+    internal fun normalizeMac(raw: String?): String? = BridgeFormat.normalizeMac(raw)
 }

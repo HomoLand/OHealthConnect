@@ -1,5 +1,6 @@
 package io.github.homoland.ohealthconnect.device.ftms
 
+import io.github.homoland.ohealthconnect.BridgeFormat
 import org.json.JSONObject
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -13,11 +14,17 @@ data class AggregatedRunSnapshot(
     val elapsedTimeSec: Int,
     val isPaused: Boolean,
     val timestampMs: Long,
+    val isActivelyMoving: Boolean = !isPaused && speedKmhX100 > 0,
 )
 
 data class SeriesPoint(
     val offsetMs: Long,
     val value: Number,
+)
+
+data class ElevationDelta(
+    val timestampMs: Long,
+    val deltaMeters: Int,
 )
 
 data class FtmsSessionSummary(
@@ -36,11 +43,21 @@ data class FtmsSessionSummary(
     val totalClimbMeters: Int,
     val avgSlopePct10: Int?,
     val maxSlopePct10: Int?,
-    val minuteClimbMetersByEpochMin: Map<Long, Int>,
+    val elevationDeltas: List<ElevationDelta> = emptyList(),
 ) {
+    fun climbMetersInWindow(startTimestampMs: Long, endTimestampMs: Long = startTimestampMs + 60_000L): Int {
+        var total = 0
+        for (delta in elevationDeltas) {
+            if (delta.timestampMs in startTimestampMs until endTimestampMs) {
+                total += delta.deltaMeters
+            }
+        }
+        return total
+    }
+
     fun minuteClimbMeters(startTimestampMs: Long): Int {
-        val minuteBucket = (startTimestampMs / 60_000L) * 60_000L
-        return minuteClimbMetersByEpochMin[minuteBucket] ?: 0
+        val minuteStart = (startTimestampMs / 60_000L) * 60_000L
+        return climbMetersInWindow(minuteStart, minuteStart + 60_000L)
     }
 }
 
@@ -50,15 +67,71 @@ class FtmsSampleAggregator(
     val machineType: FtmsMachineType,
     private val sessionStartMs: Long = System.currentTimeMillis(),
 ) {
+    private class MonotonicCounter {
+        var hasValue: Boolean = false
+            private set
+        var total: Int = 0
+            private set
+        private var prevRaw: Int = -1
+        private var allowReset: Boolean = false
+
+        fun markReconnected() {
+            allowReset = true
+        }
+
+        fun reset() {
+            hasValue = false
+            total = 0
+            prevRaw = -1
+            allowReset = false
+        }
+
+        /** Updates the monotonic total from [raw] and returns the positive delta integrated on this sample. */
+        fun update(raw: Int?, ignoreZeroIfEstablished: Boolean = true): Int {
+            if (raw == null || raw < 0) return 0
+            if (prevRaw < 0) {
+                hasValue = true
+                total = raw
+                prevRaw = raw
+                allowReset = false
+                return raw
+            }
+            if (ignoreZeroIfEstablished && raw == 0 && prevRaw > 0) {
+                // Keep prevRaw and allowReset intact across transient zero packets on reconnect/coast-down.
+                return 0
+            }
+            if (raw >= prevRaw) {
+                val delta = raw - prevRaw
+                total += delta
+                prevRaw = raw
+                allowReset = false
+                return delta
+            }
+            if (allowReset) {
+                hasValue = true
+                total += raw
+                prevRaw = raw
+                allowReset = false
+                return raw
+            }
+            return 0
+        }
+    }
+
     private var lastTickMs: Long = 0L
     private var lastSeriesMs: Long = 0L
+    private var seriesOriginMs: Long = 0L
 
     private var machinePaused: Boolean = false
+    private var machineStopped: Boolean = false
+    private var pausedAtMs: Long = 0L
+    private var seenZeroSincePause: Boolean = false
+
     private var latestSpeedKmhX100: Int = 0
-    private var latestMachineDistanceMeters: Int = -1
+    private val distanceCounter = MonotonicCounter()
     private var integratedDistanceMeters: Double = 0.0
-    private var latestEnergyKcal: Int = 0
-    private var latestMachineElapsedSec: Int = -1
+    private val energyCounter = MonotonicCounter()
+    private val elapsedCounter = MonotonicCounter()
     private var syntheticElapsedSecDouble: Double = 0.0
     private var latestStepRateOrCadence: Int = 0
     private var estimatedStepCountDouble: Double = 0.0
@@ -66,13 +139,12 @@ class FtmsSampleAggregator(
     private var lastMachineHrAtMs: Long = 0L
     private var latestInclinePctX10: Int? = null
     private var latestPosElevMeters: Int = 0
-    private var prevRecordedElevMeters: Int = 0
-    private var totalClimbAccMeters: Int = 0
+    private val elevationCounter = MonotonicCounter()
     private var latestPowerWatts: Int = 0
     private var latestPaceSecPerKm: Int = 0
     private var latestResistanceLevel: Int? = null
-    private var latestMachineStepCount: Int = -1
-    private var latestFloorCount: Int = 0
+    private val stepCounter = MonotonicCounter()
+    private val floorCounter = MonotonicCounter()
 
     private val heartRateSeries = ArrayList<SeriesPoint>()
     private val slopePct10Series = ArrayList<SeriesPoint>()
@@ -80,7 +152,7 @@ class FtmsSampleAggregator(
     private val paceSeries = ArrayList<SeriesPoint>()
     private val cadenceSeries = ArrayList<SeriesPoint>()
     private val powerSeries = ArrayList<SeriesPoint>()
-    private val minuteClimbMap = LinkedHashMap<Long, Int>()
+    private val elevationDeltas = ArrayList<ElevationDelta>()
 
     private var minHr = Int.MAX_VALUE
     private var maxHr = 0
@@ -92,13 +164,110 @@ class FtmsSampleAggregator(
     private var maxSlopePct10 = Int.MIN_VALUE
 
     @Synchronized
-    fun onStatusPaused(paused: Boolean) {
+    fun onStatusPaused(paused: Boolean, nowMs: Long = System.currentTimeMillis()) {
+        val wasPaused = machinePaused
         machinePaused = paused
+        if (paused || wasPaused) {
+            lastTickMs = 0L
+        }
+        if (paused) {
+            machineStopped = false
+            pausedAtMs = nowMs
+            seenZeroSincePause = false
+            clearInstantMotion()
+        } else {
+            machineStopped = false
+            pausedAtMs = 0L
+            seenZeroSincePause = false
+        }
+    }
+
+    @Synchronized
+    fun onStatusReset(nowMs: Long = System.currentTimeMillis()) {
+        onStatusPaused(true, nowMs)
+        markCountersAllowReset()
+    }
+
+    @Synchronized
+    fun onStatusStopped(nowMs: Long = System.currentTimeMillis()) {
+        machinePaused = true
+        machineStopped = true
+        lastTickMs = 0L
+        pausedAtMs = nowMs
+        seenZeroSincePause = false
+        clearInstantMotion()
+        markCountersAllowReset()
+    }
+
+    @Synchronized
+    fun markCountersAllowReset() {
+        distanceCounter.markReconnected()
+        energyCounter.markReconnected()
+        elapsedCounter.markReconnected()
+        stepCounter.markReconnected()
+        floorCounter.markReconnected()
+        elevationCounter.markReconnected()
+    }
+
+    @Synchronized
+    fun resetForNewRun() {
+        distanceCounter.reset()
+        energyCounter.reset()
+        elapsedCounter.reset()
+        stepCounter.reset()
+        floorCounter.reset()
+        elevationCounter.reset()
+        integratedDistanceMeters = 0.0
+        syntheticElapsedSecDouble = 0.0
+        estimatedStepCountDouble = 0.0
+        lastTickMs = 0L
+        lastSeriesMs = 0L
+        seriesOriginMs = 0L
+        machinePaused = false
+        machineStopped = false
+        pausedAtMs = 0L
+        seenZeroSincePause = false
+        clearInstantMotion()
+        latestInclinePctX10 = null
+        latestPosElevMeters = 0
+        latestResistanceLevel = null
+        heartRateSeries.clear()
+        slopePct10Series.clear()
+        elevationSeries.clear()
+        paceSeries.clear()
+        cadenceSeries.clear()
+        powerSeries.clear()
+        elevationDeltas.clear()
+        minHr = Int.MAX_VALUE
+        maxHr = 0
+        hrSum = 0L
+        hrCount = 0
+        slopeSum = 0L
+        slopeCount = 0
+        maxSlopePct10 = Int.MIN_VALUE
+    }
+
+    @Synchronized
+    fun onReconnected() {
+        distanceCounter.markReconnected()
+        energyCounter.markReconnected()
+        elapsedCounter.markReconnected()
+        stepCounter.markReconnected()
+        floorCounter.markReconnected()
+        elevationCounter.markReconnected()
+        lastTickMs = 0L
+    }
+
+    private fun clearInstantMotion() {
+        latestSpeedKmhX100 = 0
+        latestStepRateOrCadence = 0
+        latestPowerWatts = 0
+        latestPaceSecPerKm = 0
     }
 
     @Synchronized
     fun onMachineHr(bpm: Int, nowMs: Long = System.currentTimeMillis()) {
-        if (bpm in 35..230) {
+        if (bpm in BridgeFormat.VALID_HR_RANGE) {
             lastMachineHrBpm = bpm
             lastMachineHrAtMs = nowMs
         }
@@ -109,6 +278,7 @@ class FtmsSampleAggregator(
         sample: FtmsSample,
         watchHrBpm: Int? = null,
         nowMs: Long = System.currentTimeMillis(),
+        watchHrIsLive: Boolean = true,
     ): AggregatedRunSnapshot {
         val dtSec = if (lastTickMs > 0L && nowMs > lastTickMs) {
             ((nowMs - lastTickMs) / 1000.0).coerceIn(0.0, 5.0)
@@ -117,152 +287,175 @@ class FtmsSampleAggregator(
         }
         lastTickMs = nowMs
 
-        sample.speedKmhX100?.let { latestSpeedKmhX100 = it }
-        sample.totalDistanceMeters?.let { if (it >= 0) latestMachineDistanceMeters = it }
-        sample.totalEnergyKcal?.let { if (it >= 0) latestEnergyKcal = it }
-        sample.elapsedTimeSec?.let { if (it > 0) latestMachineElapsedSec = it }
+        distanceCounter.update(sample.totalDistanceMeters?.takeIf { it > 0 || distanceCounter.hasValue })
+        energyCounter.update(sample.totalEnergyKcal)
+        elapsedCounter.update(sample.elapsedTimeSec?.takeIf { it > 0 })
+        val stepDelta = stepCounter.update(sample.stepCount)
+        val floorDelta = floorCounter.update(sample.floorCount)
         sample.inclinePctX10?.let { latestInclinePctX10 = it }
-        sample.instantPowerWatts?.let { if (it >= 0) latestPowerWatts = it }
-        sample.cadenceRpmOrSpm?.let { if (it >= 0) latestStepRateOrCadence = it }
-        sample.strokeRateSpm?.let { if (it > 0) latestStepRateOrCadence = it }
         sample.resistanceLevel?.let { latestResistanceLevel = it }
-        sample.stepCount?.let { if (it >= 0) latestMachineStepCount = it }
-        sample.floorCount?.let { if (it >= 0) latestFloorCount = it }
 
         sample.positiveElevationGainMeters?.let { elev ->
-            if (elev > prevRecordedElevMeters) {
-                val delta = elev - prevRecordedElevMeters
-                totalClimbAccMeters += delta
-                val bucket = (nowMs / 60_000L) * 60_000L
-                minuteClimbMap[bucket] = (minuteClimbMap[bucket] ?: 0) + delta
-                prevRecordedElevMeters = elev
+            val elevDelta = elevationCounter.update(elev)
+            if (elevDelta > 0) {
+                elevationDeltas += ElevationDelta(timestampMs = nowMs, deltaMeters = elevDelta)
             }
             latestPosElevMeters = elev
         }
 
         sample.heartRateBpm?.let { bpm ->
-            if (bpm in 35..230) {
+            if (bpm in BridgeFormat.VALID_HR_RANGE) {
                 lastMachineHrBpm = bpm
                 lastMachineHrAtMs = nowMs
             }
         }
 
-        val isMoving = latestSpeedKmhX100 > 0 || latestStepRateOrCadence > 0 || latestPowerWatts > 0
-        val paused = machinePaused && !isMoving
+        val hasMotionField = sample.speedKmhX100 != null ||
+            sample.cadenceRpmOrSpm != null ||
+            sample.strokeRateSpm != null ||
+            sample.instantPowerWatts != null ||
+            sample.stepCount != null ||
+            sample.floorCount != null
 
-        val effectiveSpeedKmhX100 = when {
-            latestSpeedKmhX100 > 0 -> latestSpeedKmhX100
-            !isMoving -> 0
-            machineType == FtmsMachineType.INDOOR_BIKE -> when {
-                latestPowerWatts > 0 -> (5.8 * Math.cbrt(latestPowerWatts.toDouble()) * 100.0).roundToInt().coerceIn(500, 6000)
-                latestStepRateOrCadence > 0 -> (latestStepRateOrCadence * 30).coerceIn(500, 4500)
-                else -> 0
+        val freshMotion = (sample.speedKmhX100 ?: 0) > 0 ||
+            (sample.cadenceRpmOrSpm ?: 0) > 0 ||
+            (sample.strokeRateSpm ?: 0) > 0 ||
+            (sample.instantPowerWatts ?: 0) > 0 ||
+            stepDelta > 0 ||
+            floorDelta > 0
+
+        if (machinePaused) {
+            if (hasMotionField && !freshMotion) {
+                seenZeroSincePause = true
+            } else if (freshMotion) {
+                val pastCoastGrace = pausedAtMs == 0L || (nowMs - pausedAtMs >= PAUSE_COAST_GRACE_MS)
+                val canResume = (!machineStopped && (seenZeroSincePause || pastCoastGrace)) ||
+                    (machineStopped && seenZeroSincePause && pastCoastGrace)
+                if (canResume) {
+                    machinePaused = false
+                    machineStopped = false
+                    pausedAtMs = 0L
+                    seenZeroSincePause = false
+                }
             }
-            machineType == FtmsMachineType.ROWER -> when {
-                latestPowerWatts > 0 -> (Math.cbrt(latestPowerWatts / 2.80) * 360.0).roundToInt().coerceIn(300, 3000)
-                latestStepRateOrCadence > 0 -> (latestStepRateOrCadence * 45).coerceIn(300, 2200)
-                else -> 0
-            }
-            machineType == FtmsMachineType.CROSS_TRAINER -> when {
-                latestStepRateOrCadence > 0 -> ((latestStepRateOrCadence / 60.0) * 0.55 * 360.0).roundToInt().coerceIn(200, 2000)
-                latestPowerWatts > 0 -> (3.0 * Math.cbrt(latestPowerWatts.toDouble()) * 100.0).roundToInt().coerceIn(200, 2000)
-                else -> 0
-            }
+        }
+
+        if (!machinePaused) {
+            sample.speedKmhX100?.let { latestSpeedKmhX100 = it }
+            sample.instantPowerWatts?.let { if (it >= 0) latestPowerWatts = it }
+            sample.cadenceRpmOrSpm?.let { if (it >= 0) latestStepRateOrCadence = it }
+            sample.strokeRateSpm?.let { if (it > 0) latestStepRateOrCadence = it }
+        } else {
+            clearInstantMotion()
+        }
+
+        val isMoving = !machinePaused &&
+            (latestSpeedKmhX100 > 0 || latestStepRateOrCadence > 0 || latestPowerWatts > 0 || stepDelta > 0 || floorDelta > 0)
+        val paused = machinePaused
+        val effectiveSpeedKmhX100 = computeEffectiveSpeedKmhX100(isMoving)
+
+        val effectiveCadence = when {
+            latestStepRateOrCadence > 0 -> latestStepRateOrCadence
+            !paused && machineType == FtmsMachineType.TREADMILL && effectiveSpeedKmhX100 > 0 ->
+                (95.0 + (effectiveSpeedKmhX100 / 100.0) * 8.0).coerceIn(90.0, 195.0).roundToInt()
             else -> 0
         }
 
-        if (!paused && dtSec > 0.0 && isMoving) {
-            if (effectiveSpeedKmhX100 > 0) {
-                // speed is 0.01 km/h => m/s is speed / 360.0
-                integratedDistanceMeters += (effectiveSpeedKmhX100 / 360.0) * dtSec
-            }
-            syntheticElapsedSecDouble += dtSec
-            if (latestStepRateOrCadence > 0) {
-                estimatedStepCountDouble += (latestStepRateOrCadence / 60.0) * dtSec
-            } else if (machineType == FtmsMachineType.TREADMILL && effectiveSpeedKmhX100 > 0) {
-                // Heuristic step cadence (~110..180 spm) when treadmill doesn't advertise cadence
-                val kmh = effectiveSpeedKmhX100 / 100.0
-                val estSpm = (95.0 + kmh * 8.0).coerceIn(90.0, 195.0)
-                latestStepRateOrCadence = estSpm.roundToInt()
-                estimatedStepCountDouble += (estSpm / 60.0) * dtSec
-            }
-        }
-
-        val rawSamplePace = sample.instantPaceSecPerKm
-        latestPaceSecPerKm = if (machineType == FtmsMachineType.TREADMILL) {
-            when {
-                effectiveSpeedKmhX100 >= 50 -> (360_000.0 / effectiveSpeedKmhX100).roundToInt()
-                rawSamplePace != null && rawSamplePace in 90..3600 -> rawSamplePace
-                else -> latestPaceSecPerKm
+        if (!paused && isMoving) {
+            if (dtSec > 0.0) {
+                if (effectiveSpeedKmhX100 > 0) {
+                    // speed is 0.01 km/h => m/s is speed / 360.0
+                    integratedDistanceMeters += (effectiveSpeedKmhX100 / 360.0) * dtSec
+                }
+                syntheticElapsedSecDouble += dtSec
+                if (effectiveCadence > 0) {
+                    estimatedStepCountDouble += (effectiveCadence / 60.0) * dtSec
+                }
             }
         } else {
-            when {
-                rawSamplePace != null && rawSamplePace in 60..3600 -> rawSamplePace
-                effectiveSpeedKmhX100 >= 50 -> (360_000.0 / effectiveSpeedKmhX100).roundToInt()
-                else -> latestPaceSecPerKm
-            }
+            lastTickMs = 0L
+        }
+
+        latestPaceSecPerKm = if (paused || (effectiveSpeedKmhX100 < 50 && sample.instantPaceSecPerKm == null)) {
+            0
+        } else {
+            resolvePaceSecPerKm(sample.instantPaceSecPerKm, effectiveSpeedKmhX100)
         }
 
         val effectiveElapsedSec = when {
-            latestMachineElapsedSec > 0 -> latestMachineElapsedSec
+            elapsedCounter.total > 0 -> elapsedCounter.total
             syntheticElapsedSecDouble >= 1.0 -> syntheticElapsedSecDouble.roundToInt()
             isMoving -> 1
             else -> 0
         }
 
-        val effectiveSteps = if (latestMachineStepCount >= 0) {
-            latestMachineStepCount
+        val effectiveSteps = if (stepCounter.hasValue) {
+            stepCounter.total
         } else {
             estimatedStepCountDouble.roundToInt()
         }
 
         val effectiveDistance = when {
-            latestMachineDistanceMeters >= 0 -> latestMachineDistanceMeters
-            machineType == FtmsMachineType.STAIR_CLIMBER || machineType == FtmsMachineType.STEP_CLIMBER -> {
-                val fromClimb = max(max(totalClimbAccMeters * 4, latestFloorCount * 12), effectiveSteps / 2)
+            distanceCounter.hasValue -> distanceCounter.total
+            machineType.isClimber -> {
+                val fromClimb = max(max(elevationCounter.total * 4, floorCounter.total * 12), effectiveSteps / 2)
                 max(fromClimb, integratedDistanceMeters.roundToInt())
             }
             else -> integratedDistanceMeters.roundToInt()
         }
 
-        val freshMachineHr = if (nowMs - lastMachineHrAtMs <= 10_000L && lastMachineHrBpm in 35..230) {
+        val freshMachineHr = if (nowMs - lastMachineHrAtMs <= 10_000L && lastMachineHrBpm in BridgeFormat.VALID_HR_RANGE) {
             lastMachineHrBpm
         } else {
             0
         }
+        val validWatchHr = watchHrBpm?.takeIf { it in BridgeFormat.VALID_HR_RANGE }
         val effectiveHr = when {
+            watchHrIsLive && validWatchHr != null -> validWatchHr
             freshMachineHr > 0 -> freshMachineHr
-            watchHrBpm != null && watchHrBpm in 35..230 -> watchHrBpm
+            validWatchHr != null -> validWatchHr
             else -> 0
         }
 
         if (effectiveElapsedSec > 0 && (lastSeriesMs == 0L || nowMs - lastSeriesMs >= 1000L)) {
             lastSeriesMs = nowMs
-            val offsetMs = (nowMs - sessionStartMs).coerceAtLeast(0L)
-            if (effectiveHr in 35..230) {
+            if (seriesOriginMs == 0L) {
+                val shouldBackfill = (effectiveElapsedSec > 60 && effectiveDistance > 0) || effectiveElapsedSec <= 5
+                val anchored = if (shouldBackfill) {
+                    nowMs - effectiveElapsedSec * 1000L
+                } else {
+                    nowMs
+                }
+                val preWaitMs = anchored - sessionStartMs
+                seriesOriginMs = if (kotlin.math.abs(preWaitMs) > PRE_WORKOUT_IDLE_GRACE_MS) anchored else sessionStartMs
+            }
+            val offsetMs = (nowMs - seriesOriginMs).coerceAtLeast(0L)
+            if (effectiveHr in BridgeFormat.VALID_HR_RANGE) {
                 heartRateSeries += SeriesPoint(offsetMs, effectiveHr)
                 minHr = minOf(minHr, effectiveHr)
                 maxHr = maxOf(maxHr, effectiveHr)
                 hrSum += effectiveHr
                 hrCount++
             }
-            latestInclinePctX10?.let { inc ->
-                slopePct10Series += SeriesPoint(offsetMs, inc)
-                slopeSum += inc
-                slopeCount++
-                maxSlopePct10 = maxOf(maxSlopePct10, inc)
-            }
-            if (totalClimbAccMeters > 0 || latestPosElevMeters > 0) {
-                elevationSeries += SeriesPoint(offsetMs, max(totalClimbAccMeters, latestPosElevMeters))
-            }
-            if (latestPaceSecPerKm > 0) {
-                paceSeries += SeriesPoint(offsetMs, latestPaceSecPerKm)
-            }
-            if (latestStepRateOrCadence > 0) {
-                cadenceSeries += SeriesPoint(offsetMs, latestStepRateOrCadence)
-            }
-            if (latestPowerWatts > 0) {
-                powerSeries += SeriesPoint(offsetMs, latestPowerWatts)
+            if (!paused) {
+                latestInclinePctX10?.let { inc ->
+                    slopePct10Series += SeriesPoint(offsetMs, inc)
+                    slopeSum += inc
+                    slopeCount++
+                    maxSlopePct10 = maxOf(maxSlopePct10, inc)
+                }
+                if (elevationCounter.total > 0 || latestPosElevMeters > 0) {
+                    elevationSeries += SeriesPoint(offsetMs, max(elevationCounter.total, latestPosElevMeters))
+                }
+                if (latestPaceSecPerKm > 0) {
+                    paceSeries += SeriesPoint(offsetMs, latestPaceSecPerKm)
+                }
+                if (effectiveCadence > 0) {
+                    cadenceSeries += SeriesPoint(offsetMs, effectiveCadence)
+                }
+                if (latestPowerWatts > 0) {
+                    powerSeries += SeriesPoint(offsetMs, latestPowerWatts)
+                }
             }
         }
 
@@ -270,12 +463,18 @@ class FtmsSampleAggregator(
             totalDistanceMeters = effectiveDistance,
             speedKmhX100 = effectiveSpeedKmhX100,
             stepCount = effectiveSteps,
-            totalEnergyKcal = latestEnergyKcal,
+            totalEnergyKcal = energyCounter.total,
             heartRateBpm = effectiveHr,
             elapsedTimeSec = effectiveElapsedSec,
             isPaused = paused,
             timestampMs = nowMs,
+            isActivelyMoving = isMoving,
         )
+    }
+
+    companion object {
+        private const val PAUSE_COAST_GRACE_MS = 5_000L
+        private const val PRE_WORKOUT_IDLE_GRACE_MS = 5_000L
     }
 
     @Synchronized
@@ -292,10 +491,10 @@ class FtmsSampleAggregator(
         avgHeartRate = if (hrCount > 0) (hrSum.toDouble() / hrCount).roundToInt() else 0,
         maxHeartRate = maxHr,
         minHeartRate = if (minHr == Int.MAX_VALUE) 0 else minHr,
-        totalClimbMeters = max(totalClimbAccMeters, latestPosElevMeters),
+        totalClimbMeters = max(elevationCounter.total, latestPosElevMeters),
         avgSlopePct10 = if (slopeCount > 0) (slopeSum.toDouble() / slopeCount).roundToInt() else null,
         maxSlopePct10 = if (slopeCount > 0 && maxSlopePct10 != Int.MIN_VALUE) maxSlopePct10 else null,
-        minuteClimbMetersByEpochMin = LinkedHashMap(minuteClimbMap),
+        elevationDeltas = elevationDeltas.toList(),
     )
 
     @Synchronized
@@ -309,20 +508,16 @@ class FtmsSampleAggregator(
             val abs = kotlin.math.abs(inc)
             parts += "坡度 $sign${abs / 10}.${abs % 10}%"
         }
-        val climb = max(totalClimbAccMeters, latestPosElevMeters)
+        val climb = max(elevationCounter.total, latestPosElevMeters)
         if (climb > 0) {
             parts += "爬升 $climb m"
         }
-        if ((machineType == FtmsMachineType.STAIR_CLIMBER || machineType == FtmsMachineType.STEP_CLIMBER) && latestFloorCount > 0) {
-            parts += "$latestFloorCount 层"
+        if (machineType.isClimber && floorCounter.total > 0) {
+            parts += "${floorCounter.total} 层"
         }
         if (machineType == FtmsMachineType.ROWER && latestStepRateOrCadence > 0) {
             parts += "桨频 $latestStepRateOrCadence spm"
-        } else if ((machineType == FtmsMachineType.CROSS_TRAINER ||
-                machineType == FtmsMachineType.INDOOR_BIKE ||
-                machineType == FtmsMachineType.STAIR_CLIMBER ||
-                machineType == FtmsMachineType.STEP_CLIMBER) && latestStepRateOrCadence > 0
-        ) {
+        } else if (machineType.usesCadenceLabel && latestStepRateOrCadence > 0) {
             parts += "踏频 $latestStepRateOrCadence"
         }
         if (latestPowerWatts > 0) {
@@ -335,6 +530,44 @@ class FtmsSampleAggregator(
         }
         return if (parts.isEmpty()) null else parts.joinToString(" · ")
     }
+
+    private fun computeEffectiveSpeedKmhX100(isMoving: Boolean): Int {
+        if (latestSpeedKmhX100 > 0) return latestSpeedKmhX100
+        if (!isMoving) return 0
+        return when (machineType) {
+            FtmsMachineType.INDOOR_BIKE -> when {
+                latestPowerWatts > 0 -> (5.8 * Math.cbrt(latestPowerWatts.toDouble()) * 100.0).roundToInt().coerceIn(500, 6000)
+                latestStepRateOrCadence > 0 -> (latestStepRateOrCadence * 30).coerceIn(500, 4500)
+                else -> 0
+            }
+            FtmsMachineType.ROWER -> when {
+                latestPowerWatts > 0 -> (Math.cbrt(latestPowerWatts / 2.80) * 360.0).roundToInt().coerceIn(300, 3000)
+                latestStepRateOrCadence > 0 -> (latestStepRateOrCadence * 45).coerceIn(300, 2200)
+                else -> 0
+            }
+            FtmsMachineType.CROSS_TRAINER -> when {
+                latestStepRateOrCadence > 0 -> ((latestStepRateOrCadence / 60.0) * 0.55 * 360.0).roundToInt().coerceIn(200, 2000)
+                latestPowerWatts > 0 -> (3.0 * Math.cbrt(latestPowerWatts.toDouble()) * 100.0).roundToInt().coerceIn(200, 2000)
+                else -> 0
+            }
+            else -> 0
+        }
+    }
+
+    private fun resolvePaceSecPerKm(rawSamplePace: Int?, effectiveSpeedKmhX100: Int): Int =
+        if (machineType == FtmsMachineType.TREADMILL) {
+            when {
+                effectiveSpeedKmhX100 >= 50 -> (360_000.0 / effectiveSpeedKmhX100).roundToInt()
+                rawSamplePace != null && rawSamplePace in 90..3600 -> rawSamplePace
+                else -> latestPaceSecPerKm
+            }
+        } else {
+            when {
+                rawSamplePace != null && rawSamplePace in 60..3600 -> rawSamplePace
+                effectiveSpeedKmhX100 >= 50 -> (360_000.0 / effectiveSpeedKmhX100).roundToInt()
+                else -> latestPaceSecPerKm
+            }
+        }
 }
 
 /** Serializes enriched FTMS series into OPPO Health `OneTimeSport.data` and `TrackMetaData`. */
@@ -359,10 +592,8 @@ object FtmsSportPayloadBuilder {
         if (!obj.has("pace")) {
             formatSeriesCsv("pace", summary.paceSeries)?.let { obj.put("pace", it) }
         }
-        if (summary.machineType == FtmsMachineType.CROSS_TRAINER) {
-            formatSeriesCsv("ellipticalFreq", summary.cadenceSeries)?.let { obj.put("ellipticalFreq", it) }
-        } else if (summary.machineType == FtmsMachineType.ROWER) {
-            formatSeriesCsv("rowingFreq", summary.cadenceSeries)?.let { obj.put("rowingFreq", it) }
+        summary.machineType.oppoFreqSeriesKey?.let { key ->
+            formatSeriesCsv(key, summary.cadenceSeries)?.let { obj.put(key, it) }
         }
         if (summary.powerSeries.isNotEmpty()) {
             formatSeriesCsv("runningPower", summary.powerSeries)?.let { obj.put("runningPower", it) }
