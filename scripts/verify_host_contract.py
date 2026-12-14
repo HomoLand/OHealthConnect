@@ -150,6 +150,34 @@ REQUIRED = {
     'com.heytap.health.dataShare.healthconnect.data.HCDailyActivityStore': {
         'a(Landroidx/health/connect/client/HealthConnectClient;JJLkotlin/coroutines/jvm/internal/ContinuationImpl;)Ljava/lang/Object;',
     },
+    'com.heytap.health.dataShare.healthconnect.data.HCSleepDataStore': {
+        'a(Landroidx/health/connect/client/HealthConnectClient;JJLkotlin/coroutines/jvm/internal/ContinuationImpl;)Ljava/lang/Object;',
+    },
+    'com.heytap.health.dataShare.healthconnect.data.HCWorkoutStore': {
+        'a(Landroidx/health/connect/client/HealthConnectClient;JJLkotlin/coroutines/jvm/internal/ContinuationImpl;)Ljava/lang/Object;',
+    },
+    'com.heytap.health.dataShare.healthconnect.data.t': {
+        'c(I)I',
+        'e(Landroidx/health/connect/client/HealthConnectClient;Ljava/util/List;JLkotlin/coroutines/jvm/internal/ContinuationImpl;)Ljava/lang/Object;',
+    },
+    'com.heytap.databaseengineservice.store.business.OneTimeSportStore': {
+        'b(Ljava/util/List;)I',
+    },
+    'com.heytap.databaseengineservice.store.business.SleepStore': {
+        'b(Ljava/util/List;)I',
+    },
+    'com.heytap.databaseengineservice.store.business.SportDataDetailStore': {
+        'b(Ljava/util/List;)I',
+    },
+    'com.heytap.databaseengine.model.Sleep': {
+        'getSsoid()Ljava/lang/String;',
+        'getDeviceUniqueId()Ljava/lang/String;',
+        'getStartTimestamp()J',
+        'getEndTimestamp()J',
+        'getSleepType()I',
+        'getSleepState()I',
+        'getDisplay()I',
+    },
     'com.heytap.databaseengine.api.SportHealthDataAPI': {
         'getInstance()Lcom/heytap/databaseengine/api/ISportHealthDataAPI;',
         'readSportHealthData(Lcom/heytap/databaseengine/option/DataReadOption;)Lio/reactivex/rxjava3/core/Observable;',
@@ -205,6 +233,7 @@ REQUIRED = {
     'com.heytap.databaseengine.model.HeartRate': {
         'getDataCreatedTimestamp()J',
         'getHeartRateValue()I',
+        'getHeartRateType()I',
         'getDisplay()I',
         'getDeviceUniqueId()Ljava/lang/String;',
     },
@@ -215,13 +244,17 @@ REQUIRED = {
         'getDeviceUniqueId()Ljava/lang/String;',
     },
     'com.heytap.databaseengine.model.SportDataDetail': {
+        'getSsoid()Ljava/lang/String;',
         'getStartTimestamp()J',
         'getEndTimestamp()J',
+        'getSteps()I',
+        'getCalories()J',
         'getDistance()I',
         'getDisplay()I',
         'getWorkout()I',
         'getDeviceType()Ljava/lang/String;',
         'getDeviceUniqueId()Ljava/lang/String;',
+        'getTimezone()Ljava/lang/String;',
         'setSportMode(I)V',
         'setAltitudeOffset(I)V',
     },
@@ -394,6 +427,7 @@ REQUIRED = {
         'onCreate(Landroid/os/Bundle;)V',
     },
     'com.heytap.sports.move.treadmill.ui.treadmill.SportDeviceConnectionActivity': {
+        'b6(Lcom/heytap/sports/move/treadmill/ui/treadmill/SportDeviceConnectionActivity;)V',
         'e6()V',
         'onCreate(Landroid/os/Bundle;)V',
         'onNewIntent(Landroid/content/Intent;)V',
@@ -424,6 +458,10 @@ REQUIRED = {
         'b(Lcom/heytap/sports/move/treadmill/manager/g;)Lcom/heytap/databaseengine/model/OneTimeSport;',
     },
     'com.heytap.databaseengine.model.OneTimeSport': {
+        'getSsoid()Ljava/lang/String;',
+        'getStartTimestamp()J',
+        'getEndTimestamp()J',
+        'getDisplay()I',
         'getData()Ljava/lang/String;',
         'setData(Ljava/lang/String;)V',
         'getMetaData()Ljava/lang/String;',
@@ -502,7 +540,9 @@ REQUIRED = {
         'onPreferenceClick(Landroidx/preference/Preference;)Z',
     },
     'com.heytap.sports.move.treadmill.ui.treadmill.TreadmillRunningActivity': {
+        'e6()V',
         'j6(Lcom/heytap/sports/move/treadmill/manager/RunData;)V',
+        'onDestroy()V',
     },
 }
 

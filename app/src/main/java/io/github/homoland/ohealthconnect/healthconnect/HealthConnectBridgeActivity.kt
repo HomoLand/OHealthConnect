@@ -2,6 +2,7 @@ package io.github.homoland.ohealthconnect.healthconnect
 
 import android.app.Activity
 import android.app.ActivityManager
+import android.app.AlertDialog
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.ComponentName
@@ -24,18 +25,24 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
+import android.text.InputFilter
+import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.view.inputmethod.EditorInfo
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import io.github.homoland.ohealthconnect.BridgeConstants
 import io.github.homoland.ohealthconnect.hook.oppo.HealthConnectHook
 import java.text.SimpleDateFormat
@@ -59,6 +66,11 @@ class HealthConnectBridgeActivity : Activity() {
             } else {
                 PackageManager.COMPONENT_ENABLED_STATE_ENABLED
             }
+
+        internal fun parseCustomLookbackDays(raw: String): Int? =
+            raw.trim()
+                .toIntOrNull()
+                ?.takeIf { it in HealthConnectSyncPolicy.MIN_LOOKBACK_DAYS..HealthConnectSyncPolicy.MAX_LOOKBACK_DAYS }
     }
 
     private data class PermissionEntry(
@@ -105,6 +117,7 @@ class HealthConnectBridgeActivity : Activity() {
     private var statusReceiverRegistered: Boolean = false
     private var lastAutoSyncRequestMs: Long = 0L
     private var lastRequestedPermissions: Set<String> = emptySet()
+    private var activeDialog: AlertDialog? = null
 
     private val renderRunnable = Runnable {
         if (!isFinishing && !isDestroyed) render()
@@ -169,15 +182,22 @@ class HealthConnectBridgeActivity : Activity() {
                 ),
                 stageLabel = intent.getStringExtra(HealthConnectSyncStatus.EXTRA_STAGE_LABEL).orEmpty(),
                 fullBackfill = intent.getBooleanExtra(HealthConnectSyncStatus.EXTRA_FULL_BACKFILL, false),
+                lookbackDays = intent.getIntExtra(
+                    HealthConnectSyncStatus.EXTRA_LOOKBACK_DAYS,
+                    HealthConnectSyncPolicy.DEFAULT_LOOKBACK_DAYS,
+                ),
                 hostWritten = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_HOST_WRITTEN, 0),
                 companionWritten = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_COMPANION_WRITTEN, 0),
                 hrvCount = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_HRV_COUNT, 0),
                 scaleHostCount = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_SCALE_HOST_COUNT, 0),
                 spo2Count = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_SPO2_COUNT, 0),
                 hrCount = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_HR_COUNT, 0),
+                sleepCount = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_SLEEP_COUNT, 0),
+                dailyActivityCount = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_DAILY_ACTIVITY_COUNT, 0),
                 distanceCount = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_DISTANCE_COUNT, 0),
                 scaleCompanionCount = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_SCALE_COMPANION_COUNT, 0),
                 skinTempCount = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_SKIN_TEMP_COUNT, 0),
+                cleanedCount = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_CLEANED_COUNT, 0),
                 failedStages = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_FAILED_STAGES, 0),
                 errorMessage = intent.getStringExtra(HealthConnectSyncStatus.EXTRA_ERROR_MESSAGE),
             )
@@ -186,7 +206,8 @@ class HealthConnectBridgeActivity : Activity() {
             syncStatus = snapshot
             if (snapshot.isRunning) {
                 mainHandler.removeCallbacks(stallTimeoutRunnable)
-                mainHandler.postDelayed(stallTimeoutRunnable, 45_000L)
+                val timeoutMs = if (snapshot.fullBackfill && snapshot.lookbackDays > 30) 120_000L else 45_000L
+                mainHandler.postDelayed(stallTimeoutRunnable, timeoutMs)
             } else {
                 mainHandler.removeCallbacks(stallTimeoutRunnable)
                 activeRequestId = null
@@ -234,22 +255,31 @@ class HealthConnectBridgeActivity : Activity() {
                     totalSteps = savedInstanceState.getInt("hc_total_steps", HealthConnectSyncStatus.TOTAL_STEPS),
                     stageLabel = savedInstanceState.getString("hc_stage").orEmpty(),
                     fullBackfill = savedInstanceState.getBoolean("hc_full", false),
+                    lookbackDays = savedInstanceState.getInt("hc_days", HealthConnectSyncPolicy.DEFAULT_LOOKBACK_DAYS),
                     hostWritten = savedInstanceState.getInt("hc_host_written", 0),
                     companionWritten = savedInstanceState.getInt("hc_comp_written", 0),
                     hrvCount = savedInstanceState.getInt("hc_hrv", 0),
                     scaleHostCount = savedInstanceState.getInt("hc_scale_host", 0),
                     spo2Count = savedInstanceState.getInt("hc_spo2", 0),
                     hrCount = savedInstanceState.getInt("hc_hr", 0),
+                    sleepCount = savedInstanceState.getInt("hc_sleep", 0),
+                    dailyActivityCount = savedInstanceState.getInt("hc_daily", 0),
                     distanceCount = savedInstanceState.getInt("hc_dist", 0),
                     scaleCompanionCount = savedInstanceState.getInt("hc_scale_comp", 0),
                     skinTempCount = savedInstanceState.getInt("hc_skin_temp", 0),
+                    cleanedCount = savedInstanceState.getInt("hc_cleaned", 0),
                     failedStages = savedInstanceState.getInt("hc_failed", 0),
                     errorMessage = savedInstanceState.getString("hc_err"),
                 )
             }
             if (activeRequestId != null) {
                 if (syncAckReceived) {
-                    mainHandler.postDelayed(stallTimeoutRunnable, 45_000L)
+                    val timeoutMs = if (syncStatus?.fullBackfill == true && (syncStatus?.lookbackDays ?: 30) > 30) {
+                        120_000L
+                    } else {
+                        45_000L
+                    }
+                    mainHandler.postDelayed(stallTimeoutRunnable, timeoutMs)
                 } else {
                     mainHandler.postDelayed(ackTimeoutRunnable, 6_000L)
                 }
@@ -282,21 +312,26 @@ class HealthConnectBridgeActivity : Activity() {
             outState.putInt("hc_total_steps", snap.totalSteps)
             outState.putString("hc_stage", snap.stageLabel)
             outState.putBoolean("hc_full", snap.fullBackfill)
+            outState.putInt("hc_days", snap.lookbackDays)
             outState.putInt("hc_host_written", snap.hostWritten)
             outState.putInt("hc_comp_written", snap.companionWritten)
             outState.putInt("hc_hrv", snap.hrvCount)
             outState.putInt("hc_scale_host", snap.scaleHostCount)
             outState.putInt("hc_spo2", snap.spo2Count)
             outState.putInt("hc_hr", snap.hrCount)
+            outState.putInt("hc_sleep", snap.sleepCount)
+            outState.putInt("hc_daily", snap.dailyActivityCount)
             outState.putInt("hc_dist", snap.distanceCount)
             outState.putInt("hc_scale_comp", snap.scaleCompanionCount)
             outState.putInt("hc_skin_temp", snap.skinTempCount)
+            outState.putInt("hc_cleaned", snap.cleanedCount)
             outState.putInt("hc_failed", snap.failedStages)
             snap.errorMessage?.let { outState.putString("hc_err", it) }
         }
     }
 
     override fun onDestroy() {
+        dismissActiveDialog()
         mainHandler.removeCallbacks(ackTimeoutRunnable)
         mainHandler.removeCallbacks(stallTimeoutRunnable)
         mainHandler.removeCallbacks(renderRunnable)
@@ -442,9 +477,22 @@ class HealthConnectBridgeActivity : Activity() {
         }
     }
 
-    private fun requestHostSync(showFeedback: Boolean, fullBackfill: Boolean = false) {
-        if (Build.VERSION.SDK_INT < 34) return
-        if (showFeedback && syncStatus?.isRunning == true) return
+    private fun dismissActiveDialog() {
+        val current = activeDialog
+        activeDialog = null
+        if (current != null && current.isShowing) {
+            runCatching { current.dismiss() }
+        }
+    }
+
+    private fun requestHostSync(
+        showFeedback: Boolean,
+        fullBackfill: Boolean = false,
+        lookbackDays: Int = HealthConnectSyncPolicy.DEFAULT_LOOKBACK_DAYS,
+    ): Boolean {
+        if (Build.VERSION.SDK_INT < 34) return false
+        if (showFeedback && syncStatus?.isRunning == true) return false
+        val clampedDays = HealthConnectSyncPolicy.clampLookbackDays(lookbackDays)
 
         val requestId = UUID.randomUUID().toString()
         val callerProof = PendingIntent.getBroadcast(
@@ -458,6 +506,7 @@ class HealthConnectBridgeActivity : Activity() {
                 .setPackage(BridgeConstants.TARGET_PACKAGE)
                 .putExtra(HealthConnectHook.EXTRA_CALLER_PROOF, callerProof)
                 .putExtra(HealthConnectHook.EXTRA_FULL_BACKFILL, fullBackfill)
+                .putExtra(HealthConnectHook.EXTRA_LOOKBACK_DAYS, clampedDays)
                 .putExtra(HealthConnectHook.EXTRA_REQUEST_ID, requestId)
                 .putExtra(HealthConnectHook.EXTRA_EMIT_STATUS, showFeedback)
             val options = android.app.BroadcastOptions.makeBasic().setShareIdentityEnabled(true).toBundle()
@@ -477,9 +526,102 @@ class HealthConnectBridgeActivity : Activity() {
             mainHandler.removeCallbacks(stallTimeoutRunnable)
             activeRequestId = requestId
             syncAckReceived = false
-            syncStatus = SyncProgressSnapshot.connecting(fullBackfill)
+            syncStatus = SyncProgressSnapshot.connecting(fullBackfill, clampedDays)
             render()
             mainHandler.postDelayed(ackTimeoutRunnable, 6_000L)
+        }
+        return dispatched
+    }
+
+    private fun showHistoryBackfillDialog() {
+        if (isFinishing || isDestroyed) return
+        dismissActiveDialog()
+        val presets = HealthConnectSyncPolicy.PRESET_LOOKBACK_DAYS
+        val labels = (presets.map { days ->
+            if (days >= 365) "近 1 年" else "近 $days 天"
+        } + "自定义天数...").toTypedArray()
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("同步历史数据")
+            .setItems(labels) { _, which ->
+                if (which < presets.size) {
+                    val days = presets[which]
+                    if (requestHostSync(showFeedback = true, fullBackfill = true, lookbackDays = days)) {
+                        HealthConnectCompanionStore.setLastLookbackDays(this, days)
+                    }
+                } else {
+                    showCustomDaysDialog()
+                }
+            }
+            .setNegativeButton("取消", null)
+            .create()
+        dialog.setOnDismissListener {
+            if (activeDialog === dialog) activeDialog = null
+        }
+        activeDialog = dialog
+        dialog.show()
+    }
+
+    private fun showCustomDaysDialog() {
+        if (isFinishing || isDestroyed) return
+        dismissActiveDialog()
+        val builder = AlertDialog.Builder(this)
+        val dialogContext = builder.context
+        val p = palette()
+        val input = EditText(dialogContext).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            isSingleLine = true
+            filters = arrayOf(InputFilter.LengthFilter(4))
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            setTextColor(p.textPrimary)
+            setHintTextColor(p.textSecondary)
+            setText(HealthConnectCompanionStore.lastLookbackDays(this@HealthConnectBridgeActivity).toString())
+            setSelection(text.length)
+            hint = "请输入 ${HealthConnectSyncPolicy.MIN_LOOKBACK_DAYS} ~ ${HealthConnectSyncPolicy.MAX_LOOKBACK_DAYS} 天"
+        }
+        val container = LinearLayout(dialogContext).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+            addView(input)
+        }
+        val dialog = builder
+            .setTitle("自定义回溯天数")
+            .setMessage("输入需要重新同步的历史天数，范围 ${HealthConnectSyncPolicy.MIN_LOOKBACK_DAYS} ~ ${HealthConnectSyncPolicy.MAX_LOOKBACK_DAYS} 天")
+            .setView(container)
+            .setPositiveButton("开始同步", null)
+            .setNegativeButton("取消", null)
+            .create()
+        dialog.setOnDismissListener {
+            if (activeDialog === dialog) activeDialog = null
+        }
+        activeDialog = dialog
+        dialog.show()
+
+        val submitDays = {
+            val days = parseCustomLookbackDays(input.text?.toString().orEmpty())
+            if (days == null) {
+                val msg = "请输入 ${HealthConnectSyncPolicy.MIN_LOOKBACK_DAYS} ~ ${HealthConnectSyncPolicy.MAX_LOOKBACK_DAYS} 之间的整数"
+                input.error = msg
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            } else {
+                input.error = null
+                if (requestHostSync(showFeedback = true, fullBackfill = true, lookbackDays = days)) {
+                    HealthConnectCompanionStore.setLastLookbackDays(this, days)
+                }
+                dialog.dismiss()
+            }
+        }
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+            submitDays()
+        }
+        input.setOnEditorActionListener { _, actionId, event ->
+            val isDone = actionId == EditorInfo.IME_ACTION_DONE ||
+                (actionId == EditorInfo.IME_NULL && event?.action == KeyEvent.ACTION_DOWN && event?.keyCode == KeyEvent.KEYCODE_ENTER)
+            if (isDone) {
+                submitDays()
+                true
+            } else {
+                false
+            }
         }
     }
 
@@ -665,6 +807,27 @@ class HealthConnectBridgeActivity : Activity() {
             )
         }
 
+        contentLayout.addView(sectionHeader("有氧器材", "", p, topMarginDp = 22))
+        val cardioCard = cardContainer(p)
+        val bleHrsEnabled = HealthConnectCompanionStore.isBleHrsBroadcastEnabled(this)
+        cardioCard.addView(
+            settingRow(
+                title = "蓝牙心率广播",
+                subtitle = if (bleHrsEnabled) {
+                    "连接有氧器材时向器材广播手表心率，周围蓝牙设备可见"
+                } else {
+                    "开启后，连接有氧器材时向外广播手表心率，周围蓝牙设备可见"
+                },
+                p = p,
+                badgeText = if (bleHrsEnabled) "已开启" else "已关闭",
+                badgeTone = if (bleHrsEnabled) BadgeTone.OK else BadgeTone.NEUTRAL,
+            ) {
+                HealthConnectCompanionStore.setBleHrsBroadcastEnabled(this, !bleHrsEnabled)
+                render()
+            },
+        )
+        contentLayout.addView(cardioCard)
+
         contentLayout.addView(sectionHeader("相关设置", "", p, topMarginDp = 22))
         val settingsCard = cardContainer(p)
         val launcherVisible = isLauncherIconVisible()
@@ -689,9 +852,9 @@ class HealthConnectBridgeActivity : Activity() {
             settingRow(
                 title = "从最近任务隐藏",
                 subtitle = if (excludeFromRecents) {
-                    "已隐藏，退出后不会出现在最近任务列表中，可避免误划清理"
+                    "退出后不显示在最近任务列表，避免误划清理"
                 } else {
-                    "开启后不显示在最近任务列表，避免误划清理（隐藏后无法下拉锁定）"
+                    "隐藏后不显示在最近任务列表，避免误划清理"
                 },
                 p = p,
                 badgeText = if (excludeFromRecents) "已隐藏" else "已显示",
@@ -732,10 +895,10 @@ class HealthConnectBridgeActivity : Activity() {
             settingsCard.addView(
                 settingRow(
                     title = "同步历史数据",
-                    subtitle = "重新同步近 30 天 HRV、心率、血氧、距离、体脂秤与腕温数据",
+                    subtitle = "选择回溯天数重新同步，并修复睡眠漏传与步数/热量重叠",
                     p = p,
                 ) {
-                    if (!isSyncing) requestHostSync(showFeedback = true, fullBackfill = true)
+                    if (!isSyncing) showHistoryBackfillDialog()
                 }.apply {
                     isEnabled = !isSyncing
                     isClickable = !isSyncing

@@ -11,6 +11,8 @@ internal object HealthConnectCompanionStore {
     private const val KEY_LAST_INSERTED = "last_inserted_count"
     private const val KEY_BG_IPC_BLOCKED_MS = "bg_ipc_blocked_ms"
     private const val KEY_EXCLUDE_FROM_RECENTS = "exclude_from_recents"
+    private const val KEY_BLE_HRS_BROADCAST_ENABLED = "ble_hrs_broadcast_enabled"
+    private const val KEY_LAST_LOOKBACK_DAYS = "last_lookback_days"
 
     fun load(context: Context): CompanionSyncPayload {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -131,6 +133,29 @@ internal object HealthConnectCompanionStore {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_EXCLUDE_FROM_RECENTS, exclude)
+            .commit()
+    }
+
+    fun isBleHrsBroadcastEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_BLE_HRS_BROADCAST_ENABLED, false)
+
+    fun setBleHrsBroadcastEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_BLE_HRS_BROADCAST_ENABLED, enabled)
+            .commit()
+    }
+
+    fun lastLookbackDays(context: Context): Int =
+        HealthConnectSyncPolicy.clampLookbackDays(
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getInt(KEY_LAST_LOOKBACK_DAYS, HealthConnectSyncPolicy.DEFAULT_LOOKBACK_DAYS),
+        )
+
+    fun setLastLookbackDays(context: Context, days: Int) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_LAST_LOOKBACK_DAYS, HealthConnectSyncPolicy.clampLookbackDays(days))
             .commit()
     }
 

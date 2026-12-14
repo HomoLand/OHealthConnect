@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import android.health.connect.HealthConnectException
 import android.health.connect.HealthConnectManager
 import android.health.connect.InsertRecordsResponse
+import android.health.connect.RecordIdFilter
 import android.health.connect.datatypes.BasalMetabolicRateRecord
 import android.health.connect.datatypes.BodyFatRecord
 import android.health.connect.datatypes.BodyWaterMassRecord
@@ -17,7 +18,11 @@ import android.health.connect.datatypes.LeanBodyMassRecord
 import android.health.connect.datatypes.Metadata
 import android.health.connect.datatypes.OxygenSaturationRecord
 import android.health.connect.datatypes.Record
+import android.health.connect.datatypes.SleepSessionRecord
+import android.health.connect.datatypes.StepsRecord
+import android.health.connect.datatypes.TotalCaloriesBurnedRecord
 import android.health.connect.datatypes.WeightRecord
+import android.health.connect.datatypes.units.Energy
 import android.health.connect.datatypes.units.Length
 import android.health.connect.datatypes.units.Mass
 import android.health.connect.datatypes.units.Percentage
@@ -38,6 +43,10 @@ internal object PlatformHealthConnectApi34 {
     const val PERM_HEART_RATE = "android.permission.health.WRITE_HEART_RATE"
     const val PERM_SPO2 = "android.permission.health.WRITE_OXYGEN_SATURATION"
     const val PERM_DISTANCE = "android.permission.health.WRITE_DISTANCE"
+    const val PERM_SLEEP = "android.permission.health.WRITE_SLEEP"
+    const val PERM_STEPS = "android.permission.health.WRITE_STEPS"
+    const val PERM_TOTAL_CALORIES = "android.permission.health.WRITE_TOTAL_CALORIES_BURNED"
+    const val PERM_EXERCISE = "android.permission.health.WRITE_EXERCISE"
 
     const val PERM_LEAN_BODY_MASS = "android.permission.health.WRITE_LEAN_BODY_MASS"
     const val PERM_BONE_MASS = "android.permission.health.WRITE_BONE_MASS"
@@ -384,11 +393,170 @@ internal object PlatformHealthConnectApi34 {
         Mass.fromGrams(requireNotNull(sample.bodyWaterMassKg) * 1000.0),
     ).setZoneOffset(ZoneOffset.ofTotalSeconds(sample.zoneOffsetSeconds)).build()
 
+    internal fun deleteIdsWithStrategy(
+        clientRecordIds: Collection<String>,
+        batchSize: Int = BATCH_SIZE,
+        deleteBatch: (List<String>) -> InsertErrorKind,
+    ): Set<String> {
+        val cleanIds = clientRecordIds.asSequence().map { it.trim() }.filter { it.isNotEmpty() }.distinct().toList()
+        if (cleanIds.isEmpty()) return emptySet()
+        val stepSize = batchSize.coerceAtLeast(1)
+        val succeededIds = LinkedHashSet<String>()
+        for (start in cleanIds.indices step stepSize) {
+            val end = minOf(start + stepSize, cleanIds.size)
+            val batchIds = cleanIds.subList(start, end)
+            when (deleteBatch(batchIds)) {
+                InsertErrorKind.NONE -> succeededIds.addAll(batchIds)
+                InsertErrorKind.RATE_LIMITED,
+                InsertErrorKind.SECURITY,
+                InsertErrorKind.UNSUPPORTED,
+                InsertErrorKind.TIMEOUT -> break
+                InsertErrorKind.INVALID_ARGUMENT,
+                InsertErrorKind.TRANSIENT -> Unit
+            }
+        }
+        return succeededIds
+    }
+
+    fun deleteRecordsByClientIds(
+        context: Context,
+        recordClass: Class<out Record>,
+        clientRecordIds: Collection<String>,
+        batchSize: Int = BATCH_SIZE,
+    ): Set<String> {
+        val manager = context.getSystemService(HealthConnectManager::class.java) ?: return emptySet()
+        return deleteIdsWithStrategy(clientRecordIds, batchSize) { batchIds ->
+            val filters = batchIds.map { id -> RecordIdFilter.fromClientRecordId(recordClass, id) }
+            val latch = CountDownLatch(1)
+            val batchOk = AtomicBoolean(false)
+            var errorKind = InsertErrorKind.TRANSIENT
+            runCatching {
+                manager.deleteRecords(
+                    filters,
+                    directExecutor,
+                    object : OutcomeReceiver<Void, HealthConnectException> {
+                        override fun onResult(result: Void?) {
+                            batchOk.set(true)
+                            latch.countDown()
+                        }
+
+                        override fun onError(error: HealthConnectException) {
+                            BridgeLog.e(
+                                "HC deleteRecords(${recordClass.simpleName}) failed: code=${error.errorCode}",
+                            )
+                            errorKind = classifyErrorCode(error.errorCode)
+                            latch.countDown()
+                        }
+                    },
+                )
+            }.onFailure { err ->
+                BridgeLog.e("HC deleteRecords(${recordClass.simpleName}) threw: ${err.javaClass.simpleName}")
+                errorKind = when (err) {
+                    is IllegalArgumentException -> InsertErrorKind.INVALID_ARGUMENT
+                    is SecurityException -> InsertErrorKind.SECURITY
+                    is UnsupportedOperationException -> InsertErrorKind.UNSUPPORTED
+                    else -> InsertErrorKind.TRANSIENT
+                }
+                latch.countDown()
+            }
+            val timedOut = !latch.await(15, TimeUnit.SECONDS)
+            if (timedOut) {
+                BridgeLog.e("HC deleteRecords(${recordClass.simpleName}) timed out")
+                InsertErrorKind.TIMEOUT
+            } else if (batchOk.get()) {
+                InsertErrorKind.NONE
+            } else {
+                errorKind
+            }
+        }
+    }
+
     fun basalMetabolicRateRecord(sample: ExtractedScaleSample): Record = BasalMetabolicRateRecord.Builder(
         scaleMetadata("ohealthconnect-bmr", sample.timestampMs, sample.deviceModel),
         Instant.ofEpochMilli(sample.timestampMs),
         Power.fromWatts(ScaleBodyCompositionExtractor.kcalPerDayToWatts(requireNotNull(sample.bmrKcalPerDay))),
     ).setZoneOffset(ZoneOffset.ofTotalSeconds(sample.zoneOffsetSeconds)).build()
+
+    fun sleepSessionRecord(
+        session: HealthConnectSleepBuilder.BuiltSleepSession,
+        startZoneOffsetSeconds: Int,
+        endZoneOffsetSeconds: Int = startZoneOffsetSeconds,
+    ): Record {
+        val start = Instant.ofEpochMilli(session.startMs)
+        val end = Instant.ofEpochMilli(session.endMs)
+        val startOffset = ZoneOffset.ofTotalSeconds(startZoneOffsetSeconds)
+        val endOffset = ZoneOffset.ofTotalSeconds(endZoneOffsetSeconds)
+        val meta = metadata(
+            clientRecordId = session.clientRecordId,
+            version = session.version,
+            deviceType = Device.DEVICE_TYPE_WATCH,
+            manufacturer = "OPPO",
+            model = null,
+        )
+        val builder = SleepSessionRecord.Builder(meta, start, end)
+            .setStartZoneOffset(startOffset)
+            .setEndZoneOffset(endOffset)
+        if (session.stages.isNotEmpty()) {
+            builder.setStages(
+                session.stages.map { stage ->
+                    SleepSessionRecord.Stage(
+                        Instant.ofEpochMilli(stage.startMs),
+                        Instant.ofEpochMilli(stage.endMs),
+                        stage.platformStageType,
+                    )
+                },
+            )
+        }
+        return builder.build()
+    }
+
+    fun stepsRecord(
+        startMs: Long,
+        endMs: Long,
+        zoneOffsetSeconds: Int,
+        steps: Long,
+        clientRecordId: String,
+        version: Long,
+    ): Record {
+        val start = Instant.ofEpochMilli(startMs)
+        val end = Instant.ofEpochMilli(if (endMs > startMs) endMs else startMs + 60_000L)
+        val offset = ZoneOffset.ofTotalSeconds(zoneOffsetSeconds)
+        val meta = metadata(
+            clientRecordId = clientRecordId,
+            version = version,
+            deviceType = Device.DEVICE_TYPE_WATCH,
+            manufacturer = "OPPO",
+            model = null,
+        )
+        return StepsRecord.Builder(meta, start, end, steps)
+            .setStartZoneOffset(offset)
+            .setEndZoneOffset(offset)
+            .build()
+    }
+
+    fun totalCaloriesBurnedRecord(
+        startMs: Long,
+        endMs: Long,
+        zoneOffsetSeconds: Int,
+        caloriesSmallCal: Double,
+        clientRecordId: String,
+        version: Long,
+    ): Record {
+        val start = Instant.ofEpochMilli(startMs)
+        val end = Instant.ofEpochMilli(if (endMs > startMs) endMs else startMs + 60_000L)
+        val offset = ZoneOffset.ofTotalSeconds(zoneOffsetSeconds)
+        val meta = metadata(
+            clientRecordId = clientRecordId,
+            version = version,
+            deviceType = Device.DEVICE_TYPE_WATCH,
+            manufacturer = "OPPO",
+            model = null,
+        )
+        return TotalCaloriesBurnedRecord.Builder(meta, start, end, Energy.fromCalories(caloriesSmallCal))
+            .setStartZoneOffset(offset)
+            .setEndZoneOffset(offset)
+            .build()
+    }
 
     private fun watchMetadata(prefix: String, timestampMs: Long, model: String?): Metadata = metadata(
         clientRecordId = "$prefix-$timestampMs",

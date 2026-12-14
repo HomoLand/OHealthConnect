@@ -19,8 +19,10 @@ import io.github.homoland.ohealthconnect.device.ftms.FtmsQrResolver
 import io.github.homoland.ohealthconnect.device.ftms.FtmsQrTarget
 import io.github.homoland.ohealthconnect.device.ftms.FtmsSampleAggregator
 import io.github.homoland.ohealthconnect.device.ftms.FtmsSessionSummary
+import io.github.homoland.ohealthconnect.device.ftms.FtmsTreadmillMode
 import io.github.homoland.ohealthconnect.device.ftms.FtmsUuids
 import io.github.homoland.ohealthconnect.hook.oppo.OppoHostContract
+import io.github.homoland.ohealthconnect.hook.oppo.OppoReflect
 import java.security.MessageDigest
 import java.util.Collections
 import java.util.Locale
@@ -39,6 +41,8 @@ object FtmsSessionRuntime {
     private const val MAX_DISCOVERED = 128
     private const val QR_SCAN_TIMEOUT_MS = 8_000L
     private const val PENDING_QR_PREFIX = "QR_SCAN_"
+    private const val TREADMILL_MODE_PREF = "ohealthconnect_ftms_prefs"
+    private const val KEY_TREADMILL_MODE = "treadmill_sport_mode"
 
     interface QrScanHandle {
         fun cancel()
@@ -60,6 +64,42 @@ object FtmsSessionRuntime {
 
     @Volatile
     private var activeAggregator: FtmsSampleAggregator? = null
+
+    @Volatile
+    private var preferredTreadmillMode: FtmsTreadmillMode = FtmsTreadmillMode.INDOOR_RUN
+
+    @Volatile
+    private var treadmillModeLoaded = false
+
+    fun loadPreferredTreadmillMode(context: Context?): FtmsTreadmillMode {
+        if (!treadmillModeLoaded && context != null) {
+            runCatching {
+                val modeInt = context.getSharedPreferences(TREADMILL_MODE_PREF, Context.MODE_PRIVATE)
+                    .getInt(KEY_TREADMILL_MODE, FtmsUuids.OPPO_INDOOR_RUN_SPORT_MODE)
+                preferredTreadmillMode = FtmsTreadmillMode.fromSportMode(modeInt)
+                treadmillModeLoaded = true
+            }
+        }
+        return preferredTreadmillMode
+    }
+
+    fun selectedTreadmillMode(context: Context? = null): FtmsTreadmillMode =
+        if (context != null) loadPreferredTreadmillMode(context) else preferredTreadmillMode
+
+    fun setSelectedTreadmillMode(context: Context?, mode: FtmsTreadmillMode) {
+        preferredTreadmillMode = mode
+        treadmillModeLoaded = true
+        context?.let {
+            runCatching {
+                it.getSharedPreferences(TREADMILL_MODE_PREF, Context.MODE_PRIVATE)
+                    .edit()
+                    .putInt(KEY_TREADMILL_MODE, mode.sportMode)
+                    .apply()
+            }
+        }
+        activeAggregator?.takeIf { it.machineType == FtmsMachineType.TREADMILL }?.setTreadmillMode(mode)
+        BridgeLog.i("ftms treadmill mode selected: ${mode.labelZh} (${mode.sportMode})")
+    }
 
     fun onDiscovered(info: FtmsAdvertInfo) {
         val now = System.currentTimeMillis()
@@ -341,9 +381,14 @@ object FtmsSessionRuntime {
         } else {
             selectedTypes[norm] ?: FtmsMachineType.TREADMILL
         }
-        val aggregator = FtmsSampleAggregator(norm, effectiveType)
+        val initialMode = if (effectiveType == FtmsMachineType.TREADMILL) {
+            loadPreferredTreadmillMode(OppoReflect.context())
+        } else {
+            null
+        }
+        val aggregator = FtmsSampleAggregator(norm, effectiveType, initialTreadmillMode = initialMode)
         activeAggregator = aggregator
-        BridgeLog.i("ftms session started: type=${effectiveType.name} mac=${BridgeLog.maskedMac(norm)}")
+        BridgeLog.i("ftms session started: type=${effectiveType.name} mode=${aggregator.effectiveSportMode()} mac=${BridgeLog.maskedMac(norm)}")
         return aggregator
     }
 

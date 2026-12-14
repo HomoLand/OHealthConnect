@@ -44,6 +44,7 @@ data class FtmsSessionSummary(
     val avgSlopePct10: Int?,
     val maxSlopePct10: Int?,
     val elevationDeltas: List<ElevationDelta> = emptyList(),
+    val effectiveSportMode: Int = machineType.oppoSportMode,
 ) {
     fun climbMetersInWindow(startTimestampMs: Long, endTimestampMs: Long = startTimestampMs + 60_000L): Int {
         var total = 0
@@ -66,7 +67,26 @@ class FtmsSampleAggregator(
     val mac: String,
     val machineType: FtmsMachineType,
     private val sessionStartMs: Long = System.currentTimeMillis(),
+    initialTreadmillMode: FtmsTreadmillMode? = null,
 ) {
+    @Volatile
+    private var treadmillSportModeOverride: Int? =
+        if (machineType == FtmsMachineType.TREADMILL) initialTreadmillMode?.sportMode else null
+
+    @Synchronized
+    fun setTreadmillMode(mode: FtmsTreadmillMode) {
+        if (machineType == FtmsMachineType.TREADMILL) {
+            treadmillSportModeOverride = mode.sportMode
+        }
+    }
+
+    @Synchronized
+    fun effectiveSportMode(): Int =
+        if (machineType == FtmsMachineType.TREADMILL) {
+            treadmillSportModeOverride ?: machineType.oppoSportMode
+        } else {
+            machineType.oppoSportMode
+        }
     private class MonotonicCounter {
         var hasValue: Boolean = false
             private set
@@ -495,6 +515,7 @@ class FtmsSampleAggregator(
         avgSlopePct10 = if (slopeCount > 0) (slopeSum.toDouble() / slopeCount).roundToInt() else null,
         maxSlopePct10 = if (slopeCount > 0 && maxSlopePct10 != Int.MIN_VALUE) maxSlopePct10 else null,
         elevationDeltas = elevationDeltas.toList(),
+        effectiveSportMode = effectiveSportMode(),
     )
 
     @Synchronized
@@ -502,6 +523,8 @@ class FtmsSampleAggregator(
         val parts = ArrayList<String>(4)
         if (machineType != FtmsMachineType.TREADMILL) {
             parts += machineType.labelZh
+        } else if (effectiveSportMode() != FtmsUuids.OPPO_INDOOR_RUN_SPORT_MODE) {
+            parts += FtmsTreadmillMode.fromSportMode(effectiveSportMode()).labelZh
         }
         latestInclinePctX10?.let { inc ->
             val sign = if (inc < 0) "-" else ""
@@ -605,8 +628,8 @@ object FtmsSportPayloadBuilder {
     fun enrichTrackMetaDataJson(existingMetaJson: String?, summary: FtmsSessionSummary): String? {
         if (existingMetaJson.isNullOrBlank()) return null
         val meta = runCatching { JSONObject(existingMetaJson) }.getOrNull() ?: return existingMetaJson
-        if (summary.machineType != FtmsMachineType.TREADMILL) {
-            meta.put("sportMode", summary.machineType.oppoSportMode)
+        if (summary.effectiveSportMode != FtmsUuids.OPPO_INDOOR_RUN_SPORT_MODE) {
+            meta.put("sportMode", summary.effectiveSportMode)
         }
         if (summary.avgHeartRate > 0) {
             meta.put("avgHeartRate", summary.avgHeartRate)

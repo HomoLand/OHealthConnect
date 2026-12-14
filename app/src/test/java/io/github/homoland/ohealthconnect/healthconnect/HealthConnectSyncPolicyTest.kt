@@ -150,4 +150,23 @@ class HealthConnectSyncPolicyTest {
         org.junit.Assert.assertFalse(hook.isValidCallerBroadcast(modPkg, 10250, 10123, "com.evil.app", 10250))
         org.junit.Assert.assertFalse(hook.isValidCallerBroadcast(modPkg, 10250, 10123, modPkg, 10999))
     }
+
+    @Test
+    fun clampLookbackDaysAndChunkRangeHandleExtendedHistory() {
+        assertEquals(1, HealthConnectSyncPolicy.clampLookbackDays(0))
+        assertEquals(180, HealthConnectSyncPolicy.clampLookbackDays(180))
+        assertEquals(3650, HealthConnectSyncPolicy.clampLookbackDays(9999))
+        assertEquals(180L * oneDayMs, HealthConnectSyncPolicy.lookbackMsForDays(180))
+
+        val end = now
+        val start90 = end - 90L * oneDayMs
+        val chunks = HealthConnectSyncPolicy.chunkRange(start90, end)
+        assertEquals(3, chunks.size)
+        assertEquals(start90, chunks.first().first)
+        assertEquals(end, chunks.last().second)
+        for (i in 0 until chunks.lastIndex) {
+            assertEquals(chunks[i].second + 1L, chunks[i + 1].first)
+        }
+        assertTrue(HealthConnectSyncPolicy.chunkRange(end + 1L, end).isEmpty())
+    }
 }

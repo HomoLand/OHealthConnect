@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import io.github.homoland.ohealthconnect.BridgeLog
 import io.github.homoland.ohealthconnect.BuildConfig
 import io.github.homoland.ohealthconnect.device.BridgeDevice
 import io.github.homoland.ohealthconnect.hook.oppo.OppoAccount
@@ -27,10 +28,14 @@ internal class EcoCredentialResult(
 
 /** Runs inside OPPO. Only the module's provider can read sessions or request root. */
 internal object MiHomeBridgeClient {
+    private const val SETTINGS_IPC_TIMEOUT_MS = 2_500L
     private val uri = Uri.parse("content://${BuildConfig.APPLICATION_ID}.mihome")
     private val main = Handler(Looper.getMainLooper())
     private val credExecutor = ThreadPoolExecutor(1, 1, 30, TimeUnit.SECONDS, ArrayBlockingQueue(4)).apply { allowCoreThreadTimeOut(true) }
     private val cloudExecutor = ThreadPoolExecutor(1, 1, 30, TimeUnit.SECONDS, ArrayBlockingQueue(4)).apply { allowCoreThreadTimeOut(true) }
+    private val settingsExecutor = ThreadPoolExecutor(0, 2, 30, TimeUnit.SECONDS, ArrayBlockingQueue(2)) { r ->
+        Thread(r, "OHB-SettingsIpc").apply { isDaemon = true }
+    }
     private fun account(context: Context) = OppoAccount.key(context.classLoader)
     private fun call(context: Context, account: String, method: String, arg: String? = null, model: String? = null): Bundle {
         val result = context.contentResolver.call(uri, method, arg, Bundle().apply { putString("account", account); putString("model", model) }) ?: error("请安装并启用桥接模块")
@@ -308,5 +313,67 @@ internal object MiHomeBridgeClient {
             ?: error("请安装并启用 OHealth Connect 模块")
         result.getString("error")?.let { throw MiHomeFailure(it, result.getString("message") ?: "同步失败") }
         return result
+    }
+
+    internal fun resolveBleHrsBroadcastSetting(
+        errorCode: String?,
+        hasKey: Boolean,
+        value: Boolean,
+    ): Boolean? = when {
+        errorCode != null -> null
+        !hasKey -> null
+        else -> value
+    }
+
+    internal fun parseBleHrsBroadcastEnabledResult(result: Bundle?): Boolean? {
+        if (result == null) {
+            BridgeLog.i("ftms ble-hrs settings IPC returned null bundle")
+            return null
+        }
+        val errCode = result.getString("error")
+        val hasKey = result.containsKey("bleHrsBroadcastEnabled")
+        val value = if (errCode == null && hasKey) result.getBoolean("bleHrsBroadcastEnabled") else false
+        val resolved = resolveBleHrsBroadcastSetting(errCode, hasKey, value)
+        if (resolved == null) {
+            when {
+                errCode != null -> BridgeLog.i("ftms ble-hrs settings IPC returned error=$errCode")
+                !hasKey -> BridgeLog.i("ftms ble-hrs settings IPC missing bleHrsBroadcastEnabled key")
+            }
+        }
+        return resolved
+    }
+
+    internal fun runBoundedSettingsCall(
+        timeoutMs: Long = SETTINGS_IPC_TIMEOUT_MS,
+        call: () -> Boolean?,
+    ): Boolean? {
+        val future = try {
+            settingsExecutor.submit<Boolean?> { call() }
+        } catch (err: java.util.concurrent.RejectedExecutionException) {
+            BridgeLog.e("ftms ble-hrs settings IPC rejected", err)
+            return null
+        }
+        return try {
+            future.get(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: java.util.concurrent.TimeoutException) {
+            future.cancel(true)
+            BridgeLog.i("ftms ble-hrs settings IPC timed out after ${timeoutMs}ms; falling back to cache")
+            null
+        } catch (err: java.util.concurrent.ExecutionException) {
+            BridgeLog.e("ftms ble-hrs settings IPC failed", err.cause ?: err)
+            null
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            future.cancel(true)
+            BridgeLog.i("ftms ble-hrs settings IPC interrupted")
+            null
+        }
+    }
+
+    fun readBleHrsBroadcastEnabled(context: Context): Boolean? = runBoundedSettingsCall {
+        val account = runCatching { account(context) }.getOrNull().orEmpty().ifBlank { "default" }
+        val extras = Bundle().apply { putString("account", account) }
+        val result = context.contentResolver.call(uri, "module_settings", null, extras)
+        parseBleHrsBroadcastEnabledResult(result)
     }
 }

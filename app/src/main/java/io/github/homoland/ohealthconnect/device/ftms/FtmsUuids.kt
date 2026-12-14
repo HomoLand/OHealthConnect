@@ -56,6 +56,21 @@ object FtmsUuids {
     const val OPPO_TREADMILL_DEVICE_TYPE = 6
     const val OPPO_TREADMILL_RUN_MODE = 10
     val OPPO_TREADMILL_DEVICE_TYPES = setOf(OPPO_TREADMILL_DEVICE_TYPE, OPPO_TREADMILL_RUN_MODE)
+    const val OPPO_INDOOR_RUN_SPORT_MODE = 21
+    const val OPPO_INDOOR_WALK_SPORT_MODE = 19
+    const val OPPO_TREADMILL_CLIMB_SPORT_MODE = 234
+}
+
+enum class FtmsTreadmillMode(val sportMode: Int, val labelZh: String) {
+    INDOOR_RUN(FtmsUuids.OPPO_INDOOR_RUN_SPORT_MODE, "室内跑步"),
+    INDOOR_WALK(FtmsUuids.OPPO_INDOOR_WALK_SPORT_MODE, "室内健走"),
+    TREADMILL_CLIMB(FtmsUuids.OPPO_TREADMILL_CLIMB_SPORT_MODE, "跑步机爬坡"),
+    ;
+
+    companion object {
+        fun fromSportMode(mode: Int): FtmsTreadmillMode =
+            entries.firstOrNull { it.sportMode == mode } ?: INDOOR_RUN
+    }
 }
 
 enum class FtmsMachineType(

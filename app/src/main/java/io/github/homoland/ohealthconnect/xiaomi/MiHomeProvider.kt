@@ -162,6 +162,9 @@ class MiHomeProvider : ContentProvider() {
                         putBoolean("skinTempSucceeded", summary.skinTempSucceeded)
                     }
                 }
+                "module_settings" -> Bundle().apply {
+                    putBoolean("bleHrsBroadcastEnabled", HealthConnectCompanionStore.isBleHrsBroadcastEnabled(ctx))
+                }
                 else -> throw IllegalArgumentException("Unknown operation")
             }
         } catch (error: MiHomeFailure) {

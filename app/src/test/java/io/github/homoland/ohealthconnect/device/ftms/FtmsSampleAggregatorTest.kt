@@ -664,4 +664,35 @@ class FtmsSampleAggregatorTest {
         assertEquals(realBleMac, rt.resolveEffectiveMac(failedMac, realBleMac))
         assertEquals(realBleMac, rt.resolveEffectiveMac(realBleMac, pendingKey))
     }
+
+    @Test
+    fun treadmillModeSelectionUpdatesSummaryBannerAndMetadata_andIgnoresNonTreadmill() {
+        val t0 = 1_700_000_000_000L
+        val treadmillAgg = FtmsSampleAggregator(
+            mac = "02:AA:BB:CC:00:77",
+            machineType = FtmsMachineType.TREADMILL,
+            sessionStartMs = t0,
+            initialTreadmillMode = FtmsTreadmillMode.INDOOR_WALK,
+        )
+        assertEquals(FtmsUuids.OPPO_INDOOR_WALK_SPORT_MODE, treadmillAgg.effectiveSportMode())
+        assertEquals("室内健走", treadmillAgg.latestLiveBannerText())
+
+        treadmillAgg.setTreadmillMode(FtmsTreadmillMode.TREADMILL_CLIMB)
+        val climbSummary = treadmillAgg.snapshotSummary()
+        assertEquals(FtmsUuids.OPPO_TREADMILL_CLIMB_SPORT_MODE, climbSummary.effectiveSportMode)
+        val baseMeta = JSONObject().put("sportMode", 21).toString()
+        val enrichedClimbMeta = JSONObject(FtmsSportPayloadBuilder.enrichTrackMetaDataJson(baseMeta, climbSummary)!!)
+        assertEquals(234, enrichedClimbMeta.getInt("sportMode"))
+
+        // Non-treadmill equipment ignores treadmill mode override
+        val ellipticalAgg = FtmsSampleAggregator(
+            mac = "02:AA:BB:CC:00:88",
+            machineType = FtmsMachineType.CROSS_TRAINER,
+            sessionStartMs = t0,
+            initialTreadmillMode = FtmsTreadmillMode.INDOOR_WALK,
+        )
+        ellipticalAgg.setTreadmillMode(FtmsTreadmillMode.TREADMILL_CLIMB)
+        assertEquals(32, ellipticalAgg.effectiveSportMode())
+        assertEquals(32, ellipticalAgg.snapshotSummary().effectiveSportMode)
+    }
 }

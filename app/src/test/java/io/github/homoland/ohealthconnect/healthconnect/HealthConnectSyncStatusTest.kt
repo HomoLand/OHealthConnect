@@ -19,30 +19,33 @@ class HealthConnectSyncStatusTest {
         val snapshot = SyncProgressSnapshot(
             state = HealthConnectSyncStatus.STATE_RUNNING,
             step = 3,
-            totalSteps = 6,
+            totalSteps = 8,
             stageLabel = "血氧",
         )
-        assertEquals("正在同步 血氧（3/6）...", HealthConnectSyncStatus.formatBannerText(snapshot))
+        assertEquals("正在同步 血氧（3/8）...", HealthConnectSyncStatus.formatBannerText(snapshot))
     }
 
     @Test
     fun doneWithMixedCountsFormatsOrderedBreakdown() {
         val snapshot = SyncProgressSnapshot(
             state = HealthConnectSyncStatus.STATE_DONE,
-            hostWritten = 12,
+            hostWritten = 16,
             companionWritten = 5,
             hrvCount = 4,
             scaleHostCount = 2,
             spo2Count = 0,
             hrCount = 5,
+            sleepCount = 1,
+            dailyActivityCount = 3,
             distanceCount = 1,
             scaleCompanionCount = 3,
             skinTempCount = 2,
+            cleanedCount = 4,
         )
-        assertEquals(17, snapshot.totalWritten)
+        assertEquals(21, snapshot.totalWritten)
         assertFalse(snapshot.isError)
         assertEquals(
-            "同步完成：已写入 17 条（HRV 4、体脂秤 2、心率 5、距离 1、体成分 3、腕温 2）",
+            "同步完成：已写入 21 条（HRV 4、体脂秤 2、心率 5、睡眠 1、步数与热量 3、距离 1、体成分 3、腕温 2、清理重叠 4）",
             HealthConnectSyncStatus.formatBannerText(snapshot),
         )
     }
@@ -58,8 +61,16 @@ class HealthConnectSyncStatusTest {
         val backfill = SyncProgressSnapshot(
             state = HealthConnectSyncStatus.STATE_DONE,
             fullBackfill = true,
+            lookbackDays = 90,
         )
-        assertEquals("同步完成：近 30 天暂无可写入数据", HealthConnectSyncStatus.formatBannerText(backfill))
+        assertEquals("同步完成：近 90 天暂无可写入数据", HealthConnectSyncStatus.formatBannerText(backfill))
+
+        val cleanedOnly = SyncProgressSnapshot(
+            state = HealthConnectSyncStatus.STATE_DONE,
+            fullBackfill = true,
+            cleanedCount = 6,
+        )
+        assertEquals("同步完成：已清理 6 条重叠数据", HealthConnectSyncStatus.formatBannerText(cleanedOnly))
     }
 
     @Test

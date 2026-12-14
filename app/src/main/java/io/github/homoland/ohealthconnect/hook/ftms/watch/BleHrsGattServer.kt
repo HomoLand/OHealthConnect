@@ -69,18 +69,27 @@ object BleHrsGattServer {
 
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
-            BridgeLog.i("ftms ble-hrs advertising started (0x180D)")
+            BridgeLog.i("ftms ble-hrs advertising started (0x180D, withName=$advertiseWithDeviceName, tx=HIGH)")
         }
 
         override fun onStartFailure(errorCode: Int) {
-            if (errorCode == ADVERTISE_FAILED_DATA_TOO_LARGE && !retriedWithoutName) {
+            synchronized(this@BleHrsGattServer) {
                 val bleAdv = advertiser
-                if (active && bleAdv != null) {
+                if (shouldRetryAdvertiseWithoutName(
+                        errorCode = errorCode,
+                        retriedWithoutName = retriedWithoutName,
+                        active = active,
+                        hasAdvertiser = bleAdv != null,
+                    ) && bleAdv != null
+                ) {
+                    val nameBytes = pendingAdvertiseName?.toByteArray(Charsets.UTF_8)?.size ?: 0
                     retriedWithoutName = true
                     advertiseWithDeviceName = false
-                    BridgeLog.i("ftms ble-hrs advertising oversized scan response; retrying without local name")
+                    BridgeLog.i("ftms ble-hrs advertising oversized scan response (nameBytes=$nameBytes); retrying without local name")
                     runCatching { bleAdv.stopAdvertising(this) }
-                    runCatching { startAdvertising(bleAdv, includeDeviceName = false) }
+                    if (active && advertiser === bleAdv) {
+                        runCatching { startAdvertising(bleAdv, includeDeviceName = false) }
+                    }
                     return
                 }
             }
@@ -91,18 +100,24 @@ object BleHrsGattServer {
     private val gattCallback = object : BluetoothGattServerCallback() {
         override fun onServiceAdded(status: Int, service: BluetoothGattService?) {
             synchronized(this@BleHrsGattServer) {
-                if (!active || status != BluetoothGatt.GATT_SUCCESS || service?.uuid != FtmsUuids.HRS_SERVICE) {
+                if (!shouldHandleServiceAdded(
+                        active = active,
+                        status = status,
+                        isExpectedServiceInstance = service != null && service === hrMeasurementChar?.service,
+                        serviceUuid = service?.uuid,
+                        shouldAdvertiseOnServiceAdded = shouldAdvertiseOnServiceAdded,
+                    )
+                ) {
                     return
                 }
-                if (!shouldAdvertiseOnServiceAdded) return
                 val bleAdv = advertiser ?: return
                 shouldAdvertiseOnServiceAdded = false
                 val localNameBytes = pendingAdvertiseName?.toByteArray(Charsets.UTF_8)?.size ?: 0
-                val includeName = localNameBytes in 1..29
+                val includeName = !pendingAdvertiseName.isNullOrEmpty()
                 advertiseWithDeviceName = includeName
                 retriedWithoutName = !includeName
-                if (!includeName && localNameBytes > 29) {
-                    BridgeLog.i("ftms ble-hrs omitting oversized local name ($localNameBytes bytes > 29)")
+                if (localNameBytes > 29) {
+                    BridgeLog.i("ftms ble-hrs local name is $localNameBytes bytes; requesting stack scan-response name")
                 }
                 runCatching { startAdvertising(bleAdv, includeDeviceName = includeName) }
                     .onFailure { err -> BridgeLog.i("ftms ble-hrs advertising start failed: ${err.javaClass.simpleName}") }
@@ -114,15 +129,18 @@ object BleHrsGattServer {
             if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 subscribers.remove(device)
                 synchronized(this@BleHrsGattServer) {
-                    if (active) {
-                        val bleAdv = advertiser
-                        if (bleAdv != null) {
-                            runCatching { bleAdv.stopAdvertising(advertiseCallback) }
-                            runCatching { startAdvertising(bleAdv, includeDeviceName = advertiseWithDeviceName) }
-                                .onFailure { err ->
-                                    BridgeLog.i("ftms ble-hrs restart advertising failed: ${err.javaClass.simpleName}")
-                                }
-                        }
+                    val bleAdv = advertiser
+                    if (shouldRestartAdvertisingOnDisconnect(
+                            active = active,
+                            shouldAdvertiseOnServiceAdded = shouldAdvertiseOnServiceAdded,
+                            hasAdvertiser = bleAdv != null,
+                        ) && bleAdv != null
+                    ) {
+                        runCatching { bleAdv.stopAdvertising(advertiseCallback) }
+                        runCatching { startAdvertising(bleAdv, includeDeviceName = advertiseWithDeviceName) }
+                            .onFailure { err ->
+                                BridgeLog.i("ftms ble-hrs restart advertising failed: ${err.javaClass.simpleName}")
+                            }
                     }
                 }
             }
@@ -361,20 +379,63 @@ object BleHrsGattServer {
         !preparedWrite &&
         value != null
 
+    internal fun buildAdvertiseSettings(): AdvertiseSettings = AdvertiseSettings.Builder()
+        .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+        .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+        .setConnectable(true)
+        .build()
+
+    internal fun buildPrimaryAdvertiseData(): AdvertiseData = AdvertiseData.Builder()
+        .setIncludeDeviceName(false)
+        .addServiceUuid(ParcelUuid(FtmsUuids.HRS_SERVICE))
+        .setIncludeTxPowerLevel(true)
+        .build()
+
+    internal fun buildScanResponseData(includeDeviceName: Boolean): AdvertiseData = AdvertiseData.Builder()
+        .setIncludeDeviceName(includeDeviceName)
+        .build()
+
+    internal fun shouldRequestLocalNameInScanResponse(adapterName: String?): Boolean =
+        !adapterName.isNullOrEmpty()
+
+    internal fun shouldRetryAdvertiseWithoutName(
+        errorCode: Int,
+        retriedWithoutName: Boolean,
+        active: Boolean,
+        hasAdvertiser: Boolean,
+    ): Boolean =
+        errorCode == AdvertiseCallback.ADVERTISE_FAILED_DATA_TOO_LARGE &&
+            !retriedWithoutName &&
+            active &&
+            hasAdvertiser
+
+    internal fun shouldHandleServiceAdded(
+        active: Boolean,
+        status: Int,
+        isExpectedServiceInstance: Boolean,
+        serviceUuid: UUID?,
+        shouldAdvertiseOnServiceAdded: Boolean,
+    ): Boolean =
+        active &&
+            status == BluetoothGatt.GATT_SUCCESS &&
+            isExpectedServiceInstance &&
+            serviceUuid == FtmsUuids.HRS_SERVICE &&
+            shouldAdvertiseOnServiceAdded
+
+    internal fun shouldRestartAdvertisingOnDisconnect(
+        active: Boolean,
+        shouldAdvertiseOnServiceAdded: Boolean,
+        hasAdvertiser: Boolean,
+    ): Boolean =
+        active && !shouldAdvertiseOnServiceAdded && hasAdvertiser
+
     private fun startAdvertising(bleAdv: BluetoothLeAdvertiser, includeDeviceName: Boolean) {
-        val settings = AdvertiseSettings.Builder()
-            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
-            .setConnectable(true)
-            .build()
-        val data = AdvertiseData.Builder()
-            .setIncludeDeviceName(false)
-            .addServiceUuid(ParcelUuid(FtmsUuids.HRS_SERVICE))
-            .build()
-        val scanResponse = AdvertiseData.Builder()
-            .setIncludeDeviceName(includeDeviceName)
-            .build()
-        bleAdv.startAdvertising(settings, data, scanResponse, advertiseCallback)
+        bleAdv.startAdvertising(
+            buildAdvertiseSettings(),
+            buildPrimaryAdvertiseData(),
+            buildScanResponseData(includeDeviceName),
+            advertiseCallback,
+        )
     }
 
     @Synchronized

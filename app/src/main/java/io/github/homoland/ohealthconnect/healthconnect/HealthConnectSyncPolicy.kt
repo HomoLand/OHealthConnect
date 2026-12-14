@@ -5,9 +5,39 @@ import java.time.Instant
 import java.time.ZoneId
 
 internal object HealthConnectSyncPolicy {
-    const val INITIAL_LOOKBACK_MS = 30L * 24 * 60 * 60 * 1000L
+    const val DAY_MS = 24L * 60 * 60 * 1000L
+    const val DEFAULT_LOOKBACK_DAYS = 30
+    const val MIN_LOOKBACK_DAYS = 1
+    const val MAX_LOOKBACK_DAYS = 3650
+    val PRESET_LOOKBACK_DAYS = listOf(30, 90, 180, 365)
+    const val MAX_QUERY_CHUNK_MS = 30L * DAY_MS
+
+    const val INITIAL_LOOKBACK_MS = DEFAULT_LOOKBACK_DAYS * DAY_MS
     const val DELAYED_METRIC_OVERLAP_MS = 48L * 60 * 60 * 1000L
     const val HIGH_FREQ_METRIC_OVERLAP_MS = 24L * 60 * 60 * 1000L
+
+    fun clampLookbackDays(days: Int): Int = days.coerceIn(MIN_LOOKBACK_DAYS, MAX_LOOKBACK_DAYS)
+
+    fun lookbackMsForDays(days: Int): Long = clampLookbackDays(days) * DAY_MS
+
+    fun chunkRange(
+        startMs: Long,
+        endMs: Long,
+        chunkMs: Long = MAX_QUERY_CHUNK_MS,
+    ): List<Pair<Long, Long>> {
+        if (endMs < startMs || endMs <= 0L) return emptyList()
+        val safeStart = startMs.coerceAtLeast(0L)
+        val step = chunkMs.coerceAtLeast(1L)
+        val out = mutableListOf<Pair<Long, Long>>()
+        var cursor = safeStart
+        while (cursor <= endMs) {
+            val chunkEnd = minOf(endMs, if (cursor > Long.MAX_VALUE - step) endMs else cursor + step)
+            out += cursor to chunkEnd
+            if (chunkEnd >= endMs) break
+            cursor = chunkEnd + 1L
+        }
+        return out
+    }
 
     fun computeWindowStart(
         storedWatermarkMs: Long,

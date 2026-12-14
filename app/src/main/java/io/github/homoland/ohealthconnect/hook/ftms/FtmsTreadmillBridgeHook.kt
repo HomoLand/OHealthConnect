@@ -1,13 +1,26 @@
 package io.github.homoland.ohealthconnect.hook.ftms
 
+import android.app.Activity
+import android.app.AlertDialog
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothProfile
+import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
+import android.util.TypedValue
+import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
+import android.view.WindowInsets
+import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.TextView
 import io.github.homoland.ohealthconnect.BridgeFormat
 import io.github.homoland.ohealthconnect.BridgeLog
@@ -18,12 +31,17 @@ import io.github.homoland.ohealthconnect.device.ftms.FtmsMachineStatusKind
 import io.github.homoland.ohealthconnect.device.ftms.FtmsMachineType
 import io.github.homoland.ohealthconnect.device.ftms.FtmsPayloadDecoder
 import io.github.homoland.ohealthconnect.device.ftms.FtmsSample
+import io.github.homoland.ohealthconnect.device.ftms.FtmsSampleAggregator
+import io.github.homoland.ohealthconnect.device.ftms.FtmsTreadmillMode
 import io.github.homoland.ohealthconnect.device.ftms.FtmsUuids
 import io.github.homoland.ohealthconnect.hook.XposedApi
 import io.github.homoland.ohealthconnect.hook.ftms.watch.BleHrsGattServer
 import io.github.homoland.ohealthconnect.hook.ftms.watch.WatchHrBridge
 import io.github.homoland.ohealthconnect.hook.oppo.OppoHostContract
 import io.github.homoland.ohealthconnect.hook.oppo.OppoReflect
+import io.github.homoland.ohealthconnect.xiaomi.MiHomeBridgeClient
+import java.io.File
+import java.io.FileOutputStream
 import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.LinkedList
@@ -32,18 +50,28 @@ import java.util.UUID
 import java.util.WeakHashMap
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /** Fixes OPPO Health's native FTMS 0x2ACD parser, adds vendor handshakes, non-treadmill FTMS + CSC/CP + HRS, and Watch HR. */
 object FtmsTreadmillBridgeHook {
     private const val PROFILE_READ_TIMEOUT_MS = 800L
+    private const val BLE_HRS_CACHE_FILE = "ohealthconnect_ble_hrs_pref.txt"
+    private const val MODE_SELECTOR_BAR_TAG = "ohealthconnect_treadmill_mode_bar"
     private val loggedFirstTelemetry = AtomicBoolean(false)
+    private val loggedBleHrsDisabledGen = AtomicLong(-1L)
+    private val bleHrsSessionGen = AtomicLong(0L)
+    private val bleHrsStateLock = Any()
     private val changedHookDepth = ThreadLocal.withInitial { 0 }
     private val readHookDepth = ThreadLocal.withInitial { 0 }
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+    private val bleHrsExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "OHB-FTMS-BleHrsPref").apply { isDaemon = true }
+    }
     private val profileExecutor = ThreadPoolExecutor(
         0,
         2,
@@ -63,6 +91,12 @@ object FtmsTreadmillBridgeHook {
     @Volatile
     private var activeConnectionActivityRef: WeakReference<Any>? = null
 
+    @Volatile
+    private var activeModePickerDialog: WeakReference<AlertDialog>? = null
+
+    @Volatile
+    private var activeModePickerActivityRef: WeakReference<Activity>? = null
+
     fun install(cl: ClassLoader) {
         val managerClass = XposedApi.findClass(cl, OppoHostContract.TREADMILL_MANAGER)
         val runningActivityClass = XposedApi.findClass(cl, OppoHostContract.TREADMILL_RUNNING_ACTIVITY)
@@ -81,6 +115,7 @@ object FtmsTreadmillBridgeHook {
             chain.thisObject?.let { activity ->
                 activeConnectionActivityRef = WeakReference(activity)
                 enableKeepRun(activity)
+                updateConnectionModeSelector(activity)
             }
             res
         }
@@ -92,6 +127,14 @@ object FtmsTreadmillBridgeHook {
                     OppoReflect.set(activity, "o", intent.getBooleanExtra("keeprun", false))
                 }
                 enableKeepRun(activity)
+                updateConnectionModeSelector(activity)
+            }
+            res
+        }
+        XposedApi.hookAfter(connectionActivityClass, "b6") { chain, res ->
+            chain.args.firstOrNull()?.let { activity ->
+                activeConnectionActivityRef = WeakReference(activity)
+                updateConnectionModeSelector(activity)
             }
             res
         }
@@ -307,7 +350,7 @@ object FtmsTreadmillBridgeHook {
                 FtmsHandshakeCoordinator.cancel(oldGatt)
                 FtmsSessionRuntime.finishAndSnapshot(existingAgg.mac)
                 WatchHrBridge.setSessionActive(false)
-                BleHrsGattServer.stop()
+                stopBleHrs()
             }
 
             val pendingTarget = FtmsSessionRuntime.consumePendingQrTarget(macArg)
@@ -402,16 +445,25 @@ object FtmsTreadmillBridgeHook {
             FtmsHandshakeCoordinator.cancel(gatt)
             FtmsSessionRuntime.finishAndSnapshot(mac)
             WatchHrBridge.setSessionActive(false)
-            BleHrsGattServer.stop()
+            stopBleHrs()
+        }
+
+        XposedApi.hookAfter(runningActivityClass, "e6") { chain, res ->
+            val activity = chain.thisObject as? Activity ?: return@hookAfter res
+            configureRunningModeBanner(activity)
+            res
         }
 
         XposedApi.hookAfter(runningActivityClass, "j6") { chain, res ->
-            val activity = chain.thisObject ?: return@hookAfter res
-            val banner = FtmsSessionRuntime.currentAggregator()?.latestLiveBannerText() ?: return@hookAfter res
-            runCatching {
-                val tipView = OppoReflect.readField(activity, "B") as? TextView ?: return@hookAfter res
-                tipView.visibility = View.VISIBLE
-                tipView.text = banner
+            val activity = chain.thisObject as? Activity ?: return@hookAfter res
+            val agg = FtmsSessionRuntime.currentAggregator() ?: return@hookAfter res
+            applyRunningBanner(activity, agg)
+            res
+        }
+
+        XposedApi.hookAfter(runningActivityClass, "onDestroy") { chain, res ->
+            (chain.thisObject as? Activity)?.let { activity ->
+                dismissModePickerDialog(onlyIfActivity = activity)
             }
             res
         }
@@ -496,7 +548,10 @@ object FtmsTreadmillBridgeHook {
             FtmsSessionRuntime.startSession(mac, resolvedType).machineType
         }
         WatchHrBridge.setSessionActive(true)
-        OppoReflect.context()?.let { BleHrsGattServer.start(it) }
+        mainHandler.post {
+            activeConnectionActivityRef?.get()?.let { updateConnectionModeSelector(it) }
+        }
+        OppoReflect.context()?.let { maybeStartBleHrs(it) }
 
         val launchHandshake = {
             FtmsHandshakeCoordinator.start(
@@ -625,7 +680,7 @@ object FtmsTreadmillBridgeHook {
 
         subscribeTrainingStatusIfSupported(bleClient, gatt, mac)
         subscribeAdditionalFtmsAndHrs(cl, manager, bleClient, gatt, mac, resolvedType)
-        OppoReflect.context()?.let { BleHrsGattServer.start(it) }
+        OppoReflect.context()?.let { maybeStartBleHrs(it) }
     }
 
     private fun subscribeTrainingStatusIfSupported(
@@ -848,4 +903,298 @@ object FtmsTreadmillBridgeHook {
             .takeIf { it in 20.0..250.0 } ?: 65.0
         UserProfile(age = age, male = male, targetKg = weightKg, heightCm = heightCm)
     }.getOrNull()
+
+    internal data class BleHrsPrefResolution(
+        val enabled: Boolean,
+        val fromIpc: Boolean,
+        val hasCachedValue: Boolean,
+    )
+
+    internal fun resolveBleHrsBroadcastPref(ipcValue: Boolean?, cachedRaw: String?): BleHrsPrefResolution {
+        if (ipcValue != null) {
+            return BleHrsPrefResolution(enabled = ipcValue, fromIpc = true, hasCachedValue = true)
+        }
+        return when (cachedRaw?.trim().orEmpty()) {
+            "1" -> BleHrsPrefResolution(enabled = true, fromIpc = false, hasCachedValue = true)
+            "0" -> BleHrsPrefResolution(enabled = false, fromIpc = false, hasCachedValue = true)
+            else -> BleHrsPrefResolution(enabled = false, fromIpc = false, hasCachedValue = false)
+        }
+    }
+
+    private fun stopBleHrs() {
+        synchronized(bleHrsStateLock) {
+            bleHrsSessionGen.incrementAndGet()
+            BleHrsGattServer.stop()
+        }
+    }
+
+    private fun maybeStartBleHrs(context: Context) {
+        val appCtx = context.applicationContext ?: context
+        val gen = bleHrsSessionGen.get()
+        bleHrsExecutor.execute {
+            synchronized(bleHrsStateLock) {
+                if (bleHrsSessionGen.get() != gen || FtmsSessionRuntime.currentAggregator() == null) return@execute
+            }
+            val pref = resolveBleHrsBroadcastEnabled(appCtx)
+            synchronized(bleHrsStateLock) {
+                if (bleHrsSessionGen.get() != gen || FtmsSessionRuntime.currentAggregator() == null) return@execute
+                if (pref.enabled) {
+                    if (!pref.fromIpc) {
+                        BridgeLog.i("ftms ble-hrs settings IPC unavailable; using cached setting (enabled=true)")
+                    }
+                    BleHrsGattServer.start(appCtx)
+                } else {
+                    if (loggedBleHrsDisabledGen.getAndSet(gen) != gen) {
+                        val reason = when {
+                            pref.fromIpc -> "disabled in module settings"
+                            pref.hasCachedValue -> "disabled in cached module settings (IPC unavailable)"
+                            else -> "module settings IPC unavailable and no cached setting"
+                        }
+                        BridgeLog.i("ftms ble-hrs skipped: $reason")
+                    }
+                    BleHrsGattServer.stop()
+                }
+            }
+        }
+    }
+
+    private fun resolveBleHrsBroadcastEnabled(appCtx: Context): BleHrsPrefResolution {
+        val ipcValue = MiHomeBridgeClient.readBleHrsBroadcastEnabled(appCtx)
+        val dir = runCatching { appCtx.noBackupFilesDir }.getOrNull() ?: appCtx.filesDir
+        val cacheFile = File(dir, BLE_HRS_CACHE_FILE)
+        if (ipcValue != null) {
+            writeBleHrsCacheAtomically(cacheFile, if (ipcValue) "1" else "0")
+            return resolveBleHrsBroadcastPref(ipcValue, null)
+        }
+        val cached = runCatching {
+            if (cacheFile.isFile) cacheFile.readText(Charsets.UTF_8) else null
+        }.getOrNull()
+        return resolveBleHrsBroadcastPref(null, cached)
+    }
+
+    private fun writeBleHrsCacheAtomically(file: File, value: String) {
+        runCatching {
+            file.parentFile?.mkdirs()
+            val tmp = File(file.parentFile, "${file.name}.${android.os.Process.myPid()}.tmp")
+            FileOutputStream(tmp).use { fos ->
+                fos.write(value.toByteArray(Charsets.UTF_8))
+                fos.flush()
+            }
+            if (!tmp.renameTo(file)) {
+                tmp.delete()
+            }
+        }
+    }
+
+    internal fun shouldShowTreadmillModeSelector(
+        mac: String?,
+        activeAggMac: String?,
+        activeAggType: FtmsMachineType?,
+        isKnownOrActiveFtms: Boolean,
+        hint: FtmsMachineType?,
+    ): Boolean {
+        if (mac.isNullOrBlank()) return false
+        val normMac = FtmsAdvertParser.normalizeMac(mac) ?: mac.trim().uppercase(Locale.US)
+        if (activeAggMac != null && activeAggType != null && activeAggMac.equals(normMac, ignoreCase = true)) {
+            return activeAggType == FtmsMachineType.TREADMILL
+        }
+        if (!isKnownOrActiveFtms) return false
+        return hint == null || hint == FtmsMachineType.TREADMILL || hint == FtmsMachineType.UNKNOWN
+    }
+
+    private fun shouldShowTreadmillModeSelectorForConnection(activity: Any): Boolean {
+        val mac = OppoReflect.readFieldString(activity, "k")
+        val activeAgg = if (!mac.isNullOrBlank()) FtmsSessionRuntime.currentAggregator(mac) else null
+        return shouldShowTreadmillModeSelector(
+            mac = mac,
+            activeAggMac = activeAgg?.mac,
+            activeAggType = activeAgg?.machineType,
+            isKnownOrActiveFtms = FtmsSessionRuntime.isKnownOrActiveFtms(mac),
+            hint = FtmsSessionRuntime.machineTypeHint(mac),
+        )
+    }
+
+    private fun updateConnectionModeSelector(activityObj: Any) {
+        val activity = activityObj as? Activity ?: return
+        runCatching {
+            val content = activity.findViewById<ViewGroup>(android.R.id.content) ?: return
+            val existing = content.findViewWithTag<LinearLayout>(MODE_SELECTOR_BAR_TAG)
+            if (!shouldShowTreadmillModeSelectorForConnection(activity)) {
+                existing?.visibility = View.GONE
+                return
+            }
+            val selected = FtmsSessionRuntime.selectedTreadmillMode(activity)
+            val bar = existing ?: buildConnectionModeSelectorBar(activity).also { created ->
+                val lp = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+                ).apply {
+                    bottomMargin = dp(activity, 56)
+                }
+                created.setOnApplyWindowInsetsListener { v, insets ->
+                    val navBottom = insets.getInsets(WindowInsets.Type.navigationBars()).bottom
+                    (v.layoutParams as? FrameLayout.LayoutParams)?.bottomMargin = dp(activity, 56) + navBottom
+                    insets
+                }
+                content.addView(created, lp)
+                created.requestApplyInsets()
+            }
+            bar.visibility = View.VISIBLE
+            styleConnectionModePills(activity, bar, selected)
+        }.onFailure { err ->
+            BridgeLog.e("ftms connection mode selector failed", err)
+        }
+    }
+
+    private fun buildConnectionModeSelectorBar(activity: Activity): LinearLayout {
+        val bar = LinearLayout(activity).apply {
+            tag = MODE_SELECTOR_BAR_TAG
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            elevation = dp(activity, 4).toFloat()
+            setPadding(dp(activity, 6), dp(activity, 6), dp(activity, 6), dp(activity, 6))
+        }
+        FtmsTreadmillMode.entries.forEach { mode ->
+            val pill = TextView(activity).apply {
+                tag = mode
+                text = mode.labelZh
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                gravity = Gravity.CENTER
+                setPadding(dp(activity, 14), dp(activity, 8), dp(activity, 14), dp(activity, 8))
+                setOnClickListener {
+                    FtmsSessionRuntime.setSelectedTreadmillMode(activity, mode)
+                    styleConnectionModePills(activity, bar, mode)
+                }
+            }
+            bar.addView(pill)
+        }
+        return bar
+    }
+
+    private fun styleConnectionModePills(
+        activity: Activity,
+        bar: LinearLayout,
+        selected: FtmsTreadmillMode,
+    ) {
+        val dark = (activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        bar.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(activity, 24).toFloat()
+            setColor(if (dark) 0xE6222428.toInt() else 0xF2FFFFFF.toInt())
+            setStroke(dp(activity, 1), if (dark) 0x26FFFFFF else 0x18000000)
+        }
+        val activeBgColor = if (dark) 0xFF478BFF.toInt() else 0xFF1677FF.toInt()
+        val inactiveTextColor = if (dark) 0xFFB8BDC7.toInt() else 0xFF4E5561.toInt()
+        for (i in 0 until bar.childCount) {
+            val child = bar.getChildAt(i) as? TextView ?: continue
+            val mode = child.tag as? FtmsTreadmillMode ?: continue
+            val isSelected = mode == selected
+            child.setTextColor(if (isSelected) Color.WHITE else inactiveTextColor)
+            child.background = if (isSelected) {
+                GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(activity, 18).toFloat()
+                    setColor(activeBgColor)
+                }
+            } else {
+                null
+            }
+        }
+    }
+
+    private fun configureRunningModeBanner(activity: Activity) {
+        runCatching {
+            val tipView = OppoReflect.readField(activity, "B") as? TextView ?: return
+            val agg = FtmsSessionRuntime.currentAggregator()
+            if (agg == null || agg.machineType != FtmsMachineType.TREADMILL) {
+                tipView.setOnClickListener(null)
+                tipView.isClickable = false
+                if (agg != null) {
+                    applyRunningBanner(activity, agg)
+                }
+                return
+            }
+            tipView.isClickable = true
+            tipView.isFocusable = true
+            tipView.setOnClickListener {
+                showTreadmillModePickerDialog(activity)
+            }
+            applyRunningBanner(activity, agg)
+        }
+    }
+
+    private fun applyRunningBanner(activity: Activity, agg: FtmsSampleAggregator) {
+        runCatching {
+            val tipView = OppoReflect.readField(activity, "B") as? TextView ?: return
+            if (agg.machineType == FtmsMachineType.TREADMILL) {
+                val mode = FtmsTreadmillMode.fromSportMode(agg.effectiveSportMode())
+                val rawBanner = agg.latestLiveBannerText()
+                val metricsOnly = rawBanner
+                    ?.removePrefix("${mode.labelZh} · ")
+                    ?.takeIf { it.isNotBlank() && it != mode.labelZh }
+                tipView.visibility = View.VISIBLE
+                tipView.text = listOfNotNull(mode.labelZh, metricsOnly, "点击切换").joinToString(" · ")
+                if (!tipView.isClickable) {
+                    tipView.isClickable = true
+                    tipView.isFocusable = true
+                    tipView.setOnClickListener {
+                        showTreadmillModePickerDialog(activity)
+                    }
+                }
+            } else {
+                val banner = agg.latestLiveBannerText() ?: return
+                tipView.visibility = View.VISIBLE
+                tipView.text = banner
+            }
+        }
+    }
+
+    private fun dismissModePickerDialog(onlyIfActivity: Activity? = null) {
+        val owner = activeModePickerActivityRef?.get()
+        if (onlyIfActivity != null && owner != null && owner !== onlyIfActivity) {
+            return
+        }
+        val dialog = activeModePickerDialog?.get()
+        activeModePickerDialog = null
+        activeModePickerActivityRef = null
+        if (dialog != null && dialog.isShowing) {
+            runCatching { dialog.dismiss() }
+        }
+    }
+
+    private fun showTreadmillModePickerDialog(activity: Activity) {
+        val agg = FtmsSessionRuntime.currentAggregator() ?: return
+        if (agg.machineType != FtmsMachineType.TREADMILL || activity.isFinishing || activity.isDestroyed) return
+        dismissModePickerDialog()
+        val modes = FtmsTreadmillMode.entries
+        val currentIndex = modes.indexOfFirst { it.sportMode == agg.effectiveSportMode() }.coerceAtLeast(0)
+        val labels = modes.map { it.labelZh }.toTypedArray()
+        val dialog = AlertDialog.Builder(activity)
+            .setTitle("选择跑步机运动模式")
+            .setSingleChoiceItems(labels, currentIndex) { dlg, which ->
+                val chosen = modes[which]
+                FtmsSessionRuntime.setSelectedTreadmillMode(activity, chosen)
+                FtmsSessionRuntime.currentAggregator()
+                    ?.takeIf { it.machineType == FtmsMachineType.TREADMILL }
+                    ?.let { applyRunningBanner(activity, it) }
+                dlg.dismiss()
+            }
+            .setNegativeButton("取消", null)
+            .create()
+        dialog.setOnDismissListener {
+            if (activeModePickerDialog?.get() === dialog) {
+                activeModePickerDialog = null
+                activeModePickerActivityRef = null
+            }
+        }
+        activeModePickerDialog = WeakReference(dialog)
+        activeModePickerActivityRef = WeakReference(activity)
+        dialog.show()
+    }
+
+    private fun dp(context: Context, value: Int): Int =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), context.resources.displayMetrics).toInt()
 }

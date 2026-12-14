@@ -6,12 +6,20 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.health.connect.datatypes.DistanceRecord
+import android.health.connect.datatypes.ExerciseSessionRecord
+import android.health.connect.datatypes.HeartRateRecord
+import android.health.connect.datatypes.StepsRecord
+import android.health.connect.datatypes.TotalCaloriesBurnedRecord
 import android.os.Build
 import android.os.SystemClock
 import io.github.homoland.ohealthconnect.BridgeConstants
 import io.github.homoland.ohealthconnect.BridgeLog
 import io.github.homoland.ohealthconnect.BuildConfig
+import io.github.homoland.ohealthconnect.device.ftms.FtmsUuids
 import io.github.homoland.ohealthconnect.healthconnect.CompanionSyncPayload
+import io.github.homoland.ohealthconnect.healthconnect.DailyActivityDeduplicator
 import io.github.homoland.ohealthconnect.healthconnect.HealthConnectPayloadCodec
 import io.github.homoland.ohealthconnect.healthconnect.HealthConnectSyncPolicy
 import io.github.homoland.ohealthconnect.healthconnect.HealthConnectSyncStatus
@@ -41,6 +49,7 @@ internal object HealthConnectHook {
     const val ACTION_CALLER_PROOF = "io.github.homoland.ohealthconnect.HC_CALLER_PROOF"
     const val ACTION_HOST_PROOF = "io.github.homoland.ohealthconnect.HC_HOST_PROOF"
     const val EXTRA_FULL_BACKFILL = "full_backfill"
+    const val EXTRA_LOOKBACK_DAYS = HealthConnectSyncStatus.EXTRA_LOOKBACK_DAYS
     const val EXTRA_REQUEST_ID = HealthConnectSyncStatus.EXTRA_REQUEST_ID
     const val EXTRA_EMIT_STATUS = "emit_status"
     const val EXTRA_CALLER_PROOF = "caller_proof"
@@ -48,7 +57,16 @@ internal object HealthConnectHook {
     private const val LOCK_FILE_NAME = "ohealthconnect_hc_sync.lock"
     private const val WATERMARKS_FILE_NAME = "ohealthconnect_hc_watermarks.json"
     private const val LAST_REQUEST_FILE_NAME = "ohealthconnect_hc_last_req.txt"
+    private const val CLEANED_IDS_FILE_NAME = "ohealthconnect_hc_cleaned_ids.txt"
+    private const val WORKOUT_LEDGER_FILE_NAME = "ohealthconnect_hc_workouts.txt"
     private const val COMPANION_BLOCKED_FILE_NAME = "ohealthconnect_hc_companion_blocked.txt"
+    private val COMPANION_SCALE_PERMISSIONS = listOf(
+        PlatformHealthConnectApi34.PERM_LEAN_BODY_MASS,
+        PlatformHealthConnectApi34.PERM_BONE_MASS,
+        PlatformHealthConnectApi34.PERM_BODY_WATER_MASS,
+        PlatformHealthConnectApi34.PERM_BMR,
+    )
+    private const val MAX_CLEANED_IDS_HISTORY = 5000
     private const val FULL_SYNC_DEBOUNCE_MS = 30_000L
     private const val FAST_SYNC_DEDUP_WINDOW_MS = 15_000L
     private const val FAST_SYNC_MAX_CACHE_ENTRIES = 64
@@ -111,7 +129,7 @@ internal object HealthConnectHook {
             OppoHostContract.HC_WEIGHT_STORE,
             OppoHostContract.HC_HEART_RATE_STORE,
             OppoHostContract.HC_SPO2_STORE,
-            OppoHostContract.HC_DAILY_ACTIVITY_STORE,
+            OppoHostContract.HC_WORKOUT_STORE,
         ).forEach { className ->
             val storeClass = XposedApi.findClass(cl, className)
             XposedApi.hookBefore(storeClass, "a") { _ ->
@@ -119,10 +137,58 @@ internal object HealthConnectHook {
             }
         }
 
+        // Replace buggy official HCSleepDataStore (30-min drop + watermark jump) and HCDailyActivityStore
+        // (no workout exclusion + end_time <= now drop + watermark jump) with our accurate sync stages.
+        listOf(
+            OppoHostContract.HC_SLEEP_STORE,
+            OppoHostContract.HC_DAILY_ACTIVITY_STORE,
+        ).forEach { className ->
+            val storeClass = XposedApi.findClass(cl, className)
+            XposedApi.hookAll(storeClass, "a") { chain ->
+                if (chain.args.firstOrNull() != null) {
+                    scheduleFullSync(cl)
+                }
+                kotlinUnit(cl) ?: chain.proceed()
+            }
+        }
+
+        val workoutSyncHelperClass = XposedApi.findClass(cl, OppoHostContract.HC_WORKOUT_SYNC_HELPER)
+        XposedApi.hookAll(workoutSyncHelperClass, "e") { chain ->
+            if (chain.args.size != 4) return@hookAll chain.proceed()
+            val list = chain.args[1] as? List<*> ?: return@hookAll chain.proceed()
+            val filtered = list.filter { item ->
+                if (item == null) return@filter false
+                val display = (OppoReflect.read(item, "getDisplay") as? Number)?.toInt() ?: 1
+                if (display == 2) return@filter false
+                val meta = OppoReflect.readString(item, "getMetaData")
+                DailyActivityDeduplicator.parseAbnormalTrack(meta) == 0
+            }
+            if (filtered.size == list.size) {
+                return@hookAll chain.proceed()
+            }
+            BridgeLog.i("HC workout filter: ${list.size} -> ${filtered.size} (excluded abnormalTrack/deleted)")
+            if (filtered.isEmpty()) {
+                scheduleFullSync(cl)
+                return@hookAll java.lang.Boolean.TRUE
+            }
+            chain.proceed(arrayOf(chain.args[0], filtered, chain.args[2], chain.args[3]))
+        }
+        XposedApi.hookAfter(workoutSyncHelperClass, "c") { chain, result ->
+            val mode = (chain.args.firstOrNull() as? Number)?.toInt()
+            if (mode == FtmsUuids.OPPO_TREADMILL_CLIMB_SPORT_MODE && (result as? Number)?.toInt() == 0) {
+                79 // ExerciseTypes.WALKING
+            } else {
+                result
+            }
+        }
+
         listOf(
             OppoHostContract.PHYSICAL_MENTAL_STORE,
             OppoHostContract.WRIST_TEMPERATURE_STORE,
             OppoHostContract.WRIST_TEMPERATURE_STAT_STORE,
+            OppoHostContract.SLEEP_STORE,
+            OppoHostContract.SPORT_DATA_DETAIL_STORE,
+            OppoHostContract.ONE_TIME_SPORT_STORE,
         ).forEach { storeName ->
             val dataStoreClass = XposedApi.findClass(cl, storeName)
             XposedApi.hookAfter(dataStoreClass, "b") { chain, result ->
@@ -235,10 +301,13 @@ internal object HealthConnectHook {
                         return
                     }
                     val fullBackfill = intent.getBooleanExtra(EXTRA_FULL_BACKFILL, false)
+                    val lookbackDays = HealthConnectSyncPolicy.clampLookbackDays(
+                        intent.getIntExtra(EXTRA_LOOKBACK_DAYS, HealthConnectSyncPolicy.DEFAULT_LOOKBACK_DAYS),
+                    )
                     val requestId = intent.getStringExtra(EXTRA_REQUEST_ID)?.takeIf { it.isNotBlank() }
                     val emitStatus = intent.getBooleanExtra(EXTRA_EMIT_STATUS, requestId != null)
                     BridgeLog.i(
-                        "HC sync requested via foreground broadcast (fullBackfill=$fullBackfill, req=$requestId, emitStatus=$emitStatus)",
+                        "HC sync requested via foreground broadcast (fullBackfill=$fullBackfill, days=$lookbackDays, req=$requestId, emitStatus=$emitStatus)",
                     )
                     if (requestId != null && emitStatus && processName == BridgeConstants.TARGET_PACKAGE) {
                         emitSyncStatus(
@@ -250,6 +319,7 @@ internal object HealthConnectHook {
                                 totalSteps = HealthConnectSyncStatus.TOTAL_STEPS,
                                 stageLabel = "已收到同步请求，准备同步...",
                                 fullBackfill = fullBackfill,
+                                lookbackDays = lookbackDays,
                             ),
                         )
                     }
@@ -257,6 +327,7 @@ internal object HealthConnectHook {
                         cl = cl,
                         force = true,
                         fullBackfill = fullBackfill,
+                        lookbackDays = lookbackDays,
                         requestId = requestId,
                         emitStatus = emitStatus,
                         fallbackContext = appContext,
@@ -276,6 +347,7 @@ internal object HealthConnectHook {
         cl: ClassLoader,
         force: Boolean = false,
         fullBackfill: Boolean = false,
+        lookbackDays: Int = HealthConnectSyncPolicy.DEFAULT_LOOKBACK_DAYS,
         fallbackSsoid: String? = null,
         requestId: String? = null,
         emitStatus: Boolean = false,
@@ -298,6 +370,7 @@ internal object HealthConnectHook {
                 runFullSync(
                     cl = cl,
                     fullBackfill = fullBackfill,
+                    lookbackDays = lookbackDays,
                     waitForLock = bypassDebounce,
                     fallbackSsoid = fallbackSsoid,
                     requestId = requestId,
@@ -346,6 +419,25 @@ internal object HealthConnectHook {
         fastSyncSucceededMs[key] = nowMs
     }
 
+    internal fun shouldCollectScaleSamples(
+        allowWeight: Boolean,
+        allowBodyFat: Boolean,
+        allowHr: Boolean,
+        hasCompanionPerms: Boolean,
+    ): Boolean = allowWeight || allowBodyFat || allowHr || hasCompanionPerms
+
+    internal fun hasCompanionScalePermissions(context: Context): Boolean {
+        val pm = context.packageManager ?: return false
+        return COMPANION_SCALE_PERMISSIONS.any { perm ->
+            runCatching {
+                pm.checkPermission(perm, BuildConfig.APPLICATION_ID) == PackageManager.PERMISSION_GRANTED
+            }.getOrDefault(false)
+        }
+    }
+
+    internal fun resolveStageWatermarkTarget(batch: OppoHealthDbReader.CollectedBatch): Long? =
+        if (batch.truncated) batch.completedUpToMs else batch.maxTimestampMs
+
     internal fun clearFastSyncDedupCache() {
         fastSyncSucceededMs.clear()
     }
@@ -382,7 +474,23 @@ internal object HealthConnectHook {
                     PlatformHealthConnectApi34.InsertBatchResult(insertedCount = 0, allSucceeded = true)
                 }
                 val companionRes = if (sample.hasCompanionMetrics) {
-                    sendToCompanion(context, CompanionSyncPayload(scaleSamples = listOf(sample)), fromForegroundRequest = false)
+                    var synced: CompanionSyncResult? = null
+                    val outcome = withCrossProcessSyncLock(
+                        context = context,
+                        waitForLock = true,
+                        requestId = null,
+                    ) {
+                        synced = sendToCompanion(
+                            context,
+                            CompanionSyncPayload(scaleSamples = listOf(sample)),
+                            fromForegroundRequest = false,
+                        )
+                    }
+                    if (outcome == LockOutcome.EXECUTED) {
+                        synced ?: CompanionSyncResult(ok = false, inserted = 0, scaleInserted = 0, skinTempInserted = 0)
+                    } else {
+                        CompanionSyncResult(ok = false, inserted = 0, scaleInserted = 0, skinTempInserted = 0)
+                    }
                 } else {
                     CompanionSyncResult(ok = true, inserted = 0, scaleInserted = 0, skinTempInserted = 0)
                 }
@@ -402,6 +510,7 @@ internal object HealthConnectHook {
     private fun runFullSync(
         cl: ClassLoader,
         fullBackfill: Boolean = false,
+        lookbackDays: Int = HealthConnectSyncPolicy.DEFAULT_LOOKBACK_DAYS,
         waitForLock: Boolean = false,
         fallbackSsoid: String? = null,
         requestId: String? = null,
@@ -417,6 +526,7 @@ internal object HealthConnectHook {
                     cl = cl,
                     context = context,
                     fullBackfill = fullBackfill,
+                    lookbackDays = lookbackDays,
                     fallbackSsoid = fallbackSsoid,
                     requestId = requestId,
                     emitStatus = emitStatus,
@@ -455,10 +565,17 @@ internal object HealthConnectHook {
         cl: ClassLoader,
         context: Context,
         fullBackfill: Boolean,
+        lookbackDays: Int,
         fallbackSsoid: String?,
         requestId: String?,
         emitStatus: Boolean,
     ) {
+        val resolvedLookbackDays = HealthConnectSyncPolicy.clampLookbackDays(lookbackDays)
+        val initialLookbackMs = if (fullBackfill) {
+            HealthConnectSyncPolicy.lookbackMsForDays(resolvedLookbackDays)
+        } else {
+            HealthConnectSyncPolicy.INITIAL_LOOKBACK_MS
+        }
         val rawSsoid = runCatching { OppoAccount.manager(cl) }.getOrNull()
             ?.let { runCatching { OppoReflect.call(it, "getSsoid") as? String }.getOrNull() }
             ?.takeIf { it.isNotBlank() }
@@ -495,6 +612,7 @@ internal object HealthConnectHook {
                         totalSteps = HealthConnectSyncStatus.TOTAL_STEPS,
                         stageLabel = "准备同步数据...",
                         fullBackfill = fullBackfill,
+                        lookbackDays = resolvedLookbackDays,
                     ),
                 )
             }
@@ -508,9 +626,12 @@ internal object HealthConnectHook {
         var scaleHostCount = 0
         var spo2Count = 0
         var hrCount = 0
+        var sleepCount = 0
+        var dailyActivityCount = 0
         var distanceCount = 0
         var scaleCompanionCount = 0
         var skinTempCount = 0
+        var cleanedCount = 0
         var failedStages = 0
 
         fun emitStep(step: Int, stageLabel: String) {
@@ -524,15 +645,19 @@ internal object HealthConnectHook {
                     totalSteps = HealthConnectSyncStatus.TOTAL_STEPS,
                     stageLabel = stageLabel,
                     fullBackfill = fullBackfill,
+                    lookbackDays = resolvedLookbackDays,
                     hostWritten = hostWritten,
                     companionWritten = companionWritten,
                     hrvCount = hrvCount,
                     scaleHostCount = scaleHostCount,
                     spo2Count = spo2Count,
                     hrCount = hrCount,
+                    sleepCount = sleepCount,
+                    dailyActivityCount = dailyActivityCount,
                     distanceCount = distanceCount,
                     scaleCompanionCount = scaleCompanionCount,
                     skinTempCount = skinTempCount,
+                    cleanedCount = cleanedCount,
                     failedStages = failedStages,
                 ),
             )
@@ -566,11 +691,13 @@ internal object HealthConnectHook {
                 nowMs = now,
                 overlapMs = overlapMs,
                 fullBackfill = fullBackfill,
+                initialLookbackMs = initialLookbackMs,
             )
             val startMs = if (alignStartToMinute) (rawStart / 60_000L) * 60_000L else rawStart
             val batch = collect(startMs)
+            val watermarkTarget = resolveStageWatermarkTarget(batch)
             if (batch.records.isEmpty()) {
-                if (updateWatermark(wmKey, batch.maxTimestampMs)) {
+                if (updateWatermark(wmKey, watermarkTarget)) {
                     saveWatermarks(context, watermarks)
                 }
                 return 0
@@ -592,7 +719,7 @@ internal object HealthConnectHook {
             )
             hostWritten += res.insertedCount
             if (res.allSucceeded) {
-                if (updateWatermark(wmKey, batch.maxTimestampMs)) {
+                if (updateWatermark(wmKey, watermarkTarget)) {
                     saveWatermarks(context, watermarks)
                 }
             } else {
@@ -602,7 +729,7 @@ internal object HealthConnectHook {
         }
 
         try {
-            // Step 1/6: HRV
+            // Step 1/8: HRV
             emitStep(1, "HRV")
             hrvCount += syncHostStage(
                 step = 1,
@@ -612,11 +739,12 @@ internal object HealthConnectHook {
                 overlapMs = HealthConnectSyncPolicy.DELAYED_METRIC_OVERLAP_MS,
             ) { startMs -> OppoHealthDbReader.collectHrvRecords(cl, rawSsoid, startMs, now) }
 
-            // Step 2/6: Scale (weight / body fat / scale HR) — query scale samples once for Step 2 & Step 6.
+            // Step 2/8: Scale (weight / body fat / scale HR) — query scale samples once for Step 2 & Step 8.
             emitStep(2, "体脂秤")
             val allowWeight = PlatformHealthConnectApi34.hasPermission(context, PlatformHealthConnectApi34.PERM_WEIGHT)
             val allowBodyFat = PlatformHealthConnectApi34.hasPermission(context, PlatformHealthConnectApi34.PERM_BODY_FAT)
             val allowHr = PlatformHealthConnectApi34.hasPermission(context, PlatformHealthConnectApi34.PERM_HEART_RATE)
+            val hasCompanionPerms = hasCompanionScalePermissions(context)
 
             val scaleHostKey = "${accountKey}_scale_host"
             val scaleCompanionKey = "${accountKey}_scale_companion"
@@ -625,19 +753,25 @@ internal object HealthConnectHook {
                 nowMs = now,
                 overlapMs = HealthConnectSyncPolicy.DELAYED_METRIC_OVERLAP_MS,
                 fullBackfill = fullBackfill,
+                initialLookbackMs = initialLookbackMs,
             )
             val scaleCompanionStart = HealthConnectSyncPolicy.computeWindowStart(
                 storedWatermarkMs = watermarks[scaleCompanionKey] ?: 0L,
                 nowMs = now,
                 overlapMs = HealthConnectSyncPolicy.DELAYED_METRIC_OVERLAP_MS,
                 fullBackfill = fullBackfill,
+                initialLookbackMs = initialLookbackMs,
             )
-            val scaleSamples = OppoHealthDbReader.collectScaleSamples(
-                cl,
-                rawSsoid,
-                minOf(scaleHostStart, scaleCompanionStart),
-                now,
-            )
+            val scaleSamples = if (shouldCollectScaleSamples(allowWeight, allowBodyFat, allowHr, hasCompanionPerms)) {
+                OppoHealthDbReader.collectScaleSamples(
+                    cl,
+                    rawSsoid,
+                    minOf(scaleHostStart, scaleCompanionStart),
+                    now,
+                )
+            } else {
+                emptyList()
+            }
 
             if (allowWeight || allowBodyFat || allowHr) {
                 val hostScaleSamples = scaleSamples.filter { it.timestampMs >= scaleHostStart }
@@ -676,7 +810,7 @@ internal object HealthConnectHook {
                 }
             }
 
-            // Step 3/6: SpO2 (type = 4)
+            // Step 3/8: SpO2 (type = 4)
             emitStep(3, "血氧")
             spo2Count += syncHostStage(
                 step = 3,
@@ -686,7 +820,7 @@ internal object HealthConnectHook {
                 overlapMs = HealthConnectSyncPolicy.DELAYED_METRIC_OVERLAP_MS,
             ) { startMs -> OppoHealthDbReader.collectSpo2Type4Records(cl, rawSsoid, startMs, now) }
 
-            // Step 4/6: High-res Heart Rate
+            // Step 4/8: High-res Heart Rate
             emitStep(4, "心率")
             hrCount += syncHostStage(
                 step = 4,
@@ -698,18 +832,276 @@ internal object HealthConnectHook {
                 alignStartToMinute = true,
             ) { startMs -> OppoHealthDbReader.collectHighResHeartRateRecords(cl, rawSsoid, startMs, now) }
 
-            // Step 5/6: Daily Distance
-            emitStep(5, "日常距离")
-            distanceCount += syncHostStage(
+            // Step 5/8: Sleep (no 30-minute holdback or watermark jump)
+            emitStep(5, "睡眠")
+            sleepCount += syncHostStage(
                 step = 5,
-                stageLabel = "日常距离",
-                suffix = "distance",
-                permitted = PlatformHealthConnectApi34.hasPermission(context, PlatformHealthConnectApi34.PERM_DISTANCE),
-                overlapMs = HealthConnectSyncPolicy.HIGH_FREQ_METRIC_OVERLAP_MS,
-            ) { startMs -> OppoHealthDbReader.collectDailyDistanceRecords(cl, rawSsoid, startMs, now) }
+                stageLabel = "睡眠",
+                suffix = "sleep",
+                permitted = PlatformHealthConnectApi34.hasPermission(context, PlatformHealthConnectApi34.PERM_SLEEP),
+                overlapMs = HealthConnectSyncPolicy.DELAYED_METRIC_OVERLAP_MS,
+            ) { startMs -> OppoHealthDbReader.collectSleepRecords(cl, rawSsoid, startMs, now) }
 
-            // Step 6/6: Companion body-composition & wrist temperature
-            emitStep(6, "体成分与腕温")
+            // Step 6/8 & Step 7/8 share one DBSportDataDetail + OneTimeSport query.
+            val allowSteps = PlatformHealthConnectApi34.hasPermission(context, PlatformHealthConnectApi34.PERM_STEPS)
+            val allowCalories = PlatformHealthConnectApi34.hasPermission(context, PlatformHealthConnectApi34.PERM_TOTAL_CALORIES)
+            val allowDistance = PlatformHealthConnectApi34.hasPermission(context, PlatformHealthConnectApi34.PERM_DISTANCE)
+            val allowExercise = PlatformHealthConnectApi34.hasPermission(context, PlatformHealthConnectApi34.PERM_EXERCISE)
+
+            val dailyKey = "${accountKey}_daily_activity"
+            val distanceKey = "${accountKey}_distance"
+            val dailyStart = if (allowSteps || allowCalories) {
+                (HealthConnectSyncPolicy.computeWindowStart(
+                    storedWatermarkMs = watermarks[dailyKey] ?: 0L,
+                    nowMs = now,
+                    overlapMs = HealthConnectSyncPolicy.HIGH_FREQ_METRIC_OVERLAP_MS,
+                    fullBackfill = fullBackfill,
+                    initialLookbackMs = initialLookbackMs,
+                ) / 60_000L) * 60_000L
+            } else {
+                null
+            }
+            val distanceStart = if (allowDistance) {
+                (HealthConnectSyncPolicy.computeWindowStart(
+                    storedWatermarkMs = watermarks[distanceKey] ?: 0L,
+                    nowMs = now,
+                    overlapMs = HealthConnectSyncPolicy.HIGH_FREQ_METRIC_OVERLAP_MS,
+                    fullBackfill = fullBackfill,
+                    initialLookbackMs = initialLookbackMs,
+                ) / 60_000L) * 60_000L
+            } else {
+                null
+            }
+
+            val workoutLedger = if (dailyStart != null || distanceStart != null) {
+                loadWorkoutLedger(context)
+            } else {
+                LinkedHashMap()
+            }
+            var workoutsResult: OppoHealthDbReader.WorkoutIntervalsResult? = null
+            val dailyPlan = if (dailyStart != null || distanceStart != null) {
+                emitStep(6, "步数与热量")
+                val planStart = minOf(dailyStart ?: Long.MAX_VALUE, distanceStart ?: Long.MAX_VALUE)
+                val queriedWorkouts = OppoHealthDbReader.collectWorkoutIntervalsWithStatus(
+                    cl = cl,
+                    rawSsoid = rawSsoid,
+                    startMs = (planStart - 12L * 60 * 60 * 1000L).coerceAtLeast(0L),
+                    endMs = now,
+                )
+                workoutsResult = queriedWorkouts
+                val disappearedWorkoutIds = if (queriedWorkouts.querySucceeded) {
+                    DailyActivityDeduplicator.findDisappearedWorkoutIds(
+                        ledger = workoutLedger,
+                        queriedWorkouts = queriedWorkouts.intervals,
+                        windowStartMs = planStart,
+                        windowEndMs = now,
+                    )
+                } else {
+                    emptySet()
+                }
+                OppoHealthDbReader.collectDailyActivityPlan(
+                    cl = cl,
+                    rawSsoid = rawSsoid,
+                    startMs = planStart,
+                    endMs = now,
+                    workouts = queriedWorkouts.intervals,
+                    disappearedWorkoutClientIds = disappearedWorkoutIds,
+                )
+            } else {
+                null
+            }
+
+            val previouslyCleaned = if (dailyPlan != null) loadCleanedIds(context) else LinkedHashSet()
+            var cleanedIdsChanged = false
+
+            fun deleteObsoleteRecords(
+                recordClass: Class<out android.health.connect.datatypes.Record>,
+                typePrefix: String,
+                rawIds: Collection<String>,
+                countInBanner: Boolean,
+            ): Pair<Int, Set<String>> {
+                val distinctIds = rawIds.asSequence().map { it.trim() }.filter { it.isNotEmpty() }.distinct().toList()
+                if (distinctIds.isEmpty()) return 0 to emptySet()
+                val alreadyCleaned = if (fullBackfill) {
+                    emptySet()
+                } else {
+                    distinctIds.filterTo(LinkedHashSet()) { "$typePrefix:$it" in previouslyCleaned }
+                }
+                val toSubmit = distinctIds.filter { it !in alreadyCleaned }
+                val succeeded = if (toSubmit.isEmpty()) {
+                    emptySet()
+                } else {
+                    PlatformHealthConnectApi34.deleteRecordsByClientIds(context, recordClass, toSubmit)
+                }
+                var newlyAdded = 0
+                for (id in succeeded) {
+                    val key = "$typePrefix:$id"
+                    if (previouslyCleaned.add(key)) {
+                        cleanedIdsChanged = true
+                        newlyAdded++
+                    }
+                }
+                val confirmed = LinkedHashSet<String>(alreadyCleaned.size + succeeded.size)
+                confirmed.addAll(alreadyCleaned)
+                confirmed.addAll(succeeded)
+                return (if (countInBanner) newlyAdded else 0) to confirmed
+            }
+
+            val remainingCleanedWorkouts = dailyPlan?.obsoleteWorkoutClientIds?.toMutableSet() ?: mutableSetOf()
+
+            if (dailyPlan != null && dailyStart != null) {
+                // Delete obsolete / overlapping 1-min daily activity & suppressed abnormal workout records before upserting.
+                val deleteDailyIds = dailyPlan.obsoleteDailyClientIds + dailyPlan.obsoleteWorkoutClientIds
+                if (deleteDailyIds.isNotEmpty()) {
+                    if (allowSteps) {
+                        val (added, confirmed) = deleteObsoleteRecords(
+                            StepsRecord::class.java,
+                            "steps",
+                            deleteDailyIds,
+                            countInBanner = true,
+                        )
+                        cleanedCount += added
+                        remainingCleanedWorkouts.retainAll(confirmed)
+                    }
+                    if (allowCalories) {
+                        val (added, confirmed) = deleteObsoleteRecords(
+                            TotalCaloriesBurnedRecord::class.java,
+                            "cal",
+                            deleteDailyIds,
+                            countInBanner = true,
+                        )
+                        cleanedCount += added
+                        remainingCleanedWorkouts.retainAll(confirmed)
+                    }
+                }
+
+                val dailyRecords = OppoHealthDbReader.buildDailyStepsAndCaloriesRecords(
+                    plan = dailyPlan,
+                    minStartMs = dailyStart,
+                    allowSteps = allowSteps,
+                    allowCalories = allowCalories,
+                )
+                if (dailyRecords.isNotEmpty()) {
+                    var lastDailyProgressMs = 0L
+                    val res = PlatformHealthConnectApi34.insertRecordsDetailed(
+                        context = context,
+                        records = dailyRecords,
+                        batchSize = DEFAULT_BATCH_SIZE,
+                        onProgress = { processed, total ->
+                            if (total > DEFAULT_BATCH_SIZE && processed < total) {
+                                val nowElapsed = SystemClock.elapsedRealtime()
+                                if (nowElapsed - lastDailyProgressMs >= 2_000L) {
+                                    lastDailyProgressMs = nowElapsed
+                                    emitStep(6, "步数与热量 ($processed/$total)")
+                                }
+                            }
+                        },
+                    )
+                    dailyActivityCount += res.insertedCount
+                    hostWritten += res.insertedCount
+                    if (res.allSucceeded) {
+                        if (updateWatermark(dailyKey, dailyPlan.maxObservedTsMs)) {
+                            saveWatermarks(context, watermarks)
+                        }
+                    } else {
+                        failedStages++
+                    }
+                } else if (updateWatermark(dailyKey, dailyPlan.maxObservedTsMs)) {
+                    saveWatermarks(context, watermarks)
+                }
+            }
+
+            if (dailyPlan != null && dailyPlan.obsoleteWorkoutClientIds.isNotEmpty()) {
+                if (allowExercise) {
+                    val (added, confirmed) = deleteObsoleteRecords(
+                        ExerciseSessionRecord::class.java,
+                        "ex",
+                        dailyPlan.obsoleteWorkoutClientIds,
+                        countInBanner = true,
+                    )
+                    cleanedCount += added
+                    remainingCleanedWorkouts.retainAll(confirmed)
+                }
+                if (allowDistance) {
+                    val (added, confirmed) = deleteObsoleteRecords(
+                        DistanceRecord::class.java,
+                        "wdist",
+                        dailyPlan.obsoleteWorkoutClientIds,
+                        countInBanner = false,
+                    )
+                    cleanedCount += added
+                    remainingCleanedWorkouts.retainAll(confirmed)
+                }
+                if (allowHr) {
+                    val (added, confirmed) = deleteObsoleteRecords(
+                        HeartRateRecord::class.java,
+                        "whr",
+                        dailyPlan.obsoleteWorkoutClientIds,
+                        countInBanner = false,
+                    )
+                    cleanedCount += added
+                    remainingCleanedWorkouts.retainAll(confirmed)
+                }
+            }
+
+            // Step 7/8: Daily Distance (workout intervals excluded)
+            emitStep(7, "日常距离")
+            if (dailyPlan != null && distanceStart != null) {
+                if (dailyPlan.obsoleteDailyDistanceClientIds.isNotEmpty()) {
+                    val (added, _) = deleteObsoleteRecords(
+                        DistanceRecord::class.java,
+                        "ddist",
+                        dailyPlan.obsoleteDailyDistanceClientIds,
+                        countInBanner = true,
+                    )
+                    cleanedCount += added
+                }
+                val distBatch = OppoHealthDbReader.buildDailyDistanceRecords(dailyPlan, distanceStart)
+                if (distBatch.records.isNotEmpty()) {
+                    var lastDistProgressMs = 0L
+                    val res = PlatformHealthConnectApi34.insertRecordsDetailed(
+                        context = context,
+                        records = distBatch.records,
+                        batchSize = DEFAULT_BATCH_SIZE,
+                        onProgress = { processed, total ->
+                            if (total > DEFAULT_BATCH_SIZE && processed < total) {
+                                val nowElapsed = SystemClock.elapsedRealtime()
+                                if (nowElapsed - lastDistProgressMs >= 2_000L) {
+                                    lastDistProgressMs = nowElapsed
+                                    emitStep(7, "日常距离 ($processed/$total)")
+                                }
+                            }
+                        },
+                    )
+                    distanceCount += res.insertedCount
+                    hostWritten += res.insertedCount
+                    if (res.allSucceeded) {
+                        if (updateWatermark(distanceKey, distBatch.maxTimestampMs)) {
+                            saveWatermarks(context, watermarks)
+                        }
+                    } else {
+                        failedStages++
+                    }
+                } else if (updateWatermark(distanceKey, distBatch.maxTimestampMs)) {
+                    saveWatermarks(context, watermarks)
+                }
+            }
+            if (cleanedIdsChanged) {
+                saveCleanedIds(context, previouslyCleaned)
+            }
+            workoutsResult?.takeIf { it.querySucceeded }?.let { qr ->
+                val updatedLedger = DailyActivityDeduplicator.applyWorkoutLedgerUpdates(
+                    ledger = workoutLedger,
+                    queriedWorkouts = qr.intervals,
+                    cleanedWorkoutIds = remainingCleanedWorkouts,
+                )
+                if (updatedLedger != workoutLedger) {
+                    saveWorkoutLedger(context, updatedLedger)
+                }
+            }
+
+            // Step 8/8: Companion body-composition & wrist temperature
+            emitStep(8, "体成分与腕温")
             val companionWindowScales = scaleSamples.filter { it.timestampMs >= scaleCompanionStart }
             val companionScales = companionWindowScales.filter { it.hasCompanionMetrics }
             if (companionScales.isEmpty()) {
@@ -726,6 +1118,7 @@ internal object HealthConnectHook {
                     nowMs = now,
                     overlapMs = HealthConnectSyncPolicy.DELAYED_METRIC_OVERLAP_MS,
                     fullBackfill = fullBackfill,
+                    initialLookbackMs = initialLookbackMs,
                 )
                 OppoHealthDbReader.collectWristTempResult(cl, rawSsoid, rawTempStart, now, zoneId)
             } else {
@@ -790,22 +1183,27 @@ internal object HealthConnectHook {
                         totalSteps = HealthConnectSyncStatus.TOTAL_STEPS,
                         stageLabel = "同步完成",
                         fullBackfill = fullBackfill,
+                        lookbackDays = resolvedLookbackDays,
                         hostWritten = hostWritten,
                         companionWritten = companionWritten,
                         hrvCount = hrvCount,
                         scaleHostCount = scaleHostCount,
                         spo2Count = spo2Count,
                         hrCount = hrCount,
+                        sleepCount = sleepCount,
+                        dailyActivityCount = dailyActivityCount,
                         distanceCount = distanceCount,
                         scaleCompanionCount = scaleCompanionCount,
                         skinTempCount = skinTempCount,
+                        cleanedCount = cleanedCount,
                         failedStages = failedStages,
                     ),
                 )
             }
 
             BridgeLog.i(
-                "HC sync done backfill=$fullBackfill hostWritten=$hostWritten " +
+                "HC sync done backfill=$fullBackfill days=$resolvedLookbackDays hostWritten=$hostWritten " +
+                    "sleep=$sleepCount daily=$dailyActivityCount dist=$distanceCount cleaned=$cleanedCount " +
                     "companionWritten=$companionWritten scaleCompanion=$scaleCompanionCount " +
                     "skinTemp=$skinTempCount failedStages=$failedStages",
             )
@@ -837,15 +1235,19 @@ internal object HealthConnectHook {
             .putExtra(HealthConnectSyncStatus.EXTRA_TOTAL_STEPS, snapshot.totalSteps)
             .putExtra(HealthConnectSyncStatus.EXTRA_STAGE_LABEL, snapshot.stageLabel)
             .putExtra(HealthConnectSyncStatus.EXTRA_FULL_BACKFILL, snapshot.fullBackfill)
+            .putExtra(HealthConnectSyncStatus.EXTRA_LOOKBACK_DAYS, snapshot.lookbackDays)
             .putExtra(HealthConnectSyncStatus.EXTRA_HOST_WRITTEN, snapshot.hostWritten)
             .putExtra(HealthConnectSyncStatus.EXTRA_COMPANION_WRITTEN, snapshot.companionWritten)
             .putExtra(HealthConnectSyncStatus.EXTRA_HRV_COUNT, snapshot.hrvCount)
             .putExtra(HealthConnectSyncStatus.EXTRA_SCALE_HOST_COUNT, snapshot.scaleHostCount)
             .putExtra(HealthConnectSyncStatus.EXTRA_SPO2_COUNT, snapshot.spo2Count)
             .putExtra(HealthConnectSyncStatus.EXTRA_HR_COUNT, snapshot.hrCount)
+            .putExtra(HealthConnectSyncStatus.EXTRA_SLEEP_COUNT, snapshot.sleepCount)
+            .putExtra(HealthConnectSyncStatus.EXTRA_DAILY_ACTIVITY_COUNT, snapshot.dailyActivityCount)
             .putExtra(HealthConnectSyncStatus.EXTRA_DISTANCE_COUNT, snapshot.distanceCount)
             .putExtra(HealthConnectSyncStatus.EXTRA_SCALE_COMPANION_COUNT, snapshot.scaleCompanionCount)
             .putExtra(HealthConnectSyncStatus.EXTRA_SKIN_TEMP_COUNT, snapshot.skinTempCount)
+            .putExtra(HealthConnectSyncStatus.EXTRA_CLEANED_COUNT, snapshot.cleanedCount)
             .putExtra(HealthConnectSyncStatus.EXTRA_FAILED_STAGES, snapshot.failedStages)
             .putExtra(HealthConnectSyncStatus.EXTRA_ERROR_MESSAGE, snapshot.errorMessage)
         runCatching {
@@ -1040,6 +1442,46 @@ internal object HealthConnectHook {
         return HealthConnectSyncPolicy.parseWatermarks(raw)
     }
 
+    private fun kotlinUnit(cl: ClassLoader): Any? =
+        runCatching { cl.loadClass("kotlin.Unit").getField("INSTANCE").get(null) }.getOrNull()
+
     private fun saveWatermarks(context: Context, watermarks: Map<String, Long>) =
         writeTextAtomically(noBackupFile(context, WATERMARKS_FILE_NAME), HealthConnectSyncPolicy.encodeWatermarks(watermarks))
+
+    private fun loadCleanedIds(context: Context): LinkedHashSet<String> {
+        val file = noBackupFile(context, CLEANED_IDS_FILE_NAME)
+        val out = LinkedHashSet<String>()
+        if (!file.isFile) return out
+        runCatching {
+            file.readText(Charsets.UTF_8)
+                .lineSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .forEach { out += it }
+        }
+        return out
+    }
+
+    private fun saveCleanedIds(context: Context, ids: Set<String>) {
+        val trimmed = if (ids.size > MAX_CLEANED_IDS_HISTORY) {
+            ids.toList().takeLast(MAX_CLEANED_IDS_HISTORY)
+        } else {
+            ids.toList()
+        }
+        writeTextAtomically(noBackupFile(context, CLEANED_IDS_FILE_NAME), trimmed.joinToString("\n"))
+    }
+
+    private fun loadWorkoutLedger(context: Context): LinkedHashMap<Long, Long> {
+        val file = noBackupFile(context, WORKOUT_LEDGER_FILE_NAME)
+        if (!file.isFile) return LinkedHashMap()
+        val raw = runCatching { file.readText(Charsets.UTF_8) }.getOrNull()
+        return DailyActivityDeduplicator.parseWorkoutLedger(raw)
+    }
+
+    private fun saveWorkoutLedger(context: Context, ledger: Map<Long, Long>) {
+        writeTextAtomically(
+            noBackupFile(context, WORKOUT_LEDGER_FILE_NAME),
+            DailyActivityDeduplicator.encodeWorkoutLedger(ledger),
+        )
+    }
 }

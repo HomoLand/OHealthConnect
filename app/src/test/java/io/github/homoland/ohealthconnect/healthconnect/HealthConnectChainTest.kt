@@ -365,6 +365,18 @@ class HealthConnectChainTest {
         HealthConnectCompanionStore.setExcludeFromRecents(ctx, false)
         assertFalse(HealthConnectCompanionStore.isExcludeFromRecents(ctx))
 
+        assertFalse(HealthConnectCompanionStore.isBleHrsBroadcastEnabled(ctx))
+        HealthConnectCompanionStore.setBleHrsBroadcastEnabled(ctx, true)
+        assertTrue(HealthConnectCompanionStore.isBleHrsBroadcastEnabled(ctx))
+        HealthConnectCompanionStore.setBleHrsBroadcastEnabled(ctx, false)
+        assertFalse(HealthConnectCompanionStore.isBleHrsBroadcastEnabled(ctx))
+
+        assertEquals(30, HealthConnectCompanionStore.lastLookbackDays(ctx))
+        HealthConnectCompanionStore.setLastLookbackDays(ctx, 180)
+        assertEquals(180, HealthConnectCompanionStore.lastLookbackDays(ctx))
+        HealthConnectCompanionStore.setLastLookbackDays(ctx, 99999)
+        assertEquals(3650, HealthConnectCompanionStore.lastLookbackDays(ctx))
+
         assertEquals(
             MiHomeProvider.BgIpcStateAction.CLEAR_BLOCKED,
             MiHomeProvider.resolveBgIpcStateAction(
@@ -401,5 +413,110 @@ class HealthConnectChainTest {
         assertFalse(HealthConnectHook.shouldUseBulkSyncForStoreBatch(0))
         assertFalse(HealthConnectHook.shouldUseBulkSyncForStoreBatch(3))
         assertTrue(HealthConnectHook.shouldUseBulkSyncForStoreBatch(4))
+    }
+
+    @Test
+    fun miHomeBridgeClientSettingsIpc_enforcesTimeoutMissingKeyAndErrorHandling() {
+        assertNull(MiHomeBridgeClient.resolveBleHrsBroadcastSetting(errorCode = null, hasKey = false, value = true))
+        assertNull(MiHomeBridgeClient.resolveBleHrsBroadcastSetting(errorCode = "UNAUTHORIZED", hasKey = true, value = true))
+        assertEquals(true, MiHomeBridgeClient.resolveBleHrsBroadcastSetting(errorCode = null, hasKey = true, value = true))
+        assertEquals(false, MiHomeBridgeClient.resolveBleHrsBroadcastSetting(errorCode = null, hasKey = true, value = false))
+
+        assertEquals(true, MiHomeBridgeClient.runBoundedSettingsCall(timeoutMs = 500L) { true })
+        assertNull(MiHomeBridgeClient.runBoundedSettingsCall(timeoutMs = 500L) { error("boom") })
+        assertNull(
+            MiHomeBridgeClient.runBoundedSettingsCall(timeoutMs = 40L) {
+                Thread.sleep(250L)
+                true
+            },
+        )
+    }
+
+    @Test
+    fun healthConnectBridgeActivity_parseCustomLookbackDays_validatesRange() {
+        assertNull(HealthConnectBridgeActivity.parseCustomLookbackDays(""))
+        assertNull(HealthConnectBridgeActivity.parseCustomLookbackDays("0"))
+        assertNull(HealthConnectBridgeActivity.parseCustomLookbackDays("3651"))
+        assertNull(HealthConnectBridgeActivity.parseCustomLookbackDays("abc"))
+        assertEquals(1, HealthConnectBridgeActivity.parseCustomLookbackDays(" 1 "))
+        assertEquals(3650, HealthConnectBridgeActivity.parseCustomLookbackDays("3650"))
+    }
+
+    @Test
+    fun deleteIdsWithStrategy_returnsOnlySucceededIdsAndBreaksOnTerminalError() {
+        val seenBatches = mutableListOf<List<String>>()
+        val partialRateLimited = PlatformHealthConnectApi34.deleteIdsWithStrategy(
+            clientRecordIds = listOf("a", "b", "c", "d", "e", "f"),
+            batchSize = 2,
+        ) { batch ->
+            seenBatches += batch
+            if ("c" in batch) PlatformHealthConnectApi34.InsertErrorKind.RATE_LIMITED
+            else PlatformHealthConnectApi34.InsertErrorKind.NONE
+        }
+        assertEquals(setOf("a", "b"), partialRateLimited)
+        assertEquals(2, seenBatches.size)
+
+        val transientThenOk = PlatformHealthConnectApi34.deleteIdsWithStrategy(
+            clientRecordIds = listOf("1", "2", "3", "4"),
+            batchSize = 2,
+        ) { batch ->
+            if ("1" in batch) PlatformHealthConnectApi34.InsertErrorKind.TRANSIENT
+            else PlatformHealthConnectApi34.InsertErrorKind.NONE
+        }
+        assertEquals(setOf("3", "4"), transientThenOk)
+    }
+
+    @Test
+    fun paginateChunks_stopsBeforeLaterChunksOnTruncationAndPreservesWatermarkSafety() {
+        val dayMs = HealthConnectSyncPolicy.DAY_MS
+        val start = 1_700_000_000_000L
+        val end = start + 6L * dayMs
+        val queriedRanges = mutableListOf<Pair<Long, Long>>()
+
+        val res = OppoHealthDbReader.paginateChunks(
+            startMs = start,
+            endMs = end,
+            chunkMs = 2L * dayMs,
+            pageSize = 2,
+            maxPagesPerChunk = 2,
+            tsExtractor = { it },
+        ) { qStart, qEnd ->
+            queriedRanges += qStart to qEnd
+            when {
+                qStart == start -> listOf(start + 1000L) // chunk 0 completes in 1 page (< pageSize)
+                qStart == start + 2L * dayMs + 1L -> listOf(qStart + 10L, qStart + 20L) // chunk 1 page 0
+                else -> listOf(qStart + 10L, qStart + 20L) // chunk 1 page 1 -> hits maxPagesPerChunk=2
+            }
+        }
+
+        assertTrue(res.truncated)
+        assertEquals(5, res.rows.size)
+        // Chunk 2 (start + 4d + 1 .. end) must NOT be queried once chunk 1 truncates
+        assertTrue(queriedRanges.none { it.first > start + 4L * dayMs })
+        val expectedCompleted = (start + 2L * dayMs + 1L) + 41L
+        assertEquals(expectedCompleted, res.completedUpToMs)
+
+        val truncatedBatch = OppoHealthDbReader.CollectedBatch(
+            records = emptyList(),
+            maxTimestampMs = end,
+            truncated = true,
+            completedUpToMs = res.completedUpToMs,
+        )
+        assertEquals(res.completedUpToMs, HealthConnectHook.resolveStageWatermarkTarget(truncatedBatch))
+
+        assertFalse(HealthConnectHook.shouldCollectScaleSamples(false, false, false, false))
+        assertTrue(HealthConnectHook.shouldCollectScaleSamples(false, false, false, true))
+        assertTrue(HealthConnectHook.shouldCollectScaleSamples(true, false, false, false))
+    }
+
+    @Test
+    fun sleepSessionZoneOffsets_reflectDstTransitionsIndependently() {
+        val ny = ZoneId.of("America/New_York")
+        // 2026-11-01 00:30 EDT (-04:00) -> 2026-11-01 03:30 EST (-05:00)
+        val startMs = java.time.ZonedDateTime.of(2026, 11, 1, 0, 30, 0, 0, ny).toInstant().toEpochMilli()
+        val endMs = java.time.ZonedDateTime.of(2026, 11, 1, 3, 30, 0, 0, ny).toInstant().toEpochMilli()
+        val (startOffset, endOffset) = OppoHealthDbReader.sleepSessionZoneOffsets(startMs, endMs, ny)
+        assertEquals(-14400, startOffset)
+        assertEquals(-18000, endOffset)
     }
 }

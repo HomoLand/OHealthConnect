@@ -1,8 +1,8 @@
 package io.github.homoland.ohealthconnect.hook.ftms
 
 import io.github.homoland.ohealthconnect.BridgeLog
-import io.github.homoland.ohealthconnect.device.ftms.FtmsMachineType
 import io.github.homoland.ohealthconnect.device.ftms.FtmsSportPayloadBuilder
+import io.github.homoland.ohealthconnect.device.ftms.FtmsUuids
 import io.github.homoland.ohealthconnect.hook.XposedApi
 import io.github.homoland.ohealthconnect.hook.oppo.OppoHostContract
 import io.github.homoland.ohealthconnect.hook.oppo.OppoReflect
@@ -19,8 +19,8 @@ object FtmsPersistenceHook {
                 val deviceUniqueId = OppoReflect.readFieldString(runSession, "c")
                 val summary = FtmsSessionRuntime.findSnapshot(deviceUniqueId) ?: return@runCatching
 
-                if (summary.machineType != FtmsMachineType.TREADMILL) {
-                    OppoReflect.call(sport, "setSportMode", summary.machineType.oppoSportMode)
+                if (summary.effectiveSportMode != FtmsUuids.OPPO_INDOOR_RUN_SPORT_MODE) {
+                    OppoReflect.call(sport, "setSportMode", summary.effectiveSportMode)
                 }
 
                 val oldData = OppoReflect.read(sport, "getData", "data") as? String
@@ -36,7 +36,7 @@ object FtmsPersistenceHook {
                 }
 
                 BridgeLog.i(
-                    "ftms persisted OneTimeSport mode=${summary.machineType.oppoSportMode} " +
+                    "ftms persisted OneTimeSport mode=${summary.effectiveSportMode} " +
                         "hrPts=${summary.heartRateSeries.size} slopePts=${summary.slopePct10Series.size} " +
                         "climbM=${summary.totalClimbMeters}",
                 )
@@ -53,8 +53,8 @@ object FtmsPersistenceHook {
                 val deviceUniqueId = OppoReflect.readFieldString(runSession, "c")
                 val summary = FtmsSessionRuntime.findSnapshot(deviceUniqueId) ?: return@runCatching
 
-                if (summary.machineType != FtmsMachineType.TREADMILL) {
-                    OppoReflect.call(detail, "setSportMode", summary.machineType.oppoSportMode)
+                if (summary.effectiveSportMode != FtmsUuids.OPPO_INDOOR_RUN_SPORT_MODE) {
+                    OppoReflect.call(detail, "setSportMode", summary.effectiveSportMode)
                 }
                 val startTs = (OppoReflect.read(detail, "getStartTimestamp", "startTimestamp") as? Number)?.toLong()
                 val endTs = (OppoReflect.read(detail, "getEndTimestamp", "endTimestamp") as? Number)?.toLong()
