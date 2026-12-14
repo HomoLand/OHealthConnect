@@ -314,9 +314,13 @@ class HealthConnectChainTest {
                 ),
             )
         }
-        // Oldest entries beyond MAX_PENDING_QR_TARGETS (32) are evicted
-        assertFalse(FtmsSessionRuntime.hasPendingQrTarget(keys.first()))
-        assertTrue(FtmsSessionRuntime.hasPendingQrTarget(keys.last()))
+        // Oldest entries beyond MAX_PENDING_QR_TARGETS (32) are deterministically evicted even within the same millisecond
+        keys.take(8).forEach { key ->
+            assertFalse(FtmsSessionRuntime.hasPendingQrTarget(key))
+        }
+        keys.drop(8).forEach { key ->
+            assertTrue(FtmsSessionRuntime.hasPendingQrTarget(key))
+        }
         assertNotNull(FtmsSessionRuntime.consumePendingQrTarget(keys.last()))
         assertNull(FtmsSessionRuntime.consumePendingQrTarget(keys.last()))
     }

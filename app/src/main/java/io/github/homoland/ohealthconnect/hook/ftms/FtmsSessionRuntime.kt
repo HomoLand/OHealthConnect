@@ -29,6 +29,7 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /** Coordinates ephemeral scan selections, active FTMS workout aggregators, and post-stop persistence summaries. */
@@ -49,11 +50,13 @@ object FtmsSessionRuntime {
     }
 
     private data class SnapshotEntry(val summary: FtmsSessionSummary, val createdAtMs: Long)
-    private data class PendingQrEntry(val target: FtmsQrTarget, val createdAtMs: Long)
-    private data class QrTargetEntry(val target: FtmsQrTarget, val createdAtMs: Long)
+    private data class DiscoveryStamp(val seenAtMs: Long, val seq: Long)
+    private data class PendingQrEntry(val target: FtmsQrTarget, val createdAtMs: Long, val seq: Long)
+    private data class QrTargetEntry(val target: FtmsQrTarget, val createdAtMs: Long, val seq: Long)
 
+    private val entrySequence = AtomicLong(0L)
     private val discovered = ConcurrentHashMap<String, FtmsAdvertInfo>()
-    private val discoveredAtMs = ConcurrentHashMap<String, Long>()
+    private val discoveredAtMs = ConcurrentHashMap<String, DiscoveryStamp>()
     private val selectedTypes = ConcurrentHashMap<String, FtmsMachineType>()
     private val qrSelectedMacs = ConcurrentHashMap.newKeySet<String>()
     private val qrTargetsByMac = ConcurrentHashMap<String, QrTargetEntry>()
@@ -104,7 +107,7 @@ object FtmsSessionRuntime {
     fun onDiscovered(info: FtmsAdvertInfo) {
         val now = System.currentTimeMillis()
         discovered[info.mac] = info
-        discoveredAtMs[info.mac] = now
+        discoveredAtMs[info.mac] = DiscoveryStamp(now, entrySequence.incrementAndGet())
         if (info.machineType != FtmsMachineType.UNKNOWN) {
             selectedTypes[info.mac] = info.machineType
         }
@@ -126,7 +129,7 @@ object FtmsSessionRuntime {
         val norm = FtmsAdvertParser.normalizeMac(mac) ?: return
         val now = System.currentTimeMillis()
         discovered[norm] = info
-        discoveredAtMs[norm] = now
+        discoveredAtMs[norm] = DiscoveryStamp(now, entrySequence.incrementAndGet())
         if (info.machineType != FtmsMachineType.UNKNOWN) {
             selectedTypes[norm] = info.machineType
         }
@@ -138,7 +141,7 @@ object FtmsSessionRuntime {
         val norm = FtmsAdvertParser.normalizeMac(rawMac) ?: rawMac.uppercase(Locale.US)
         val now = System.currentTimeMillis()
         qrSelectedMacs.add(norm)
-        qrTargetsByMac[norm] = QrTargetEntry(target, now)
+        qrTargetsByMac[norm] = QrTargetEntry(target, now, entrySequence.incrementAndGet())
         consumedQrFallbackMacs.remove(norm)
         val hint = target.machineTypeHint
         if (hint != null && hint != FtmsMachineType.UNKNOWN) {
@@ -151,7 +154,7 @@ object FtmsSessionRuntime {
         val now = System.currentTimeMillis()
         prunePendingQrTargets(now)
         val key = PENDING_QR_PREFIX + UUID.randomUUID().toString().replace("-", "").take(12).uppercase(Locale.US)
-        pendingQrTargets[key] = PendingQrEntry(target, now)
+        pendingQrTargets[key] = PendingQrEntry(target, now, entrySequence.incrementAndGet())
         prunePendingQrTargets(now)
         return key
     }
@@ -520,7 +523,9 @@ object FtmsSessionRuntime {
             }
         }
         while (pendingQrTargets.size > MAX_PENDING_QR_TARGETS) {
-            val oldestKey = pendingQrTargets.entries.minByOrNull { it.value.createdAtMs }?.key ?: break
+            val oldestKey = pendingQrTargets.entries
+                .minWithOrNull(compareBy<Map.Entry<String, PendingQrEntry>> { it.value.createdAtMs }.thenBy { it.value.seq })
+                ?.key ?: break
             pendingQrTargets.remove(oldestKey)
         }
     }
@@ -530,7 +535,7 @@ object FtmsSessionRuntime {
         val discIt = discoveredAtMs.entries.iterator()
         while (discIt.hasNext()) {
             val entry = discIt.next()
-            if (entry.key != activeMac && nowMs - entry.value > DISCOVERY_TTL_MS) {
+            if (entry.key != activeMac && nowMs - entry.value.seenAtMs > DISCOVERY_TTL_MS) {
                 discIt.remove()
                 discovered.remove(entry.key)
                 if (!qrTargetsByMac.containsKey(entry.key)) {
@@ -541,7 +546,7 @@ object FtmsSessionRuntime {
         while (discovered.size > MAX_DISCOVERED) {
             val oldest = discoveredAtMs.entries
                 .filter { it.key != activeMac }
-                .minByOrNull { it.value }
+                .minWithOrNull(compareBy<Map.Entry<String, DiscoveryStamp>> { it.value.seenAtMs }.thenBy { it.value.seq })
                 ?.key ?: break
             discoveredAtMs.remove(oldest)
             discovered.remove(oldest)
@@ -565,7 +570,7 @@ object FtmsSessionRuntime {
         while (qrTargetsByMac.size > MAX_QR_TARGETS) {
             val oldest = qrTargetsByMac.entries
                 .filter { it.key != activeMac }
-                .minByOrNull { it.value.createdAtMs }
+                .minWithOrNull(compareBy<Map.Entry<String, QrTargetEntry>> { it.value.createdAtMs }.thenBy { it.value.seq })
                 ?.key ?: break
             qrTargetsByMac.remove(oldest)
             qrSelectedMacs.remove(oldest)
