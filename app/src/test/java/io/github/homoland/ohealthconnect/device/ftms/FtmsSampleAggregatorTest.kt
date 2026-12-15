@@ -695,4 +695,180 @@ class FtmsSampleAggregatorTest {
         assertEquals(32, ellipticalAgg.effectiveSportMode())
         assertEquals(32, ellipticalAgg.snapshotSummary().effectiveSportMode)
     }
+
+    @Test
+    fun treadmillMultiMinuteWithPause_overwritesLegacyFrequencyAndAlignsAllSeriesTimelines() {
+        val t0 = 1_700_000_000_000L
+        val agg = FtmsSampleAggregator("02:AA:BB:CC:00:44", FtmsMachineType.TREADMILL, t0)
+
+        // First 90 seconds active running
+        for (sec in 1..90) {
+            agg.ingest(
+                FtmsSample(
+                    machineType = FtmsMachineType.TREADMILL,
+                    moreData = false,
+                    speedKmhX100 = 840, // 8.4 km/h
+                    inclinePctX10 = 150, // 15.0%
+                    positiveElevationGainMeters = sec / 2,
+                    elapsedTimeSec = sec,
+                ),
+                watchHrBpm = 130 + (sec % 20),
+                nowMs = t0 + sec * 1_000L,
+            )
+        }
+
+        // 10 seconds paused (even with live watch HR, series stay frozen & aligned)
+        agg.onStatusPaused(true, nowMs = t0 + 91_000L)
+        for (sec in 91..100) {
+            agg.ingest(
+                FtmsSample(
+                    machineType = FtmsMachineType.TREADMILL,
+                    moreData = false,
+                    speedKmhX100 = 0,
+                    inclinePctX10 = 150,
+                    positiveElevationGainMeters = 45,
+                    elapsedTimeSec = sec,
+                ),
+                watchHrBpm = 115,
+                nowMs = t0 + sec * 1_000L,
+            )
+        }
+
+        // Resume for another 90 seconds (sec 101..190)
+        agg.onStatusPaused(false, nowMs = t0 + 101_000L)
+        for (sec in 101..190) {
+            agg.ingest(
+                FtmsSample(
+                    machineType = FtmsMachineType.TREADMILL,
+                    moreData = false,
+                    speedKmhX100 = 900,
+                    inclinePctX10 = 150,
+                    positiveElevationGainMeters = 45 + (sec - 101) / 2,
+                    elapsedTimeSec = sec,
+                ),
+                watchHrBpm = 145 + (sec % 15),
+                nowMs = t0 + sec * 1_000L,
+            )
+        }
+
+        val summary = agg.snapshotSummary()
+        val expectedTimestamps = summary.paceSeries.map { it.offsetMs }
+        assertEquals(180, expectedTimestamps.size)
+        assertEquals(expectedTimestamps, summary.heartRateSeries.map { it.offsetMs })
+        assertEquals(expectedTimestamps, summary.cadenceSeries.map { it.offsetMs })
+        assertEquals(expectedTimestamps, summary.elevationMetersSeries.map { it.offsetMs })
+        assertEquals(expectedTimestamps, summary.slopePct10Series.map { it.offsetMs })
+
+        val legacyData = JSONObject()
+            .put("frequency", "2,time,frequency,60000,120")
+            .put("pace", "2,time,pace,60000,420")
+            .toString()
+        val enriched = JSONObject(FtmsSportPayloadBuilder.enrichOneTimeSportDataJson(legacyData, summary)!!)
+
+        fun extractPairs(key: String): List<Pair<Long, Int>> {
+            val tokens = enriched.getString(key).split(",")
+            assertEquals("2", tokens[0])
+            assertEquals("time", tokens[1])
+            assertEquals(key, tokens[2])
+            return (3 until tokens.size step 2).map { idx ->
+                tokens[idx].toLong() to tokens[idx + 1].toInt()
+            }
+        }
+
+        val pacePairs = extractPairs("pace")
+        val hrPairs = extractPairs("heartRate")
+        val freqPairs = extractPairs("frequency")
+        val elevPairs = extractPairs("elevation")
+        val slopePairs = extractPairs("treadmillSlope")
+
+        assertEquals(180, freqPairs.size)
+        assertEquals(pacePairs.map { it.first }, hrPairs.map { it.first })
+        assertEquals(pacePairs.map { it.first }, freqPairs.map { it.first })
+        assertEquals(pacePairs.map { it.first }, elevPairs.map { it.first })
+        assertEquals(pacePairs.map { it.first }, slopePairs.map { it.first })
+        assertTrue(freqPairs.last().first >= 190_000L)
+    }
+
+    @Test
+    fun crossTrainerAndRower_populateRunExtraCadenceStats_andFreezeOnPause() {
+        val t0 = 1_700_000_000_000L
+        val elliptical = FtmsSampleAggregator("11:22:33:44:55:01", FtmsMachineType.CROSS_TRAINER, t0)
+        elliptical.ingest(
+            FtmsSample(machineType = FtmsMachineType.CROSS_TRAINER, moreData = false, cadenceRpmOrSpm = 120, elapsedTimeSec = 1),
+            nowMs = t0 + 1_000L,
+        )
+        elliptical.onStatusPaused(true, nowMs = t0 + 1_500L)
+        elliptical.ingest(
+            FtmsSample(machineType = FtmsMachineType.CROSS_TRAINER, moreData = false, cadenceRpmOrSpm = 10, elapsedTimeSec = 2),
+            nowMs = t0 + 2_000L,
+        )
+        elliptical.onStatusPaused(false, nowMs = t0 + 2_500L)
+        elliptical.ingest(
+            FtmsSample(machineType = FtmsMachineType.CROSS_TRAINER, moreData = false, cadenceRpmOrSpm = 140, elapsedTimeSec = 3),
+            nowMs = t0 + 3_000L,
+        )
+        val ellSummary = elliptical.snapshotSummary()
+        assertEquals(130, ellSummary.avgCadence)
+        assertEquals(140, ellSummary.maxCadence)
+        val ellMeta = JSONObject(
+            FtmsSportPayloadBuilder.enrichTrackMetaDataJson(
+                JSONObject().put("sportMode", 32).put("runExtra", "{\"dataSource\":1}").toString(),
+                ellSummary,
+            )!!,
+        )
+        val ellRunExtra = JSONObject(ellMeta.getString("runExtra"))
+        assertEquals(130, ellRunExtra.getInt("avgEllipticalFreq"))
+        assertEquals(140, ellRunExtra.getInt("maxEllipticalFreq"))
+
+        val rower = FtmsSampleAggregator("11:22:33:44:55:02", FtmsMachineType.ROWER, t0)
+        rower.ingest(
+            FtmsSample(machineType = FtmsMachineType.ROWER, moreData = false, strokeRateSpm = 24, elapsedTimeSec = 1),
+            nowMs = t0 + 1_000L,
+        )
+        rower.ingest(
+            FtmsSample(machineType = FtmsMachineType.ROWER, moreData = false, strokeRateSpm = 30, elapsedTimeSec = 2),
+            nowMs = t0 + 2_000L,
+        )
+        val rowSummary = rower.snapshotSummary()
+        assertEquals(27, rowSummary.avgCadence)
+        assertEquals(30, rowSummary.maxCadence)
+        val rowMeta = JSONObject(
+            FtmsSportPayloadBuilder.enrichTrackMetaDataJson(
+                JSONObject().put("sportMode", 33).put("runExtra", "{\"dataSource\":1}").toString(),
+                rowSummary,
+            )!!,
+        )
+        val rowRunExtra = JSONObject(rowMeta.getString("runExtra"))
+        assertEquals(27, rowRunExtra.getInt("avgRowingFreq"))
+        assertEquals(30, rowRunExtra.getInt("maxRowingFreq"))
+    }
+
+    @Test
+    fun stoppedPlusDisconnectReconnect_clearsInstantMotionAndResumesPastCoastGrace() {
+        val t0 = 1_700_000_000_000L
+        val agg = FtmsSampleAggregator("02:AA:BB:CC:00:55", FtmsMachineType.TREADMILL, t0)
+        agg.ingest(
+            FtmsSample(machineType = FtmsMachineType.TREADMILL, moreData = false, speedKmhX100 = 800, elapsedTimeSec = 10),
+            nowMs = t0 + 10_000L,
+        )
+        // Machine stops, then BLE drops before a zero-speed frame arrives
+        agg.onStatusStopped(nowMs = t0 + 11_000L)
+        agg.onReconnected()
+
+        // Within 5s coast grace, residual movement stays paused
+        val coast = agg.ingest(
+            FtmsSample(machineType = FtmsMachineType.TREADMILL, moreData = false, speedKmhX100 = 200, elapsedTimeSec = 12),
+            nowMs = t0 + 12_000L,
+        )
+        assertTrue(coast.isPaused)
+        assertEquals(0, coast.speedKmhX100)
+
+        // Past 5s coast grace, restarted console movement without explicit STARTED_OR_RESUMED resumes cleanly
+        val resumed = agg.ingest(
+            FtmsSample(machineType = FtmsMachineType.TREADMILL, moreData = false, speedKmhX100 = 750, elapsedTimeSec = 2),
+            nowMs = t0 + 17_000L,
+        )
+        org.junit.Assert.assertFalse(resumed.isPaused)
+        assertEquals(750, resumed.speedKmhX100)
+    }
 }

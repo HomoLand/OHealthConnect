@@ -174,6 +174,7 @@ class HealthConnectChainTest {
             override fun bodyWaterMass(sample: ExtractedScaleSample) = "water:${sample.timestampMs}"
             override fun bmr(sample: ExtractedScaleSample) = "bmr:${sample.timestampMs}"
             override fun skinTemperature(session: WristTempSession) = "temp:${session.startTimeMs}"
+            override fun activeCalories(entry: ActiveCalorieEntry) = "acal:${entry.clientRecordId}"
         }
 
         val summary = HealthConnectCompanionWriter.flushWithPlatform(
@@ -522,5 +523,265 @@ class HealthConnectChainTest {
         val (startOffset, endOffset) = OppoHealthDbReader.sleepSessionZoneOffsets(startMs, endMs, ny)
         assertEquals(-14400, startOffset)
         assertEquals(-18000, endOffset)
+    }
+
+    @Test
+    fun companionWriterFlushesActiveCaloriesAndDeletesObsoleteIdsAndChecksCompanionPermission() {
+        val (ctx, _) = memoryPrefsContext()
+        val acal1 = ActiveCalorieEntry(
+            startMs = 1_700_000_000_000L,
+            endMs = 1_700_000_060_000L,
+            zoneOffsetSeconds = 28800,
+            caloriesCal = 3_500L,
+            clientRecordId = "ohealthconnect-acal-1700000000000",
+            version = 1_700_000_100_000L,
+        )
+        val acal2 = ActiveCalorieEntry(
+            startMs = 1_700_000_120_000L,
+            endMs = 1_700_000_180_000L,
+            zoneOffsetSeconds = 28800,
+            caloriesCal = 5_000L,
+            clientRecordId = "ohealthconnect-acal-1700000120000",
+            version = 1_700_000_200_000L,
+        )
+        val deletedAcalIds = mutableListOf<String>()
+        val fakeBuilder = object : HealthConnectCompanionWriter.RecordBuilder<String> {
+            override fun leanBodyMass(sample: ExtractedScaleSample) = "lbm:${sample.timestampMs}"
+            override fun boneMass(sample: ExtractedScaleSample) = "bone:${sample.timestampMs}"
+            override fun bodyWaterMass(sample: ExtractedScaleSample) = "water:${sample.timestampMs}"
+            override fun bmr(sample: ExtractedScaleSample) = "bmr:${sample.timestampMs}"
+            override fun skinTemperature(session: WristTempSession) = "temp:${session.startTimeMs}"
+            override fun activeCalories(entry: ActiveCalorieEntry) = "acal:${entry.clientRecordId}"
+        }
+
+        val summary = HealthConnectCompanionWriter.flushWithPlatform(
+            context = ctx,
+            pending = CompanionSyncPayload(
+                activeCalories = listOf(acal1, acal2),
+                obsoleteActiveCalIds = listOf("ohealthconnect-acal-1699999000000"),
+            ),
+            allowLbm = false,
+            allowBone = false,
+            allowWater = false,
+            allowBmr = false,
+            allowSkinTemp = false,
+            recordBuilder = fakeBuilder,
+            insertRecords = { _, _ ->
+                PlatformHealthConnectApi34.InsertBatchResult(
+                    insertedCount = 1,
+                    allSucceeded = false,
+                    succeededIndices = setOf(0),
+                    terminalError = PlatformHealthConnectApi34.InsertErrorKind.RATE_LIMITED,
+                )
+            },
+            deleteSupersededSkinTemp = { true },
+            sdkInt = 35,
+            nowMsProvider = { 1_700_001_000_000L },
+            allowActiveCal = true,
+            deleteObsoleteActiveCal = { ids ->
+                deletedAcalIds += ids
+                ids.toSet()
+            },
+        )
+
+        assertEquals(1, summary.activeCalInsertedCount)
+        assertEquals(1, summary.activeCalQueuedCount)
+        assertFalse(summary.activeCalSucceeded)
+        assertEquals(listOf("ohealthconnect-acal-1699999000000"), deletedAcalIds)
+
+        val remaining = HealthConnectCompanionStore.load(ctx)
+        assertEquals(listOf(acal2.clientRecordId), remaining.activeCalories.map { it.clientRecordId })
+        assertTrue(remaining.obsoleteActiveCalIds.isEmpty())
+    }
+
+    @Test
+    fun companionStoreMerge_reconcilesObsoleteAndReaddedActiveCalIds() {
+        val id1 = "ohealthconnect-acal-1700000000000"
+        val id2 = "ohealthconnect-acal-w-1700000060000"
+        val existing = CompanionSyncPayload(
+            activeCalories = listOf(
+                ActiveCalorieEntry(1_700_000_000_000L, 1_700_000_060_000L, 28800, 3_000L, id1, 100L),
+            ),
+            obsoleteActiveCalIds = listOf(id2),
+        )
+        val incoming = CompanionSyncPayload(
+            activeCalories = listOf(
+                ActiveCalorieEntry(1_700_000_060_000L, 1_700_000_120_000L, 28800, 9_000L, id2, 200L),
+            ),
+            obsoleteActiveCalIds = listOf(id1),
+        )
+        val merged = HealthConnectCompanionStore.merge(existing, incoming)
+        assertEquals(listOf(id2), merged.activeCalories.map { it.clientRecordId })
+        assertEquals(listOf(id1), merged.obsoleteActiveCalIds)
+    }
+
+    @Test
+    fun companionWriter_rejectsMalformedPayloadWithActiveCalFalse_andPrunesPartialDeletes() {
+        val (ctx, _) = memoryPrefsContext()
+        val invalidSummary = HealthConnectCompanionWriter.ingest(ctx, "{malformed")
+        assertFalse(invalidSummary.allSucceeded)
+        assertFalse(invalidSummary.scaleSucceeded)
+        assertFalse(invalidSummary.skinTempSucceeded)
+        assertFalse(invalidSummary.activeCalSucceeded)
+
+        val fakeBuilder = object : HealthConnectCompanionWriter.RecordBuilder<String> {
+            override fun leanBodyMass(sample: ExtractedScaleSample) = "lbm"
+            override fun boneMass(sample: ExtractedScaleSample) = "bone"
+            override fun bodyWaterMass(sample: ExtractedScaleSample) = "water"
+            override fun bmr(sample: ExtractedScaleSample) = "bmr"
+            override fun skinTemperature(session: WristTempSession) = "temp"
+            override fun activeCalories(entry: ActiveCalorieEntry) = "acal:${entry.clientRecordId}"
+        }
+        val obs1 = "ohealthconnect-acal-1700000000000"
+        val obs2 = "ohealthconnect-acal-1700000060000"
+        val obs3 = "ohealthconnect-acal-1700000120000"
+        val partialSummary = HealthConnectCompanionWriter.flushWithPlatform(
+            context = ctx,
+            pending = CompanionSyncPayload(obsoleteActiveCalIds = listOf(obs1, obs2, obs3)),
+            allowLbm = false,
+            allowBone = false,
+            allowWater = false,
+            allowBmr = false,
+            allowSkinTemp = false,
+            recordBuilder = fakeBuilder,
+            insertRecords = { _, _ -> PlatformHealthConnectApi34.InsertBatchResult(0, true) },
+            deleteSupersededSkinTemp = { true },
+            allowActiveCal = true,
+            deleteObsoleteActiveCal = { _ -> setOf(obs1, obs2) },
+        )
+        assertFalse(partialSummary.allSucceeded)
+        assertFalse(partialSummary.activeCalSucceeded)
+        assertEquals(listOf(obs3), HealthConnectCompanionStore.load(ctx).obsoleteActiveCalIds)
+    }
+
+    @Test
+    fun deleteIdsWithStrategy_bisectsInvalidArgumentBatches() {
+        val seen = mutableListOf<List<String>>()
+        val detailed = PlatformHealthConnectApi34.deleteIdsWithStrategyDetailed(
+            clientRecordIds = listOf("a", "b", "bad-id", "c", "d", "e"),
+            batchSize = 4,
+        ) { batch ->
+            seen += batch.toList()
+            if ("bad-id" in batch) PlatformHealthConnectApi34.InsertErrorKind.INVALID_ARGUMENT
+            else PlatformHealthConnectApi34.InsertErrorKind.NONE
+        }
+        assertEquals(setOf("a", "b", "c", "d", "e"), detailed.succeededIds)
+        assertEquals(setOf("bad-id"), detailed.invalidDroppedIds)
+        assertEquals(PlatformHealthConnectApi34.InsertErrorKind.NONE, detailed.terminalError)
+        assertTrue(seen.size >= 4)
+    }
+
+    @Test
+    fun healthConnectHook_resyncCoordinatorAndWorkoutLedgerCleanupAndThrottleReset() {
+        var nowMs = 10_000L
+        var runCount = 0
+        val queue = ArrayDeque<() -> Unit>()
+        val coordinator = HealthConnectHook.FullSyncResyncCoordinator(
+            debounceMs = 30_000L,
+            nowMsProvider = { nowMs },
+            enqueue = { task -> queue.addLast(task) },
+        )
+        coordinator.markSyncExecuted(10_000L)
+        nowMs = 15_000L
+        assertFalse(coordinator.shouldRunNonForced())
+        coordinator.schedule(force = false, runTask = { runCount++ })
+        assertTrue(queue.isEmpty())
+        assertEquals(0, runCount)
+
+        // Post-workout resync bypasses 30s debounce and coalesces duplicate queued triggers
+        coordinator.schedule(postWorkout = true, runTask = { runCount++ })
+        coordinator.schedule(postWorkout = true, runTask = { runCount++ })
+        assertEquals(1, queue.size)
+        queue.removeFirst().invoke()
+        assertEquals(1, runCount)
+
+        // Multiple resync requests while in progress (including right before loop exit) coalesce into a single follow-up
+        // without losing the wakeup or spinning infinitely
+        val exec = java.util.concurrent.Executors.newSingleThreadExecutor()
+        try {
+            val enteredLoopCheck = java.util.concurrent.CountDownLatch(1)
+            val allowLoopCheck = java.util.concurrent.CountDownLatch(1)
+            val loopChecks = java.util.concurrent.atomic.AtomicInteger(0)
+            val nestedRuns = java.util.concurrent.atomic.AtomicInteger(0)
+            val doneLatch = java.util.concurrent.CountDownLatch(1)
+            lateinit var raceCoord: HealthConnectHook.FullSyncResyncCoordinator
+            raceCoord = HealthConnectHook.FullSyncResyncCoordinator(
+                debounceMs = 30_000L,
+                nowMsProvider = { nowMs },
+                enqueue = { task ->
+                    exec.execute {
+                        task()
+                        doneLatch.countDown()
+                    }
+                },
+                onBeforeLoopCheck = {
+                    if (loopChecks.incrementAndGet() == 1) {
+                        enteredLoopCheck.countDown()
+                        allowLoopCheck.await(2, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                },
+            )
+            raceCoord.schedule(
+                force = true,
+                runTask = { nestedRuns.incrementAndGet() },
+                runFollowUpTask = { nestedRuns.incrementAndGet() },
+            )
+            assertTrue(enteredLoopCheck.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            // Schedule post-workout resync right in the window before the atomic loop exit check
+            raceCoord.schedule(postWorkout = true, runTask = { nestedRuns.incrementAndGet() })
+            raceCoord.schedule(postWorkout = true, runTask = { nestedRuns.incrementAndGet() })
+            allowLoopCheck.countDown()
+            assertTrue(doneLatch.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals(2, nestedRuns.get())
+        } finally {
+            exec.shutdownNow()
+        }
+
+        // Workout ledger eviction gates on both host + companion active-cal cleanup
+        val disappeared = setOf("1700000000000")
+        assertTrue(
+            HealthConnectHook.resolveCleanedWorkoutIds(
+                remainingHostCleanedWorkouts = disappeared,
+                anyHostWorkoutPermission = false,
+                hasCompanionActiveCalPermission = false,
+                companionActiveCalCleanupOk = true,
+            ).isEmpty(),
+        )
+        assertTrue(
+            HealthConnectHook.resolveCleanedWorkoutIds(
+                remainingHostCleanedWorkouts = disappeared,
+                anyHostWorkoutPermission = true,
+                hasCompanionActiveCalPermission = true,
+                companionActiveCalCleanupOk = false,
+            ).isEmpty(),
+        )
+        assertEquals(
+            disappeared,
+            HealthConnectHook.resolveCleanedWorkoutIds(
+                remainingHostCleanedWorkouts = disappeared,
+                anyHostWorkoutPermission = true,
+                hasCompanionActiveCalPermission = true,
+                companionActiveCalCleanupOk = true,
+            ),
+        )
+        assertEquals(
+            disappeared,
+            HealthConnectHook.resolveCleanedWorkoutIds(
+                remainingHostCleanedWorkouts = disappeared,
+                anyHostWorkoutPermission = false,
+                hasCompanionActiveCalPermission = true,
+                companionActiveCalCleanupOk = true,
+            ),
+        )
+
+        // Auto-sync throttle reset on permission grant
+        assertEquals(
+            0L,
+            HealthConnectBridgeActivity.resolveLastAutoSyncMsAfterPermissionResult(12_345L, newlyGrantedAny = true),
+        )
+        assertEquals(
+            12_345L,
+            HealthConnectBridgeActivity.resolveLastAutoSyncMsAfterPermissionResult(12_345L, newlyGrantedAny = false),
+        )
     }
 }

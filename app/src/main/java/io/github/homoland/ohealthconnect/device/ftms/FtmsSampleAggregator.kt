@@ -45,6 +45,8 @@ data class FtmsSessionSummary(
     val maxSlopePct10: Int?,
     val elevationDeltas: List<ElevationDelta> = emptyList(),
     val effectiveSportMode: Int = machineType.oppoSportMode,
+    val avgCadence: Int = 0,
+    val maxCadence: Int = 0,
 ) {
     fun climbMetersInWindow(startTimestampMs: Long, endTimestampMs: Long = startTimestampMs + 60_000L): Int {
         var total = 0
@@ -166,12 +168,23 @@ class FtmsSampleAggregator(
     private val stepCounter = MonotonicCounter()
     private val floorCounter = MonotonicCounter()
 
-    private val heartRateSeries = ArrayList<SeriesPoint>()
-    private val slopePct10Series = ArrayList<SeriesPoint>()
-    private val elevationSeries = ArrayList<SeriesPoint>()
-    private val paceSeries = ArrayList<SeriesPoint>()
-    private val cadenceSeries = ArrayList<SeriesPoint>()
-    private val powerSeries = ArrayList<SeriesPoint>()
+    private data class SeriesTick(
+        val offsetMs: Long,
+        val heartRate: Int,
+        val slopePct10: Int?,
+        val elevationMeters: Int,
+        val paceSecPerKm: Int,
+        val cadence: Int,
+        val powerWatts: Int,
+    )
+
+    private val seriesTicks = ArrayList<SeriesTick>()
+    private var hasHrSeries = false
+    private var hasSlopeSeries = false
+    private var hasElevationSeries = false
+    private var hasPaceSeries = false
+    private var hasCadenceSeries = false
+    private var hasPowerSeries = false
     private val elevationDeltas = ArrayList<ElevationDelta>()
 
     private var minHr = Int.MAX_VALUE
@@ -182,6 +195,10 @@ class FtmsSampleAggregator(
     private var slopeSum = 0L
     private var slopeCount = 0
     private var maxSlopePct10 = Int.MIN_VALUE
+
+    private var cadenceSum = 0L
+    private var cadenceCount = 0
+    private var maxCadence = 0
 
     @Synchronized
     fun onStatusPaused(paused: Boolean, nowMs: Long = System.currentTimeMillis()) {
@@ -251,12 +268,13 @@ class FtmsSampleAggregator(
         latestInclinePctX10 = null
         latestPosElevMeters = 0
         latestResistanceLevel = null
-        heartRateSeries.clear()
-        slopePct10Series.clear()
-        elevationSeries.clear()
-        paceSeries.clear()
-        cadenceSeries.clear()
-        powerSeries.clear()
+        seriesTicks.clear()
+        hasHrSeries = false
+        hasSlopeSeries = false
+        hasElevationSeries = false
+        hasPaceSeries = false
+        hasCadenceSeries = false
+        hasPowerSeries = false
         elevationDeltas.clear()
         minHr = Int.MAX_VALUE
         maxHr = 0
@@ -265,6 +283,9 @@ class FtmsSampleAggregator(
         slopeSum = 0L
         slopeCount = 0
         maxSlopePct10 = Int.MIN_VALUE
+        cadenceSum = 0L
+        cadenceCount = 0
+        maxCadence = 0
     }
 
     @Synchronized
@@ -275,6 +296,8 @@ class FtmsSampleAggregator(
         stepCounter.markReconnected()
         floorCounter.markReconnected()
         elevationCounter.markReconnected()
+        machineStopped = false
+        clearInstantMotion()
         lastTickMs = 0L
     }
 
@@ -437,7 +460,7 @@ class FtmsSampleAggregator(
             else -> 0
         }
 
-        if (effectiveElapsedSec > 0 && (lastSeriesMs == 0L || nowMs - lastSeriesMs >= 1000L)) {
+        if (!paused && effectiveElapsedSec > 0 && (lastSeriesMs == 0L || nowMs - lastSeriesMs >= 1000L)) {
             lastSeriesMs = nowMs
             if (seriesOriginMs == 0L) {
                 val shouldBackfill = (effectiveElapsedSec > 60 && effectiveDistance > 0) || effectiveElapsedSec <= 5
@@ -450,32 +473,50 @@ class FtmsSampleAggregator(
                 seriesOriginMs = if (kotlin.math.abs(preWaitMs) > PRE_WORKOUT_IDLE_GRACE_MS) anchored else sessionStartMs
             }
             val offsetMs = (nowMs - seriesOriginMs).coerceAtLeast(0L)
-            if (effectiveHr in BridgeFormat.VALID_HR_RANGE) {
-                heartRateSeries += SeriesPoint(offsetMs, effectiveHr)
-                minHr = minOf(minHr, effectiveHr)
-                maxHr = maxOf(maxHr, effectiveHr)
-                hrSum += effectiveHr
+            val hr = if (effectiveHr in BridgeFormat.VALID_HR_RANGE) effectiveHr else 0
+            if (hr > 0) {
+                hasHrSeries = true
+                minHr = minOf(minHr, hr)
+                maxHr = maxOf(maxHr, hr)
+                hrSum += hr
                 hrCount++
             }
-            if (!paused) {
-                latestInclinePctX10?.let { inc ->
-                    slopePct10Series += SeriesPoint(offsetMs, inc)
-                    slopeSum += inc
-                    slopeCount++
-                    maxSlopePct10 = maxOf(maxSlopePct10, inc)
-                }
-                if (elevationCounter.total > 0 || latestPosElevMeters > 0) {
-                    elevationSeries += SeriesPoint(offsetMs, max(elevationCounter.total, latestPosElevMeters))
-                }
-                if (latestPaceSecPerKm > 0) {
-                    paceSeries += SeriesPoint(offsetMs, latestPaceSecPerKm)
-                }
-                if (effectiveCadence > 0) {
-                    cadenceSeries += SeriesPoint(offsetMs, effectiveCadence)
-                }
-                if (latestPowerWatts > 0) {
-                    powerSeries += SeriesPoint(offsetMs, latestPowerWatts)
-                }
+            val slope = latestInclinePctX10
+            if (slope != null) {
+                hasSlopeSeries = true
+                slopeSum += slope
+                slopeCount++
+                maxSlopePct10 = maxOf(maxSlopePct10, slope)
+            }
+            val elev = max(elevationCounter.total, latestPosElevMeters)
+            if (elev > 0) {
+                hasElevationSeries = true
+            }
+            val pace = if (latestPaceSecPerKm > 0) latestPaceSecPerKm else 0
+            if (pace > 0) {
+                hasPaceSeries = true
+            }
+            val cadence = if (effectiveCadence > 0) effectiveCadence else 0
+            if (cadence > 0) {
+                hasCadenceSeries = true
+                cadenceSum += cadence
+                cadenceCount++
+                maxCadence = maxOf(maxCadence, cadence)
+            }
+            val power = if (latestPowerWatts > 0) latestPowerWatts else 0
+            if (power > 0) {
+                hasPowerSeries = true
+            }
+            if (seriesTicks.isNotEmpty() || hr > 0 || slope != null || elev > 0 || pace > 0 || cadence > 0 || power > 0) {
+                seriesTicks += SeriesTick(
+                    offsetMs = offsetMs,
+                    heartRate = hr,
+                    slopePct10 = slope,
+                    elevationMeters = elev,
+                    paceSecPerKm = pace,
+                    cadence = cadence,
+                    powerWatts = power,
+                )
             }
         }
 
@@ -502,12 +543,12 @@ class FtmsSampleAggregator(
         mac = mac,
         machineType = machineType,
         sessionStartMs = sessionStartMs,
-        heartRateSeries = heartRateSeries.toList(),
-        slopePct10Series = slopePct10Series.toList(),
-        elevationMetersSeries = elevationSeries.toList(),
-        paceSeries = paceSeries.toList(),
-        cadenceSeries = cadenceSeries.toList(),
-        powerSeries = powerSeries.toList(),
+        heartRateSeries = if (hasHrSeries) seriesTicks.map { SeriesPoint(it.offsetMs, it.heartRate) } else emptyList(),
+        slopePct10Series = if (hasSlopeSeries) seriesTicks.map { SeriesPoint(it.offsetMs, it.slopePct10 ?: 0) } else emptyList(),
+        elevationMetersSeries = if (hasElevationSeries) seriesTicks.map { SeriesPoint(it.offsetMs, it.elevationMeters) } else emptyList(),
+        paceSeries = if (hasPaceSeries) seriesTicks.map { SeriesPoint(it.offsetMs, it.paceSecPerKm) } else emptyList(),
+        cadenceSeries = if (hasCadenceSeries) seriesTicks.map { SeriesPoint(it.offsetMs, it.cadence) } else emptyList(),
+        powerSeries = if (hasPowerSeries) seriesTicks.map { SeriesPoint(it.offsetMs, it.powerWatts) } else emptyList(),
         avgHeartRate = if (hrCount > 0) (hrSum.toDouble() / hrCount).roundToInt() else 0,
         maxHeartRate = maxHr,
         minHeartRate = if (minHr == Int.MAX_VALUE) 0 else minHr,
@@ -516,6 +557,8 @@ class FtmsSampleAggregator(
         maxSlopePct10 = if (slopeCount > 0 && maxSlopePct10 != Int.MIN_VALUE) maxSlopePct10 else null,
         elevationDeltas = elevationDeltas.toList(),
         effectiveSportMode = effectiveSportMode(),
+        avgCadence = if (cadenceCount > 0) (cadenceSum.toDouble() / cadenceCount).roundToInt() else 0,
+        maxCadence = maxCadence,
     )
 
     @Synchronized
@@ -612,14 +655,26 @@ object FtmsSportPayloadBuilder {
         formatSeriesCsv("heartRate", summary.heartRateSeries)?.let { obj.put("heartRate", it) }
         formatSeriesCsv("treadmillSlope", summary.slopePct10Series)?.let { obj.put("treadmillSlope", it) }
         formatSeriesCsv("elevation", summary.elevationMetersSeries)?.let { obj.put("elevation", it) }
-        if (!obj.has("pace")) {
-            formatSeriesCsv("pace", summary.paceSeries)?.let { obj.put("pace", it) }
-        }
-        summary.machineType.oppoFreqSeriesKey?.let { key ->
-            formatSeriesCsv(key, summary.cadenceSeries)?.let { obj.put(key, it) }
+        formatSeriesCsv("pace", summary.paceSeries)?.let { obj.put("pace", it) }
+        val freqKey = summary.machineType.oppoFreqSeriesKey
+        var wroteAlignedSeries = summary.heartRateSeries.isNotEmpty() ||
+            summary.slopePct10Series.isNotEmpty() ||
+            summary.elevationMetersSeries.isNotEmpty() ||
+            summary.paceSeries.isNotEmpty()
+        if (freqKey != null) {
+            formatSeriesCsv(freqKey, summary.cadenceSeries)?.let {
+                obj.put(freqKey, it)
+                wroteAlignedSeries = true
+            }
         }
         if (summary.powerSeries.isNotEmpty()) {
-            formatSeriesCsv("runningPower", summary.powerSeries)?.let { obj.put("runningPower", it) }
+            formatSeriesCsv("runningPower", summary.powerSeries)?.let {
+                obj.put("runningPower", it)
+                wroteAlignedSeries = true
+            }
+        }
+        if (wroteAlignedSeries && freqKey != "frequency") {
+            obj.remove("frequency")
         }
 
         return if (obj.length() == 0) existingDataJson else obj.toString()
@@ -639,14 +694,27 @@ object FtmsSportPayloadBuilder {
         if (summary.totalClimbMeters > 0) {
             meta.put("totalClimb", summary.totalClimbMeters)
         }
-        if (summary.slopePct10Series.isNotEmpty()) {
+        val hasSlopeExtra = summary.slopePct10Series.isNotEmpty()
+        val hasEllipticalFreqExtra = summary.machineType == FtmsMachineType.CROSS_TRAINER && summary.avgCadence > 0
+        val hasRowingFreqExtra = summary.machineType == FtmsMachineType.ROWER && summary.avgCadence > 0
+        if (hasSlopeExtra || hasEllipticalFreqExtra || hasRowingFreqExtra) {
             val existingRunExtra = meta.optString("runExtra", "")
             val runExtraObj = runCatching {
                 if (existingRunExtra.isBlank()) JSONObject() else JSONObject(existingRunExtra)
             }.getOrElse { JSONObject() }
-            runExtraObj.put("supportTreadmillSlope", 1)
-            summary.avgSlopePct10?.let { runExtraObj.put("avgSlopeGradePct10", it) }
-            summary.maxSlopePct10?.let { runExtraObj.put("maxTreadmillSlopePct10", it) }
+            if (hasSlopeExtra) {
+                runExtraObj.put("supportTreadmillSlope", 1)
+                summary.avgSlopePct10?.let { runExtraObj.put("avgSlopeGradePct10", it) }
+                summary.maxSlopePct10?.let { runExtraObj.put("maxTreadmillSlopePct10", it) }
+            }
+            if (hasEllipticalFreqExtra) {
+                runExtraObj.put("avgEllipticalFreq", summary.avgCadence)
+                runExtraObj.put("maxEllipticalFreq", summary.maxCadence)
+            }
+            if (hasRowingFreqExtra) {
+                runExtraObj.put("avgRowingFreq", summary.avgCadence)
+                runExtraObj.put("maxRowingFreq", summary.maxCadence)
+            }
             meta.put("runExtra", runExtraObj.toString())
         }
         return meta.toString()

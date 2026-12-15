@@ -123,12 +123,14 @@ class WatchHrBridgeTest {
     }
 
     @Test
-    fun bleHrsScanResponseAllowsLongPhoneNamesWithoutPreemptiveStrip() {
+    fun bleHrsScanResponseAllowsShortNamesAndSkipsOversizedUtf8Names() {
         assertFalse(BleHrsGattServer.shouldRequestLocalNameInScanResponse(null))
         assertFalse(BleHrsGattServer.shouldRequestLocalNameInScanResponse(""))
         assertTrue(BleHrsGattServer.shouldRequestLocalNameInScanResponse("OPPO Find X9 Ultra"))
-        // 34-byte UTF-8 name is no longer preemptively stripped by the module
-        assertTrue(BleHrsGattServer.shouldRequestLocalNameInScanResponse("OPPO Find X9 Ultra 卫星通信版"))
+        assertTrue(BleHrsGattServer.shouldRequestLocalNameInScanResponse("A".repeat(26)))
+        assertFalse(BleHrsGattServer.shouldRequestLocalNameInScanResponse("A".repeat(27)))
+        // 34-byte UTF-8 name would be truncated mid-character by the BT stack at 26 bytes
+        assertFalse(BleHrsGattServer.shouldRequestLocalNameInScanResponse("OPPO Find X9 Ultra 卫星通信版"))
     }
 
     @Test

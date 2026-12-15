@@ -37,6 +37,7 @@ object BleHrsGattServer {
     private const val BUSY_STATUS_CODE = 201
     private const val BUSY_RETRY_DELAY_MS = 120L
     private const val MAX_BUSY_RETRIES = 3
+    internal const val MAX_SCAN_RESPONSE_NAME_BYTES = 26
 
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     @Volatile
@@ -113,11 +114,13 @@ object BleHrsGattServer {
                 val bleAdv = advertiser ?: return
                 shouldAdvertiseOnServiceAdded = false
                 val localNameBytes = pendingAdvertiseName?.toByteArray(Charsets.UTF_8)?.size ?: 0
-                val includeName = !pendingAdvertiseName.isNullOrEmpty()
+                val includeName = shouldRequestLocalNameInScanResponse(pendingAdvertiseName)
                 advertiseWithDeviceName = includeName
                 retriedWithoutName = !includeName
-                if (localNameBytes > 29) {
-                    BridgeLog.i("ftms ble-hrs local name is $localNameBytes bytes; requesting stack scan-response name")
+                if (!includeName && localNameBytes > MAX_SCAN_RESPONSE_NAME_BYTES) {
+                    BridgeLog.i(
+                        "ftms ble-hrs local name is $localNameBytes bytes (> $MAX_SCAN_RESPONSE_NAME_BYTES); advertising without local name to avoid UTF-8 truncation",
+                    )
                 }
                 runCatching { startAdvertising(bleAdv, includeDeviceName = includeName) }
                     .onFailure { err -> BridgeLog.i("ftms ble-hrs advertising start failed: ${err.javaClass.simpleName}") }
@@ -395,8 +398,10 @@ object BleHrsGattServer {
         .setIncludeDeviceName(includeDeviceName)
         .build()
 
-    internal fun shouldRequestLocalNameInScanResponse(adapterName: String?): Boolean =
-        !adapterName.isNullOrEmpty()
+    internal fun shouldRequestLocalNameInScanResponse(adapterName: String?): Boolean {
+        if (adapterName.isNullOrEmpty()) return false
+        return adapterName.toByteArray(Charsets.UTF_8).size <= MAX_SCAN_RESPONSE_NAME_BYTES
+    }
 
     internal fun shouldRetryAdvertiseWithoutName(
         errorCode: Int,

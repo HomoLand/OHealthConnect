@@ -40,12 +40,13 @@ class HealthConnectSyncStatusTest {
             distanceCount = 1,
             scaleCompanionCount = 3,
             skinTempCount = 2,
+            activeCalCount = 7,
             cleanedCount = 4,
         )
         assertEquals(21, snapshot.totalWritten)
         assertFalse(snapshot.isError)
         assertEquals(
-            "同步完成：已写入 21 条（HRV 4、体脂秤 2、心率 5、睡眠 1、步数与热量 3、距离 1、体成分 3、腕温 2、清理重叠 4）",
+            "同步完成：已写入 21 条（HRV 4、体脂秤 2、心率 5、睡眠 1、步数与热量 3、距离 1、体成分 3、腕温 2、活动消耗 7、清理重叠 4）",
             HealthConnectSyncStatus.formatBannerText(snapshot),
         )
     }

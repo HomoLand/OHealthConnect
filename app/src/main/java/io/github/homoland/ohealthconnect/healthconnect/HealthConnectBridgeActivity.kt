@@ -71,6 +71,11 @@ class HealthConnectBridgeActivity : Activity() {
             raw.trim()
                 .toIntOrNull()
                 ?.takeIf { it in HealthConnectSyncPolicy.MIN_LOOKBACK_DAYS..HealthConnectSyncPolicy.MAX_LOOKBACK_DAYS }
+
+        internal fun resolveLastAutoSyncMsAfterPermissionResult(
+            currentLastAutoSyncRequestMs: Long,
+            newlyGrantedAny: Boolean,
+        ): Long = if (newlyGrantedAny) 0L else currentLastAutoSyncRequestMs
     }
 
     private data class PermissionEntry(
@@ -106,6 +111,11 @@ class HealthConnectBridgeActivity : Activity() {
             title = "皮肤温度",
             sourceHint = "手表，Android 15+",
             minApi = 35,
+        ),
+        PermissionEntry(
+            permission = PlatformHealthConnectApi34.PERM_ACTIVE_CALORIES,
+            title = "活动消耗卡路里",
+            sourceHint = "日常与运动",
         ),
     )
 
@@ -197,6 +207,7 @@ class HealthConnectBridgeActivity : Activity() {
                 distanceCount = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_DISTANCE_COUNT, 0),
                 scaleCompanionCount = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_SCALE_COMPANION_COUNT, 0),
                 skinTempCount = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_SKIN_TEMP_COUNT, 0),
+                activeCalCount = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_ACTIVE_CAL_COUNT, 0),
                 cleanedCount = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_CLEANED_COUNT, 0),
                 failedStages = intent.getIntExtra(HealthConnectSyncStatus.EXTRA_FAILED_STAGES, 0),
                 errorMessage = intent.getStringExtra(HealthConnectSyncStatus.EXTRA_ERROR_MESSAGE),
@@ -267,6 +278,7 @@ class HealthConnectBridgeActivity : Activity() {
                     distanceCount = savedInstanceState.getInt("hc_dist", 0),
                     scaleCompanionCount = savedInstanceState.getInt("hc_scale_comp", 0),
                     skinTempCount = savedInstanceState.getInt("hc_skin_temp", 0),
+                    activeCalCount = savedInstanceState.getInt("hc_active_cal", 0),
                     cleanedCount = savedInstanceState.getInt("hc_cleaned", 0),
                     failedStages = savedInstanceState.getInt("hc_failed", 0),
                     errorMessage = savedInstanceState.getString("hc_err"),
@@ -324,6 +336,7 @@ class HealthConnectBridgeActivity : Activity() {
             outState.putInt("hc_dist", snap.distanceCount)
             outState.putInt("hc_scale_comp", snap.scaleCompanionCount)
             outState.putInt("hc_skin_temp", snap.skinTempCount)
+            outState.putInt("hc_active_cal", snap.activeCalCount)
             outState.putInt("hc_cleaned", snap.cleanedCount)
             outState.putInt("hc_failed", snap.failedStages)
             snap.errorMessage?.let { outState.putString("hc_err", it) }
@@ -374,6 +387,7 @@ class HealthConnectBridgeActivity : Activity() {
             if (prevRequested.isNotEmpty() && !newlyGrantedAny) {
                 openHealthConnectPermissions()
             }
+            lastAutoSyncRequestMs = resolveLastAutoSyncMsAfterPermissionResult(lastAutoSyncRequestMs, newlyGrantedAny)
             refreshAndSync()
         }
     }
@@ -399,6 +413,7 @@ class HealthConnectBridgeActivity : Activity() {
                             companionWritten = summary.insertedCount,
                             scaleCompanionCount = summary.scaleInsertedCount,
                             skinTempCount = summary.skinTempInsertedCount,
+                            activeCalCount = summary.activeCalInsertedCount,
                             stageLabel = "同步完成",
                         )
                     }

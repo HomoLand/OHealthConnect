@@ -1086,7 +1086,7 @@ object FtmsTreadmillBridgeHook {
             setColor(if (dark) 0xE6222428.toInt() else 0xF2FFFFFF.toInt())
             setStroke(dp(activity, 1), if (dark) 0x26FFFFFF else 0x18000000)
         }
-        val activeBgColor = if (dark) 0xFF478BFF.toInt() else 0xFF1677FF.toInt()
+        val activeBgColor = if (dark) 0xFF24B232.toInt() else 0xFF00BD13.toInt()
         val inactiveTextColor = if (dark) 0xFFB8BDC7.toInt() else 0xFF4E5561.toInt()
         for (i in 0 until bar.childCount) {
             val child = bar.getChildAt(i) as? TextView ?: continue

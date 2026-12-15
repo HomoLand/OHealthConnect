@@ -178,4 +178,117 @@ class DailyActivityDeduplicatorTest {
         )
         assertEquals(afterSucceededCleanup, reParsed)
     }
+
+    @Test
+    fun perMetricSelectionPreservesPhoneStepsWhenWatchHasZeroSteps_andReconcilesMergedWorkoutTotals() {
+        val m0 = baseMs // Phone has steps=85, cal=0; Watch has steps=0, cal=1000
+        val wStart = baseMs + 5 * minMs
+        val wEnd = wStart + 4 * minMs
+        val nowMs = wEnd + 2 * minMs
+
+        val rows = listOf(
+            DailyActivityDeduplicator.RawDailyActivityRow(m0, m0 + minMs, 85, 0L, 60, 0, 1, "phone-1", "Phone", "+08:00"),
+            DailyActivityDeduplicator.RawDailyActivityRow(m0, m0 + minMs, 0, 1000L, 0, 0, 1, "watch-1", "Watch", "+08:00"),
+            // Overlapping merged workout minutes: Watch recorded 150 steps/min (600 total), Treadmill/Phone recorded 200 steps/min (800 total)
+            DailyActivityDeduplicator.RawDailyActivityRow(wStart, wStart + minMs, 150, 8000L, 90, 1, 1, "watch-1", "Watch", "+08:00"),
+            DailyActivityDeduplicator.RawDailyActivityRow(wStart + minMs, wStart + 2 * minMs, 150, 8000L, 90, 1, 1, "watch-1", "Watch", "+08:00"),
+            DailyActivityDeduplicator.RawDailyActivityRow(wStart + 2 * minMs, wStart + 3 * minMs, 150, 8000L, 90, 1, 1, "watch-1", "Watch", "+08:00"),
+            DailyActivityDeduplicator.RawDailyActivityRow(wStart + 3 * minMs, wStart + 4 * minMs, 150, 8000L, 90, 1, 1, "watch-1", "Watch", "+08:00"),
+            DailyActivityDeduplicator.RawDailyActivityRow(wStart, wStart + minMs, 200, 9000L, 120, 1, 1, "treadmill-1", "Phone", "+08:00"),
+            DailyActivityDeduplicator.RawDailyActivityRow(wStart + minMs, wStart + 2 * minMs, 200, 9000L, 120, 1, 1, "treadmill-1", "Phone", "+08:00"),
+            DailyActivityDeduplicator.RawDailyActivityRow(wStart + 2 * minMs, wStart + 3 * minMs, 200, 9000L, 120, 1, 1, "treadmill-1", "Phone", "+08:00"),
+            DailyActivityDeduplicator.RawDailyActivityRow(wStart + 3 * minMs, wStart + 4 * minMs, 200, 9000L, 120, 1, 1, "treadmill-1", "Phone", "+08:00"),
+        )
+        val workouts = listOf(
+            DailyActivityDeduplicator.WorkoutInterval(
+                startMs = wStart,
+                endMs = wEnd,
+                isAbnormalOrDeleted = false,
+                workoutSteps = 600,
+                workoutCaloriesCal = 32_000L,
+                timezone = "+08:00",
+            ),
+        )
+
+        val plan = DailyActivityDeduplicator.plan(rows, workouts, nowMs)
+        assertEquals(1, plan.stepsBuckets.size)
+        assertEquals(85, plan.stepsBuckets.single().steps)
+        assertEquals(1, plan.calorieBuckets.size)
+        assertEquals(1000L, plan.calorieBuckets.single().caloriesCal)
+
+        assertEquals(1, plan.workoutOverrides.size)
+        assertEquals(800, plan.workoutOverrides.single().steps)
+        assertEquals(36_000L, plan.workoutOverrides.single().caloriesCal)
+
+        assertEquals(1, plan.activeWorkoutCalories.size)
+        assertEquals(36_000L, plan.activeWorkoutCalories.single().caloriesCal)
+
+        val (parsedSteps, parsedCal) = DailyActivityDeduplicator.parseWorkoutStats(
+            """{"totalSteps":5831,"totalCalories":515000,"abnormalTrack":0}""",
+        )
+        assertEquals(5831, parsedSteps)
+        assertEquals(515_000L, parsedCal)
+    }
+
+    @Test
+    fun boundaryMinuteProration_preventsPrePostWorkoutInflation_andPreservesJustFinishedFinalMinute() {
+        // Workout [baseMs + 24s, baseMs + 143s] (119s):
+        // - m0 [0s..60s]: 36s overlap (60% of 60s). Pre-workout walk + workout = 100 steps, 6000 cal -> prorated 60 steps, 3600 cal.
+        // - m1 [60s..120s]: 60s full overlap -> 120 steps, 8000 cal.
+        // - m2 [120s..180s]: at nowMs = baseMs + 150s, effective bucket end = 150s (30s elapsed), overlap = 23s (120..143).
+        //   Bucket has 60 steps, 3000 cal -> prorated 60 * 23/30 = 46 steps, 3000 * 23/30 = 2300 cal.
+        // - m3 [180s..240s]: future-tolerated (startMs > nowMs) with workoutFlag=1 -> must NOT be marked obsolete yet.
+        val m0 = baseMs
+        val m1 = baseMs + minMs
+        val m2 = baseMs + 2 * minMs
+        val m3 = baseMs + 3 * minMs
+        val wStart = baseMs + 24_000L
+        val wEnd = baseMs + 143_000L
+        val nowMs = baseMs + 150_000L
+
+        val rows = listOf(
+            DailyActivityDeduplicator.RawDailyActivityRow(m0, m0 + minMs, 100, 6000L, 80, 1, 1, "watch-1", "Watch"),
+            DailyActivityDeduplicator.RawDailyActivityRow(m1, m1 + minMs, 120, 8000L, 95, 1, 1, "watch-1", "Watch"),
+            DailyActivityDeduplicator.RawDailyActivityRow(m2, m2 + minMs, 60, 3000L, 45, 1, 1, "watch-1", "Watch"),
+            DailyActivityDeduplicator.RawDailyActivityRow(m3, m3 + minMs, 10, 500L, 8, 1, 1, "watch-1", "Watch"),
+        )
+        // Watch workout totals are 240 steps, 14_500 cal (higher than prorated 60+120+46=226 steps & 3600+8000+2300=13_900 cal,
+        // whereas unprorated 100+120+60=280 would have falsely triggered overrideSteps/overrideCal!).
+        val workouts = listOf(
+            DailyActivityDeduplicator.WorkoutInterval(
+                startMs = wStart,
+                endMs = wEnd,
+                workoutSteps = 240,
+                workoutCaloriesCal = 14_500L,
+                timezone = "+08:00",
+            ),
+        )
+
+        val plan = DailyActivityDeduplicator.plan(rows, workouts, nowMs)
+        assertTrue(plan.stepsBuckets.isEmpty())
+        assertTrue(plan.workoutOverrides.isEmpty())
+        assertEquals(setOf(m0.toString(), m1.toString(), m2.toString()), plan.obsoleteDailyClientIds)
+        assertFalse(m3.toString() in plan.obsoleteDailyClientIds)
+        assertEquals(1, plan.activeWorkoutCalories.size)
+        assertEquals(14_500L, plan.activeWorkoutCalories.single().caloriesCal)
+
+        // When OneTimeSport omits totalSteps/totalCalories (null), host overrides align with detail stats
+        val omittedStatsPlan = DailyActivityDeduplicator.plan(
+            rows = rows,
+            workouts = listOf(
+                DailyActivityDeduplicator.WorkoutInterval(
+                    startMs = wStart,
+                    endMs = wEnd,
+                    workoutSteps = null,
+                    workoutCaloriesCal = null,
+                    timezone = "+08:00",
+                ),
+            ),
+            nowMs = nowMs,
+        )
+        assertEquals(1, omittedStatsPlan.workoutOverrides.size)
+        assertEquals(226, omittedStatsPlan.workoutOverrides.single().steps)
+        assertEquals(13_900L, omittedStatsPlan.workoutOverrides.single().caloriesCal)
+        assertEquals(13_900L, omittedStatsPlan.activeWorkoutCalories.single().caloriesCal)
+    }
 }

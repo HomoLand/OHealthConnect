@@ -136,4 +136,115 @@ class HealthConnectPayloadCodecTest {
         assertTrue(bounded.scaleSamples.isNotEmpty())
         assertEquals(payload.scaleSamples.last().timestampMs, bounded.scaleSamples.last().timestampMs)
     }
+
+    @Test
+    fun roundTripsAndChunksActiveCaloriesAndObsoleteIds() {
+        val entries = (1..20).map { idx ->
+            ActiveCalorieEntry(
+                startMs = 1_765_000_000_000L + idx * 60_000L,
+                endMs = 1_765_000_060_000L + idx * 60_000L,
+                zoneOffsetSeconds = 28800,
+                caloriesCal = 3_000L + idx,
+                clientRecordId = "ohealthconnect-acal-${1_765_000_000_000L + idx * 60_000L}",
+                version = 1_765_005_000_000L,
+            )
+        }
+        val payload = CompanionSyncPayload(
+            activeCalories = entries,
+            obsoleteActiveCalIds = listOf("ohealthconnect-acal-1764999940000", "bad-prefix-ignored"),
+        )
+        val encoded = HealthConnectPayloadCodec.encode(payload)
+        val decoded = HealthConnectPayloadCodec.decodeOrNull(encoded)!!
+        assertEquals(entries, decoded.activeCalories)
+        assertEquals(listOf("ohealthconnect-acal-1764999940000"), decoded.obsoleteActiveCalIds)
+
+        val chunks = HealthConnectPayloadCodec.encodeChunks(payload, maxChars = 1024)
+        assertTrue(chunks.size > 1)
+        val reassembled = chunks.flatMap { HealthConnectPayloadCodec.decode(it).activeCalories }
+        assertEquals(entries, reassembled)
+    }
+
+    @Test
+    fun encodeChunks_splitsMoreThan1000ObsoleteIdsAndEmitsDeletesBeforeInserts() {
+        val obsoleteIds = (1..2_500).map { "ohealthconnect-acal-${1_765_000_000_000L + it * 60_000L}" }
+        val entries = (1..40).map { idx ->
+            ActiveCalorieEntry(
+                startMs = 1_765_500_000_000L + idx * 60_000L,
+                endMs = 1_765_500_060_000L + idx * 60_000L,
+                zoneOffsetSeconds = 28800,
+                caloriesCal = 4_000L + idx,
+                clientRecordId = "ohealthconnect-acal-w-${1_765_500_000_000L + idx * 60_000L}",
+                version = 1_765_505_000_000L,
+            )
+        }
+        val payload = CompanionSyncPayload(
+            supersededSkinTempClientIds = listOf("ohealthconnect-skintemp-1765000000000"),
+            obsoleteActiveCalIds = obsoleteIds,
+            activeCalories = entries,
+        )
+        val chunks = HealthConnectPayloadCodec.encodeChunks(payload, maxChars = 4096)
+        assertTrue(chunks.size >= 3)
+        assertTrue(chunks.all { it.length <= 4096 })
+
+        val decodedChunks = chunks.map { HealthConnectPayloadCodec.decodeOrNull(it)!! }
+        val allObsolete = decodedChunks.flatMap { it.obsoleteActiveCalIds }
+        val allInserted = decodedChunks.flatMap { it.activeCalories }
+        assertEquals(obsoleteIds, allObsolete)
+        assertEquals(entries, allInserted)
+        assertEquals(listOf("ohealthconnect-skintemp-1765000000000"), decodedChunks.flatMap { it.supersededSkinTempClientIds })
+
+        val lastDeleteChunkIdx = decodedChunks.indexOfLast {
+            it.obsoleteActiveCalIds.isNotEmpty() || it.supersededSkinTempClientIds.isNotEmpty()
+        }
+        val firstInsertChunkIdx = decodedChunks.indexOfFirst {
+            it.activeCalories.isNotEmpty() || it.wristTempSessions.isNotEmpty() || it.scaleSamples.isNotEmpty()
+        }
+        assertTrue(lastDeleteChunkIdx <= firstInsertChunkIdx)
+    }
+
+    @Test
+    fun encodeBounded_dropsOldestActiveCaloriesBeforeObsoleteIdsAndHandlesMaxEntriesQuickly() {
+        val entries = (1..HealthConnectPayloadCodec.MAX_ACTIVE_CAL_ENTRIES).map { idx ->
+            ActiveCalorieEntry(
+                startMs = 1_765_000_000_000L + idx * 60_000L,
+                endMs = 1_765_000_060_000L + idx * 60_000L,
+                zoneOffsetSeconds = 28800,
+                caloriesCal = 2_500L + idx,
+                clientRecordId = "ohealthconnect-acal-${1_765_000_000_000L + idx * 60_000L}",
+                version = 1_765_900_000_000L,
+            )
+        }
+        val obsolete = (1..HealthConnectPayloadCodec.MAX_OBSOLETE_ACAL_IDS).map { idx ->
+            "ohealthconnect-acal-${1_760_000_000_000L + idx * 60_000L}"
+        }
+        val temps = (1..10).map { sIdx ->
+            val start = 1_765_100_000_000L + sIdx * 86_400_000L
+            WristTempSession(
+                startTimeMs = start,
+                endTimeMs = start + 600 * 60_000L,
+                zoneOffsetSeconds = 28800,
+                baselineCelsius = 36.1,
+                deltas = (0 until 500).map { dIdx ->
+                    WristTempDelta(start + dIdx * 60_000L, 0.1)
+                },
+                deviceModel = "OPPO Watch",
+            )
+        }
+        val payload = CompanionSyncPayload(
+            wristTempSessions = temps,
+            activeCalories = entries,
+            obsoleteActiveCalIds = obsolete,
+        )
+        // Verify full payload exceeds MAX_PAYLOAD_BYTES before bounding
+        assertTrue(HealthConnectPayloadCodec.encode(payload).toByteArray(Charsets.UTF_8).size > HealthConnectPayloadCodec.MAX_PAYLOAD_BYTES)
+
+        val (bounded, encoded) = HealthConnectPayloadCodec.encodeBounded(payload)
+        assertTrue(encoded.length <= HealthConnectPayloadCodec.MAX_PAYLOAD_BYTES)
+        assertTrue(encoded.toByteArray(Charsets.UTF_8).size <= HealthConnectPayloadCodec.MAX_PAYLOAD_BYTES)
+        assertEquals(temps, bounded.wristTempSessions)
+        assertEquals(obsolete, bounded.obsoleteActiveCalIds)
+        assertTrue(bounded.activeCalories.size < entries.size)
+        assertTrue(bounded.activeCalories.isNotEmpty())
+        assertEquals(entries.last().clientRecordId, bounded.activeCalories.last().clientRecordId)
+    }
 }

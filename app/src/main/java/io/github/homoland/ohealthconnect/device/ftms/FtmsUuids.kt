@@ -80,7 +80,7 @@ enum class FtmsMachineType(
     val advertBitMask: Int = 0,
     val oppoFreqSeriesKey: String? = null,
 ) {
-    TREADMILL(21, "跑步机", FtmsUuids.TREADMILL_DATA, advertBitMask = 0x0001),
+    TREADMILL(21, "跑步机", FtmsUuids.TREADMILL_DATA, advertBitMask = 0x0001, oppoFreqSeriesKey = "frequency"),
     CROSS_TRAINER(32, "椭圆机", FtmsUuids.CROSS_TRAINER_DATA, advertBitMask = 0x0002, oppoFreqSeriesKey = "ellipticalFreq"),
     STEP_CLIMBER(232, "踏步机", FtmsUuids.STEP_CLIMBER_DATA, advertBitMask = 0x0004),
     STAIR_CLIMBER(232, "爬楼机", FtmsUuids.STAIR_CLIMBER_DATA, advertBitMask = 0x0008),

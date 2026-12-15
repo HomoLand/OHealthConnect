@@ -6,6 +6,7 @@ import android.health.connect.HealthConnectException
 import android.health.connect.HealthConnectManager
 import android.health.connect.InsertRecordsResponse
 import android.health.connect.RecordIdFilter
+import android.health.connect.datatypes.ActiveCaloriesBurnedRecord
 import android.health.connect.datatypes.BasalMetabolicRateRecord
 import android.health.connect.datatypes.BodyFatRecord
 import android.health.connect.datatypes.BodyWaterMassRecord
@@ -53,6 +54,11 @@ internal object PlatformHealthConnectApi34 {
     const val PERM_BODY_WATER_MASS = "android.permission.health.WRITE_BODY_WATER_MASS"
     const val PERM_BMR = "android.permission.health.WRITE_BASAL_METABOLIC_RATE"
     const val PERM_SKIN_TEMP = "android.permission.health.WRITE_SKIN_TEMPERATURE"
+    const val PERM_ACTIVE_CALORIES = "android.permission.health.WRITE_ACTIVE_CALORIES_BURNED"
+    const val PERM_FLOORS_CLIMBED = "android.permission.health.WRITE_FLOORS_CLIMBED"
+    const val PERM_ELEVATION_GAINED = "android.permission.health.WRITE_ELEVATION_GAINED"
+    const val PERM_SPEED = "android.permission.health.WRITE_SPEED"
+    const val PERM_VO2_MAX = "android.permission.health.WRITE_VO2_MAX"
 
     internal enum class InsertErrorKind {
         NONE,
@@ -393,29 +399,73 @@ internal object PlatformHealthConnectApi34 {
         Mass.fromGrams(requireNotNull(sample.bodyWaterMassKg) * 1000.0),
     ).setZoneOffset(ZoneOffset.ofTotalSeconds(sample.zoneOffsetSeconds)).build()
 
+    internal data class DeleteBatchResult(
+        val succeededIds: Set<String>,
+        val invalidDroppedIds: Set<String> = emptySet(),
+        val terminalError: InsertErrorKind = InsertErrorKind.NONE,
+    )
+
     internal fun deleteIdsWithStrategy(
         clientRecordIds: Collection<String>,
         batchSize: Int = BATCH_SIZE,
         deleteBatch: (List<String>) -> InsertErrorKind,
-    ): Set<String> {
+    ): Set<String> =
+        deleteIdsWithStrategyDetailed(clientRecordIds, batchSize, deleteBatch).succeededIds
+
+    internal fun deleteIdsWithStrategyDetailed(
+        clientRecordIds: Collection<String>,
+        batchSize: Int = BATCH_SIZE,
+        deleteBatch: (List<String>) -> InsertErrorKind,
+    ): DeleteBatchResult {
         val cleanIds = clientRecordIds.asSequence().map { it.trim() }.filter { it.isNotEmpty() }.distinct().toList()
-        if (cleanIds.isEmpty()) return emptySet()
+        if (cleanIds.isEmpty()) return DeleteBatchResult(emptySet())
         val stepSize = batchSize.coerceAtLeast(1)
         val succeededIds = LinkedHashSet<String>()
-        for (start in cleanIds.indices step stepSize) {
-            val end = minOf(start + stepSize, cleanIds.size)
-            val batchIds = cleanIds.subList(start, end)
-            when (deleteBatch(batchIds)) {
-                InsertErrorKind.NONE -> succeededIds.addAll(batchIds)
+        val invalidDroppedIds = LinkedHashSet<String>()
+        var terminalError = InsertErrorKind.NONE
+
+        fun processRange(lo: Int, hi: Int): Boolean {
+            if (lo >= hi) return true
+            return when (val kind = deleteBatch(cleanIds.subList(lo, hi))) {
+                InsertErrorKind.NONE -> {
+                    for (idx in lo until hi) succeededIds += cleanIds[idx]
+                    true
+                }
+                InsertErrorKind.INVALID_ARGUMENT -> {
+                    if (hi - lo == 1) {
+                        invalidDroppedIds += cleanIds[lo]
+                        BridgeLog.e("HC dropped single invalid delete id=${cleanIds[lo]}")
+                        true
+                    } else {
+                        val mid = lo + (hi - lo) / 2
+                        processRange(lo, mid) && processRange(mid, hi)
+                    }
+                }
                 InsertErrorKind.RATE_LIMITED,
                 InsertErrorKind.SECURITY,
                 InsertErrorKind.UNSUPPORTED,
-                InsertErrorKind.TIMEOUT -> break
-                InsertErrorKind.INVALID_ARGUMENT,
-                InsertErrorKind.TRANSIENT -> Unit
+                InsertErrorKind.TIMEOUT -> {
+                    if (terminalError == InsertErrorKind.NONE) terminalError = kind
+                    false
+                }
+                InsertErrorKind.TRANSIENT -> {
+                    if (terminalError == InsertErrorKind.NONE) terminalError = kind
+                    true
+                }
             }
         }
-        return succeededIds
+
+        for (start in cleanIds.indices step stepSize) {
+            val end = minOf(start + stepSize, cleanIds.size)
+            if (!processRange(start, end)) {
+                break
+            }
+        }
+        return DeleteBatchResult(
+            succeededIds = succeededIds,
+            invalidDroppedIds = invalidDroppedIds,
+            terminalError = terminalError,
+        )
     }
 
     fun deleteRecordsByClientIds(
@@ -423,9 +473,18 @@ internal object PlatformHealthConnectApi34 {
         recordClass: Class<out Record>,
         clientRecordIds: Collection<String>,
         batchSize: Int = BATCH_SIZE,
-    ): Set<String> {
-        val manager = context.getSystemService(HealthConnectManager::class.java) ?: return emptySet()
-        return deleteIdsWithStrategy(clientRecordIds, batchSize) { batchIds ->
+    ): Set<String> =
+        deleteRecordsByClientIdsDetailed(context, recordClass, clientRecordIds, batchSize).succeededIds
+
+    fun deleteRecordsByClientIdsDetailed(
+        context: Context,
+        recordClass: Class<out Record>,
+        clientRecordIds: Collection<String>,
+        batchSize: Int = BATCH_SIZE,
+    ): DeleteBatchResult {
+        val manager = context.getSystemService(HealthConnectManager::class.java)
+            ?: return DeleteBatchResult(emptySet(), terminalError = InsertErrorKind.UNSUPPORTED)
+        return deleteIdsWithStrategyDetailed(clientRecordIds, batchSize) { batchIds ->
             val filters = batchIds.map { id -> RecordIdFilter.fromClientRecordId(recordClass, id) }
             val latch = CountDownLatch(1)
             val batchOk = AtomicBoolean(false)
@@ -553,6 +612,23 @@ internal object PlatformHealthConnectApi34 {
             model = null,
         )
         return TotalCaloriesBurnedRecord.Builder(meta, start, end, Energy.fromCalories(caloriesSmallCal))
+            .setStartZoneOffset(offset)
+            .setEndZoneOffset(offset)
+            .build()
+    }
+
+    fun activeCaloriesBurnedRecord(entry: ActiveCalorieEntry): Record {
+        val start = Instant.ofEpochMilli(entry.startMs)
+        val end = Instant.ofEpochMilli(if (entry.endMs > entry.startMs) entry.endMs else entry.startMs + 60_000L)
+        val offset = ZoneOffset.ofTotalSeconds(entry.zoneOffsetSeconds)
+        val meta = metadata(
+            clientRecordId = entry.clientRecordId,
+            version = entry.version,
+            deviceType = Device.DEVICE_TYPE_WATCH,
+            manufacturer = "OPPO",
+            model = null,
+        )
+        return ActiveCaloriesBurnedRecord.Builder(meta, start, end, Energy.fromCalories(entry.caloriesCal.toDouble()))
             .setStartZoneOffset(offset)
             .setEndZoneOffset(offset)
             .build()

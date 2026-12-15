@@ -102,4 +102,32 @@ class HealthConnectSleepBuilderTest {
         )
         assertTrue(HealthConnectSleepBuilder.buildSessions(notStartedOrFarFuture, nowMs).isEmpty())
     }
+
+    @Test
+    fun splitsMorningSleepAndAfternoonNapAcross170MinuteGap_andKeeps30MinGapMergedWithMonotonicVersion() {
+        val nightStart = 1_797_278_640_000L // 04:04
+        val nightEnd = nightStart + 398 * minMs // 10:42
+        val napStart = nightEnd + 170 * minMs // 13:32 (170-min daytime gap)
+        val napEnd = napStart + 29 * minMs // 14:01
+        val mergedGapStart = napEnd + 30 * minMs // exactly 30 min gap -> stays merged per `> 30 min`
+        val mergedGapEnd = mergedGapStart + 10 * minMs
+        val nowMs = mergedGapEnd + 3 * hourMs
+
+        val rows = listOf(
+            HealthConnectSleepBuilder.RawSleepRow("watch-1", 1, 4, nightStart, nightEnd, 1),
+            HealthConnectSleepBuilder.RawSleepRow("watch-1", 1, 4, napStart, napEnd, 1),
+            HealthConnectSleepBuilder.RawSleepRow("watch-1", 1, 4, mergedGapStart, mergedGapEnd, 1),
+        )
+
+        val sessions = HealthConnectSleepBuilder.buildSessions(rows, nowMs)
+        assertEquals(2, sessions.size)
+        assertEquals(nightStart, sessions[0].startMs)
+        assertEquals(nightEnd, sessions[0].endMs)
+        // Monotonic version >= nowMs ensures split morning session overwrites older stitched [nightStart..napEnd]
+        assertTrue(sessions[0].version >= nowMs)
+        assertTrue(sessions[0].version > napEnd)
+
+        assertEquals(napStart, sessions[1].startMs)
+        assertEquals(mergedGapEnd, sessions[1].endMs)
+    }
 }

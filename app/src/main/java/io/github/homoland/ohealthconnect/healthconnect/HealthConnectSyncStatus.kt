@@ -22,6 +22,7 @@ internal object HealthConnectSyncStatus {
     const val EXTRA_DISTANCE_COUNT = "distance_count"
     const val EXTRA_SCALE_COMPANION_COUNT = "scale_companion_count"
     const val EXTRA_SKIN_TEMP_COUNT = "skin_temp_count"
+    const val EXTRA_ACTIVE_CAL_COUNT = "active_cal_count"
     const val EXTRA_CLEANED_COUNT = "cleaned_count"
     const val EXTRA_FAILED_STAGES = "failed_stages"
     const val EXTRA_ERROR_MESSAGE = "error_message"
@@ -50,9 +51,10 @@ internal object HealthConnectSyncStatus {
                 if (snapshot.sleepCount > 0) add("睡眠 ${snapshot.sleepCount}")
                 if (snapshot.dailyActivityCount > 0) add("步数与热量 ${snapshot.dailyActivityCount}")
                 if (snapshot.distanceCount > 0) add("距离 ${snapshot.distanceCount}")
-                if (snapshot.scaleCompanionCount > 0 || snapshot.skinTempCount > 0) {
+                if (snapshot.scaleCompanionCount > 0 || snapshot.skinTempCount > 0 || snapshot.activeCalCount > 0) {
                     if (snapshot.scaleCompanionCount > 0) add("体成分 ${snapshot.scaleCompanionCount}")
                     if (snapshot.skinTempCount > 0) add("腕温 ${snapshot.skinTempCount}")
+                    if (snapshot.activeCalCount > 0) add("活动消耗 ${snapshot.activeCalCount}")
                 } else if (snapshot.companionWritten > 0) {
                     add("体成分与腕温 ${snapshot.companionWritten}")
                 }
@@ -95,6 +97,7 @@ internal data class SyncProgressSnapshot(
     val distanceCount: Int = 0,
     val scaleCompanionCount: Int = 0,
     val skinTempCount: Int = 0,
+    val activeCalCount: Int = 0,
     val cleanedCount: Int = 0,
     val failedStages: Int = 0,
     val errorMessage: String? = null,

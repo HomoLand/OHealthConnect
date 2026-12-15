@@ -10,7 +10,7 @@ internal object HealthConnectSleepBuilder {
     const val STAGE_TYPE_SLEEPING_DEEP = 5
     const val STAGE_TYPE_SLEEPING_REM = 6
 
-    private const val SESSION_GAP_MS = 14_400_000L // 4 hours
+    private const val SESSION_GAP_MS = 30 * 60_000L // 30 minutes
     private const val DEFAULT_STAGE_MS = 60_000L
     private const val FUTURE_TOLERANCE_MS = 5 * 60_000L
 
@@ -164,7 +164,7 @@ internal object HealthConnectSleepBuilder {
         val clientRecordId = "sleep-$devHex-$sessionStart"
         return BuiltSleepSession(
             clientRecordId = clientRecordId,
-            version = sessionEnd,
+            version = maxOf(sessionEnd, nowMs),
             startMs = sessionStart,
             endMs = sessionEnd,
             stages = stages,

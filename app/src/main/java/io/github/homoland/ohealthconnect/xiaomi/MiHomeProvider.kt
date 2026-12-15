@@ -155,11 +155,14 @@ class MiHomeProvider : ContentProvider() {
                         putInt("queued", summary.queuedCount)
                         putInt("scaleInserted", summary.scaleInsertedCount)
                         putInt("skinTempInserted", summary.skinTempInsertedCount)
+                        putInt("activeCalInserted", summary.activeCalInsertedCount)
                         putBoolean("allSucceeded", summary.allSucceeded)
                         putInt("scaleQueued", summary.scaleQueuedCount)
                         putInt("skinTempQueued", summary.skinTempQueuedCount)
+                        putInt("activeCalQueued", summary.activeCalQueuedCount)
                         putBoolean("scaleSucceeded", summary.scaleSucceeded)
                         putBoolean("skinTempSucceeded", summary.skinTempSucceeded)
+                        putBoolean("activeCalSucceeded", summary.activeCalSucceeded)
                     }
                 }
                 "module_settings" -> Bundle().apply {

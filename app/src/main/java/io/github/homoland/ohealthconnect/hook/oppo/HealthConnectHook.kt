@@ -8,16 +8,22 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.health.connect.datatypes.DistanceRecord
+import android.health.connect.datatypes.ElevationGainedRecord
 import android.health.connect.datatypes.ExerciseSessionRecord
+import android.health.connect.datatypes.FloorsClimbedRecord
 import android.health.connect.datatypes.HeartRateRecord
+import android.health.connect.datatypes.SpeedRecord
+import android.health.connect.datatypes.StepsCadenceRecord
 import android.health.connect.datatypes.StepsRecord
 import android.health.connect.datatypes.TotalCaloriesBurnedRecord
+import android.health.connect.datatypes.Vo2MaxRecord
 import android.os.Build
 import android.os.SystemClock
 import io.github.homoland.ohealthconnect.BridgeConstants
 import io.github.homoland.ohealthconnect.BridgeLog
 import io.github.homoland.ohealthconnect.BuildConfig
 import io.github.homoland.ohealthconnect.device.ftms.FtmsUuids
+import io.github.homoland.ohealthconnect.healthconnect.ActiveCalorieEntry
 import io.github.homoland.ohealthconnect.healthconnect.CompanionSyncPayload
 import io.github.homoland.ohealthconnect.healthconnect.DailyActivityDeduplicator
 import io.github.homoland.ohealthconnect.healthconnect.HealthConnectPayloadCodec
@@ -36,8 +42,6 @@ import java.time.ZoneId
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Dual-channel Health Connect enhancement installed inside OPPO Health:
@@ -84,19 +88,133 @@ internal object HealthConnectHook {
         val inserted: Int,
         val scaleInserted: Int,
         val skinTempInserted: Int,
+        val activeCalInserted: Int = 0,
         val scaleOk: Boolean = ok,
         val skinTempOk: Boolean = ok,
+        val activeCalOk: Boolean = ok,
         val scaleQueued: Int = 0,
         val skinTempQueued: Int = 0,
+        val activeCalQueued: Int = 0,
     )
 
     private val syncExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "OHB-HC-Sync").apply { isDaemon = true }
     }
-    private val pendingFullSyncs = AtomicInteger(0)
-    private val lastFullSyncMs = AtomicLong(0L)
     private val receiverRegistered = AtomicBoolean(false)
     private val fastSyncSucceededMs = ConcurrentHashMap<String, Long>()
+    private val syncCoordinator = FullSyncResyncCoordinator(
+        enqueue = { task -> syncExecutor.execute(task) },
+        onError = { error -> BridgeLog.e("HC full sync failed: ${error.javaClass.simpleName}", error) },
+    )
+
+    internal class FullSyncResyncCoordinator(
+        private val debounceMs: Long = FULL_SYNC_DEBOUNCE_MS,
+        private val nowMsProvider: () -> Long = { System.currentTimeMillis() },
+        private val enqueue: (() -> Unit) -> Unit,
+        private val onError: ((Throwable) -> Unit)? = null,
+        private val onBeforeLoopCheck: (() -> Unit)? = null,
+    ) {
+        private val lock = Any()
+        private var inProgress: Boolean = false
+        private var pendingPostWorkoutResync: Boolean = false
+        private var queuedPostWorkoutResync: Boolean = false
+        private var pendingNonForcedCount: Int = 0
+        private var lastSyncMs: Long = 0L
+
+        fun markSyncExecuted(nowMs: Long = nowMsProvider()) {
+            synchronized(lock) {
+                lastSyncMs = nowMs
+            }
+        }
+
+        fun shouldRunNonForced(): Boolean =
+            synchronized(lock) { nowMsProvider() - lastSyncMs >= debounceMs }
+
+        fun schedule(
+            force: Boolean = false,
+            fullBackfill: Boolean = false,
+            postWorkout: Boolean = false,
+            runTask: (waitForLock: Boolean) -> Unit,
+            runFollowUpTask: () -> Unit = { runTask(true) },
+        ) {
+            val bypassDebounce = force || fullBackfill || postWorkout
+            synchronized(lock) {
+                if (postWorkout) {
+                    if (inProgress) {
+                        pendingPostWorkoutResync = true
+                        return
+                    }
+                    if (queuedPostWorkoutResync) return
+                    queuedPostWorkoutResync = true
+                } else if (!bypassDebounce) {
+                    if (nowMsProvider() - lastSyncMs < debounceMs) return
+                    if (pendingNonForcedCount > 0) return
+                    pendingNonForcedCount = 1
+                }
+            }
+
+            try {
+                enqueue {
+                    var shouldExecute = true
+                    synchronized(lock) {
+                        if (postWorkout) {
+                            queuedPostWorkoutResync = false
+                        } else if (!bypassDebounce) {
+                            pendingNonForcedCount = 0
+                            if (nowMsProvider() - lastSyncMs < debounceMs) {
+                                shouldExecute = false
+                            }
+                        }
+                        if (shouldExecute) {
+                            inProgress = true
+                        }
+                    }
+                    if (!shouldExecute) return@enqueue
+
+                    try {
+                        runTask(bypassDebounce)
+                        var followUpCount = 0
+                        while (true) {
+                            onBeforeLoopCheck?.invoke()
+                            val next = synchronized(lock) {
+                                if (followUpCount < 3 && pendingPostWorkoutResync) {
+                                    pendingPostWorkoutResync = false
+                                    followUpCount++
+                                    true
+                                } else {
+                                    inProgress = false
+                                    pendingPostWorkoutResync = false
+                                    false
+                                }
+                            }
+                            if (!next) break
+                            runFollowUpTask()
+                        }
+                    } catch (error: Throwable) {
+                        if (onError != null) {
+                            onError.invoke(error)
+                        } else {
+                            throw error
+                        }
+                    } finally {
+                        synchronized(lock) {
+                            inProgress = false
+                            pendingPostWorkoutResync = false
+                        }
+                    }
+                }
+            } catch (error: Throwable) {
+                synchronized(lock) {
+                    if (postWorkout) {
+                        queuedPostWorkoutResync = false
+                    } else if (!bypassDebounce) {
+                        pendingNonForcedCount = 0
+                    }
+                }
+                throw error
+            }
+        }
+    }
 
     fun install(cl: ClassLoader) {
         if (Build.VERSION.SDK_INT < 34) {
@@ -164,14 +282,18 @@ internal object HealthConnectHook {
                 DailyActivityDeduplicator.parseAbnormalTrack(meta) == 0
             }
             if (filtered.size == list.size) {
-                return@hookAll chain.proceed()
+                val res = chain.proceed()
+                schedulePostWorkoutResync(cl)
+                return@hookAll res
             }
             BridgeLog.i("HC workout filter: ${list.size} -> ${filtered.size} (excluded abnormalTrack/deleted)")
             if (filtered.isEmpty()) {
-                scheduleFullSync(cl)
+                schedulePostWorkoutResync(cl)
                 return@hookAll java.lang.Boolean.TRUE
             }
-            chain.proceed(arrayOf(chain.args[0], filtered, chain.args[2], chain.args[3]))
+            val res = chain.proceed(arrayOf(chain.args[0], filtered, chain.args[2], chain.args[3]))
+            schedulePostWorkoutResync(cl)
+            res
         }
         XposedApi.hookAfter(workoutSyncHelperClass, "c") { chain, result ->
             val mode = (chain.args.firstOrNull() as? Number)?.toInt()
@@ -343,6 +465,10 @@ internal object HealthConnectHook {
         }
     }
 
+    private fun schedulePostWorkoutResync(cl: ClassLoader) {
+        scheduleFullSync(cl = cl, force = true, postWorkout = true)
+    }
+
     private fun scheduleFullSync(
         cl: ClassLoader,
         force: Boolean = false,
@@ -352,37 +478,38 @@ internal object HealthConnectHook {
         requestId: String? = null,
         emitStatus: Boolean = false,
         fallbackContext: Context? = null,
+        postWorkout: Boolean = false,
     ) {
         if (Build.VERSION.SDK_INT < 34) return
-        val bypassDebounce = force || fullBackfill
-        val now = System.currentTimeMillis()
-        if (!bypassDebounce && now - lastFullSyncMs.get() < FULL_SYNC_DEBOUNCE_MS) return
-        if (!bypassDebounce) {
-            if (!pendingFullSyncs.compareAndSet(0, 1)) return
-        } else {
-            pendingFullSyncs.incrementAndGet()
-        }
-
-        syncExecutor.execute {
-            try {
-                val runStart = System.currentTimeMillis()
-                if (!bypassDebounce && runStart - lastFullSyncMs.get() < FULL_SYNC_DEBOUNCE_MS) return@execute
+        syncCoordinator.schedule(
+            force = force,
+            fullBackfill = fullBackfill,
+            postWorkout = postWorkout,
+            runTask = { waitForLock ->
                 runFullSync(
                     cl = cl,
                     fullBackfill = fullBackfill,
                     lookbackDays = lookbackDays,
-                    waitForLock = bypassDebounce,
+                    waitForLock = waitForLock,
                     fallbackSsoid = fallbackSsoid,
                     requestId = requestId,
                     emitStatus = emitStatus,
                     fallbackContext = fallbackContext,
                 )
-            } catch (error: Throwable) {
-                BridgeLog.e("HC full sync failed: ${error.javaClass.simpleName}", error)
-            } finally {
-                pendingFullSyncs.updateAndGet { cur -> maxOf(0, cur - 1) }
-            }
-        }
+            },
+            runFollowUpTask = {
+                runFullSync(
+                    cl = cl,
+                    fullBackfill = false,
+                    lookbackDays = HealthConnectSyncPolicy.DEFAULT_LOOKBACK_DAYS,
+                    waitForLock = true,
+                    fallbackSsoid = fallbackSsoid,
+                    requestId = null,
+                    emitStatus = false,
+                    fallbackContext = fallbackContext,
+                )
+            },
+        )
     }
 
     internal fun shouldFastSyncScaleRecord(userTagId: String?, rawSsoid: String?): Boolean {
@@ -435,8 +562,28 @@ internal object HealthConnectHook {
         }
     }
 
+    internal fun hasCompanionActiveCaloriesPermission(context: Context): Boolean {
+        val pm = context.packageManager ?: return false
+        return runCatching {
+            pm.checkPermission(PlatformHealthConnectApi34.PERM_ACTIVE_CALORIES, BuildConfig.APPLICATION_ID) ==
+                PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+    }
+
     internal fun resolveStageWatermarkTarget(batch: OppoHealthDbReader.CollectedBatch): Long? =
         if (batch.truncated) batch.completedUpToMs else batch.maxTimestampMs
+
+    internal fun resolveCleanedWorkoutIds(
+        remainingHostCleanedWorkouts: Set<String>,
+        anyHostWorkoutPermission: Boolean,
+        hasCompanionActiveCalPermission: Boolean,
+        companionActiveCalCleanupOk: Boolean,
+    ): Set<String> {
+        if (remainingHostCleanedWorkouts.isEmpty()) return emptySet()
+        if (!anyHostWorkoutPermission && !hasCompanionActiveCalPermission) return emptySet()
+        if (hasCompanionActiveCalPermission && !companionActiveCalCleanupOk) return emptySet()
+        return remainingHostCleanedWorkouts
+    }
 
     internal fun clearFastSyncDedupCache() {
         fastSyncSucceededMs.clear()
@@ -598,7 +745,7 @@ internal object HealthConnectHook {
             }
             return
         }
-        lastFullSyncMs.set(System.currentTimeMillis())
+        syncCoordinator.markSyncExecuted()
 
         if (requestId != null) {
             claimRequestId(context, requestId)
@@ -631,6 +778,7 @@ internal object HealthConnectHook {
         var distanceCount = 0
         var scaleCompanionCount = 0
         var skinTempCount = 0
+        var activeCalCount = 0
         var cleanedCount = 0
         var failedStages = 0
 
@@ -657,6 +805,7 @@ internal object HealthConnectHook {
                     distanceCount = distanceCount,
                     scaleCompanionCount = scaleCompanionCount,
                     skinTempCount = skinTempCount,
+                    activeCalCount = activeCalCount,
                     cleanedCount = cleanedCount,
                     failedStages = failedStages,
                 ),
@@ -847,9 +996,15 @@ internal object HealthConnectHook {
             val allowCalories = PlatformHealthConnectApi34.hasPermission(context, PlatformHealthConnectApi34.PERM_TOTAL_CALORIES)
             val allowDistance = PlatformHealthConnectApi34.hasPermission(context, PlatformHealthConnectApi34.PERM_DISTANCE)
             val allowExercise = PlatformHealthConnectApi34.hasPermission(context, PlatformHealthConnectApi34.PERM_EXERCISE)
+            val allowFloors = PlatformHealthConnectApi34.hasPermission(context, PlatformHealthConnectApi34.PERM_FLOORS_CLIMBED)
+            val allowElevation = PlatformHealthConnectApi34.hasPermission(context, PlatformHealthConnectApi34.PERM_ELEVATION_GAINED)
+            val allowSpeed = PlatformHealthConnectApi34.hasPermission(context, PlatformHealthConnectApi34.PERM_SPEED)
+            val allowVo2Max = PlatformHealthConnectApi34.hasPermission(context, PlatformHealthConnectApi34.PERM_VO2_MAX)
+            val allowActiveCalCompanion = hasCompanionActiveCaloriesPermission(context)
 
             val dailyKey = "${accountKey}_daily_activity"
             val distanceKey = "${accountKey}_distance"
+            val activeCalKey = "${accountKey}_active_cal"
             val dailyStart = if (allowSteps || allowCalories) {
                 (HealthConnectSyncPolicy.computeWindowStart(
                     storedWatermarkMs = watermarks[dailyKey] ?: 0L,
@@ -872,16 +1027,31 @@ internal object HealthConnectHook {
             } else {
                 null
             }
+            val activeCalStart = if (allowActiveCalCompanion) {
+                (HealthConnectSyncPolicy.computeWindowStart(
+                    storedWatermarkMs = watermarks[activeCalKey] ?: 0L,
+                    nowMs = now,
+                    overlapMs = HealthConnectSyncPolicy.HIGH_FREQ_METRIC_OVERLAP_MS,
+                    fullBackfill = fullBackfill,
+                    initialLookbackMs = initialLookbackMs,
+                ) / 60_000L) * 60_000L
+            } else {
+                null
+            }
 
-            val workoutLedger = if (dailyStart != null || distanceStart != null) {
+            val workoutLedger = if (dailyStart != null || distanceStart != null || activeCalStart != null) {
                 loadWorkoutLedger(context)
             } else {
                 LinkedHashMap()
             }
             var workoutsResult: OppoHealthDbReader.WorkoutIntervalsResult? = null
-            val dailyPlan = if (dailyStart != null || distanceStart != null) {
+            val dailyPlan = if (dailyStart != null || distanceStart != null || activeCalStart != null) {
                 emitStep(6, "步数与热量")
-                val planStart = minOf(dailyStart ?: Long.MAX_VALUE, distanceStart ?: Long.MAX_VALUE)
+                val planStart = minOf(
+                    dailyStart ?: Long.MAX_VALUE,
+                    distanceStart ?: Long.MAX_VALUE,
+                    activeCalStart ?: Long.MAX_VALUE,
+                )
                 val queriedWorkouts = OppoHealthDbReader.collectWorkoutIntervalsWithStatus(
                     cl = cl,
                     rawSsoid = rawSsoid,
@@ -1042,6 +1212,56 @@ internal object HealthConnectHook {
                     cleanedCount += added
                     remainingCleanedWorkouts.retainAll(confirmed)
                 }
+                if (allowFloors) {
+                    val (added, confirmed) = deleteObsoleteRecords(
+                        FloorsClimbedRecord::class.java,
+                        "wfloors",
+                        dailyPlan.obsoleteWorkoutClientIds,
+                        countInBanner = false,
+                    )
+                    cleanedCount += added
+                    remainingCleanedWorkouts.retainAll(confirmed)
+                }
+                if (allowElevation) {
+                    val (added, confirmed) = deleteObsoleteRecords(
+                        ElevationGainedRecord::class.java,
+                        "welev",
+                        dailyPlan.obsoleteWorkoutClientIds,
+                        countInBanner = false,
+                    )
+                    cleanedCount += added
+                    remainingCleanedWorkouts.retainAll(confirmed)
+                }
+                if (allowSteps) {
+                    val (added, confirmed) = deleteObsoleteRecords(
+                        StepsCadenceRecord::class.java,
+                        "wcad",
+                        dailyPlan.obsoleteWorkoutClientIds,
+                        countInBanner = false,
+                    )
+                    cleanedCount += added
+                    remainingCleanedWorkouts.retainAll(confirmed)
+                }
+                if (allowSpeed) {
+                    val (added, confirmed) = deleteObsoleteRecords(
+                        SpeedRecord::class.java,
+                        "wspeed",
+                        dailyPlan.obsoleteWorkoutClientIds,
+                        countInBanner = false,
+                    )
+                    cleanedCount += added
+                    remainingCleanedWorkouts.retainAll(confirmed)
+                }
+                if (allowVo2Max) {
+                    val (added, confirmed) = deleteObsoleteRecords(
+                        Vo2MaxRecord::class.java,
+                        "wvo2",
+                        dailyPlan.obsoleteWorkoutClientIds,
+                        countInBanner = false,
+                    )
+                    cleanedCount += added
+                    remainingCleanedWorkouts.retainAll(confirmed)
+                }
             }
 
             // Step 7/8: Daily Distance (workout intervals excluded)
@@ -1089,16 +1309,6 @@ internal object HealthConnectHook {
             if (cleanedIdsChanged) {
                 saveCleanedIds(context, previouslyCleaned)
             }
-            workoutsResult?.takeIf { it.querySucceeded }?.let { qr ->
-                val updatedLedger = DailyActivityDeduplicator.applyWorkoutLedgerUpdates(
-                    ledger = workoutLedger,
-                    queriedWorkouts = qr.intervals,
-                    cleanedWorkoutIds = remainingCleanedWorkouts,
-                )
-                if (updatedLedger != workoutLedger) {
-                    saveWorkoutLedger(context, updatedLedger)
-                }
-            }
 
             // Step 8/8: Companion body-composition & wrist temperature
             emitStep(8, "体成分与腕温")
@@ -1125,20 +1335,63 @@ internal object HealthConnectHook {
                 WristTempGroupedResult(emptyList())
             }
 
+            val activeCalEntries = if (dailyPlan != null && activeCalStart != null) {
+                val dailyAcals = dailyPlan.calorieBuckets
+                    .asSequence()
+                    .filter { it.startMs >= activeCalStart && it.endMs > it.startMs }
+                    .map { bucket ->
+                        ActiveCalorieEntry(
+                            startMs = bucket.startMs,
+                            endMs = bucket.endMs,
+                            zoneOffsetSeconds = OppoHealthDbReader.resolveZoneOffsetSeconds(bucket.timezone, bucket.endMs),
+                            caloriesCal = bucket.caloriesCal,
+                            clientRecordId = "ohealthconnect-acal-${bucket.startMs}",
+                            version = now,
+                        )
+                    }
+                val workoutAcals = dailyPlan.activeWorkoutCalories
+                    .asSequence()
+                    .filter { it.endMs >= activeCalStart && it.endMs > it.startMs }
+                    .map { bucket ->
+                        ActiveCalorieEntry(
+                            startMs = bucket.startMs,
+                            endMs = bucket.endMs,
+                            zoneOffsetSeconds = OppoHealthDbReader.resolveZoneOffsetSeconds(bucket.timezone, bucket.endMs),
+                            caloriesCal = bucket.caloriesCal,
+                            clientRecordId = "ohealthconnect-acal-w-${bucket.startMs}",
+                            version = now,
+                        )
+                    }
+                (dailyAcals + workoutAcals).toList()
+            } else {
+                emptyList()
+            }
+            val obsoleteActiveCalIds = if (dailyPlan != null && activeCalStart != null) {
+                (dailyPlan.obsoleteDailyClientIds.map { "ohealthconnect-acal-$it" } +
+                    dailyPlan.obsoleteWorkoutClientIds.map { "ohealthconnect-acal-w-$it" }).distinct()
+            } else {
+                emptyList()
+            }
+
             val companionPayload = CompanionSyncPayload(
                 scaleSamples = companionScales,
                 wristTempSessions = tempResult.sessions,
                 supersededSkinTempClientIds = tempResult.supersededStatClientIds,
+                activeCalories = activeCalEntries,
+                obsoleteActiveCalIds = obsoleteActiveCalIds,
             )
+            var companionActiveCalCleanupOk = true
             if (!companionPayload.isEmpty) {
                 val companionRes = sendToCompanion(
                     context = context,
                     payload = companionPayload,
                     fromForegroundRequest = (requestId != null),
                 )
+                companionActiveCalCleanupOk = companionRes.activeCalOk && companionRes.activeCalQueued == 0
                 companionWritten += companionRes.inserted
                 scaleCompanionCount += companionRes.scaleInserted
                 skinTempCount += companionRes.skinTempInserted
+                activeCalCount += companionRes.activeCalInserted
                 var wmChanged = false
                 if (companionRes.scaleOk && companionRes.scaleQueued == 0 &&
                     updateWatermark(scaleCompanionKey, companionWindowScales.maxOfOrNull { it.timestampMs })
@@ -1151,25 +1404,54 @@ internal object HealthConnectHook {
                 ) {
                     wmChanged = true
                 }
+                if (activeCalStart != null &&
+                    companionRes.activeCalOk && companionRes.activeCalQueued == 0 &&
+                    updateWatermark(activeCalKey, dailyPlan?.maxObservedTsMs)
+                ) {
+                    wmChanged = true
+                }
                 if (wmChanged) {
                     saveWatermarks(context, watermarks)
                 }
                 if (!companionRes.ok) {
                     failedStages++
                 }
-            } else if (requestId != null) {
-                val blockedMarkerFile = noBackupFile(context, COMPANION_BLOCKED_FILE_NAME)
-                if (blockedMarkerFile.isFile) {
-                    runCatching {
-                        MiHomeBridgeClient.syncCompanionHealthConnect(
-                            context = context,
-                            payloadJson = "{}",
-                            previouslyBlocked = true,
-                            fromForegroundRequest = true,
-                        )
-                    }.onSuccess {
-                        runCatching { blockedMarkerFile.delete() }
+            } else {
+                if (activeCalStart != null && updateWatermark(activeCalKey, dailyPlan?.maxObservedTsMs)) {
+                    saveWatermarks(context, watermarks)
+                }
+                if (requestId != null) {
+                    val blockedMarkerFile = noBackupFile(context, COMPANION_BLOCKED_FILE_NAME)
+                    if (blockedMarkerFile.isFile) {
+                        runCatching {
+                            MiHomeBridgeClient.syncCompanionHealthConnect(
+                                context = context,
+                                payloadJson = "{}",
+                                previouslyBlocked = true,
+                                fromForegroundRequest = true,
+                            )
+                        }.onSuccess {
+                            runCatching { blockedMarkerFile.delete() }
+                        }
                     }
+                }
+            }
+
+            workoutsResult?.takeIf { it.querySucceeded }?.let { qr ->
+                val cleanedForLedger = resolveCleanedWorkoutIds(
+                    remainingHostCleanedWorkouts = remainingCleanedWorkouts,
+                    anyHostWorkoutPermission = allowSteps || allowCalories || allowExercise ||
+                        allowDistance || allowHr || allowFloors || allowElevation || allowSpeed || allowVo2Max,
+                    hasCompanionActiveCalPermission = activeCalStart != null,
+                    companionActiveCalCleanupOk = companionActiveCalCleanupOk,
+                )
+                val updatedLedger = DailyActivityDeduplicator.applyWorkoutLedgerUpdates(
+                    ledger = workoutLedger,
+                    queriedWorkouts = qr.intervals,
+                    cleanedWorkoutIds = cleanedForLedger,
+                )
+                if (updatedLedger != workoutLedger) {
+                    saveWorkoutLedger(context, updatedLedger)
                 }
             }
 
@@ -1195,6 +1477,7 @@ internal object HealthConnectHook {
                         distanceCount = distanceCount,
                         scaleCompanionCount = scaleCompanionCount,
                         skinTempCount = skinTempCount,
+                        activeCalCount = activeCalCount,
                         cleanedCount = cleanedCount,
                         failedStages = failedStages,
                     ),
@@ -1205,7 +1488,7 @@ internal object HealthConnectHook {
                 "HC sync done backfill=$fullBackfill days=$resolvedLookbackDays hostWritten=$hostWritten " +
                     "sleep=$sleepCount daily=$dailyActivityCount dist=$distanceCount cleaned=$cleanedCount " +
                     "companionWritten=$companionWritten scaleCompanion=$scaleCompanionCount " +
-                    "skinTemp=$skinTempCount failedStages=$failedStages",
+                    "skinTemp=$skinTempCount activeCal=$activeCalCount failedStages=$failedStages",
             )
         } catch (error: Throwable) {
             if (requestId != null && emitStatus) {
@@ -1247,6 +1530,7 @@ internal object HealthConnectHook {
             .putExtra(HealthConnectSyncStatus.EXTRA_DISTANCE_COUNT, snapshot.distanceCount)
             .putExtra(HealthConnectSyncStatus.EXTRA_SCALE_COMPANION_COUNT, snapshot.scaleCompanionCount)
             .putExtra(HealthConnectSyncStatus.EXTRA_SKIN_TEMP_COUNT, snapshot.skinTempCount)
+            .putExtra(HealthConnectSyncStatus.EXTRA_ACTIVE_CAL_COUNT, snapshot.activeCalCount)
             .putExtra(HealthConnectSyncStatus.EXTRA_CLEANED_COUNT, snapshot.cleanedCount)
             .putExtra(HealthConnectSyncStatus.EXTRA_FAILED_STAGES, snapshot.failedStages)
             .putExtra(HealthConnectSyncStatus.EXTRA_ERROR_MESSAGE, snapshot.errorMessage)
@@ -1287,11 +1571,14 @@ internal object HealthConnectHook {
         var totalInserted = 0
         var totalScaleInserted = 0
         var totalSkinTempInserted = 0
+        var totalActiveCalInserted = 0
         var allOk = true
         var scaleOk = true
         var skinTempOk = true
+        var activeCalOk = true
         var lastScaleQueued = 0
         var lastSkinTempQueued = 0
+        var lastActiveCalQueued = 0
         var providerUnavailable = false
         var anyChunkDelivered = false
         for (json in chunks) {
@@ -1306,26 +1593,32 @@ internal object HealthConnectHook {
                 val inserted = result.getInt("inserted", 0)
                 val scaleInserted = result.getInt("scaleInserted", 0)
                 val skinTempInserted = result.getInt("skinTempInserted", 0)
+                val activeCalInserted = result.getInt("activeCalInserted", 0)
                 val queued = result.getInt("queued", 0)
                 val chunkAllOk = result.getBoolean("allSucceeded", true)
                 val chunkScaleOk = result.getBoolean("scaleSucceeded", chunkAllOk)
                 val chunkSkinOk = result.getBoolean("skinTempSucceeded", chunkAllOk)
+                val chunkActiveCalOk = result.getBoolean("activeCalSucceeded", chunkAllOk)
                 lastScaleQueued = result.getInt("scaleQueued", if (chunkScaleOk) 0 else queued)
                 lastSkinTempQueued = result.getInt("skinTempQueued", if (chunkSkinOk) 0 else queued)
+                lastActiveCalQueued = result.getInt("activeCalQueued", if (chunkActiveCalOk) 0 else queued)
                 BridgeLog.i(
                     "HC companion synced inserted=$inserted scale=$scaleInserted skinTemp=$skinTempInserted " +
-                        "queued=$queued scaleQ=$lastScaleQueued tempQ=$lastSkinTempQueued ok=$chunkAllOk",
+                        "activeCal=$activeCalInserted queued=$queued scaleQ=$lastScaleQueued tempQ=$lastSkinTempQueued acalQ=$lastActiveCalQueued ok=$chunkAllOk",
                 )
                 totalInserted += inserted
                 totalScaleInserted += scaleInserted
                 totalSkinTempInserted += skinTempInserted
+                totalActiveCalInserted += activeCalInserted
                 if (!chunkAllOk) allOk = false
                 if (!chunkScaleOk) scaleOk = false
                 if (!chunkSkinOk) skinTempOk = false
+                if (!chunkActiveCalOk) activeCalOk = false
             }.onFailure {
                 allOk = false
                 if (payload.scaleSamples.isNotEmpty()) scaleOk = false
                 if (payload.wristTempSessions.isNotEmpty()) skinTempOk = false
+                if (payload.activeCalories.isNotEmpty() || payload.obsoleteActiveCalIds.isNotEmpty()) activeCalOk = false
                 if (MiHomeBridgeClient.isProviderUnavailableError(it)) {
                     providerUnavailable = true
                     writeTextAtomically(blockedMarkerFile, System.currentTimeMillis().toString())
@@ -1344,10 +1637,13 @@ internal object HealthConnectHook {
             inserted = totalInserted,
             scaleInserted = totalScaleInserted,
             skinTempInserted = totalSkinTempInserted,
+            activeCalInserted = totalActiveCalInserted,
             scaleOk = scaleOk,
             skinTempOk = skinTempOk,
+            activeCalOk = activeCalOk,
             scaleQueued = lastScaleQueued,
             skinTempQueued = lastSkinTempQueued,
+            activeCalQueued = lastActiveCalQueued,
         )
     }
 

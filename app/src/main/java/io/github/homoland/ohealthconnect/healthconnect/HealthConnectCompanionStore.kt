@@ -34,7 +34,7 @@ internal object HealthConnectCompanionStore {
             return
         }
         val (bounded, encoded) = HealthConnectPayloadCodec.encodeBounded(payload)
-        val count = bounded.scaleSamples.size + bounded.wristTempSessions.size
+        val count = bounded.scaleSamples.size + bounded.wristTempSessions.size + bounded.activeCalories.size
         val editor = prefs.edit().putInt(KEY_PENDING_COUNT, count)
         if (bounded.isEmpty) {
             editor.remove(KEY_PAYLOAD)
@@ -78,10 +78,39 @@ internal object HealthConnectCompanionStore {
             .distinct()
             .takeLast(HealthConnectPayloadCodec.MAX_SUPERSEDED_TEMP_IDS)
 
+        val incomingObsSet = incoming.obsoleteActiveCalIds.toHashSet()
+        val incomingAcalIds = incoming.activeCalories.mapTo(HashSet()) { it.clientRecordId }
+
+        val acalMap = LinkedHashMap<String, ActiveCalorieEntry>()
+        existing.activeCalories.forEach { entry ->
+            if (entry.clientRecordId !in incomingObsSet) {
+                acalMap[entry.clientRecordId] = entry
+            }
+        }
+        incoming.activeCalories.forEach { newItem ->
+            val old = acalMap[newItem.clientRecordId]
+            if (old == null || newItem.version >= old.version) {
+                acalMap[newItem.clientRecordId] = newItem
+            }
+        }
+        val mergedAcals = acalMap.values
+            .sortedByDescending { it.startMs }
+            .take(HealthConnectPayloadCodec.MAX_ACTIVE_CAL_ENTRIES)
+            .sortedBy { it.startMs }
+
+        val mergedObsoleteAcals = (existing.obsoleteActiveCalIds + incoming.obsoleteActiveCalIds)
+            .asSequence()
+            .filter { it !in incomingAcalIds }
+            .distinct()
+            .toList()
+            .takeLast(HealthConnectPayloadCodec.MAX_OBSOLETE_ACAL_IDS)
+
         return CompanionSyncPayload(
             scaleSamples = mergedScales,
             wristTempSessions = mergedTemps,
             supersededSkinTempClientIds = mergedSuperseded,
+            activeCalories = mergedAcals,
+            obsoleteActiveCalIds = mergedObsoleteAcals,
         )
     }
 
@@ -90,7 +119,7 @@ internal object HealthConnectCompanionStore {
         val cached = prefs.getInt(KEY_PENDING_COUNT, -1)
         if (cached >= 0) return cached
         val pending = load(context)
-        val computed = pending.scaleSamples.size + pending.wristTempSessions.size
+        val computed = pending.scaleSamples.size + pending.wristTempSessions.size + pending.activeCalories.size
         prefs.edit().putInt(KEY_PENDING_COUNT, computed).commit()
         return computed
     }

@@ -1,6 +1,7 @@
 package io.github.homoland.ohealthconnect.healthconnect
 
 import android.content.Context
+import android.health.connect.datatypes.ActiveCaloriesBurnedRecord
 import android.os.Build
 import io.github.homoland.ohealthconnect.BridgeLog
 import java.util.concurrent.Executors
@@ -10,11 +11,14 @@ internal data class CompanionWriteSummary(
     val queuedCount: Int,
     val scaleInsertedCount: Int = 0,
     val skinTempInsertedCount: Int = 0,
+    val activeCalInsertedCount: Int = 0,
     val allSucceeded: Boolean = true,
     val scaleQueuedCount: Int = 0,
     val skinTempQueuedCount: Int = 0,
+    val activeCalQueuedCount: Int = 0,
     val scaleSucceeded: Boolean = true,
     val skinTempSucceeded: Boolean = true,
+    val activeCalSucceeded: Boolean = true,
 )
 
 internal object HealthConnectCompanionWriter {
@@ -34,6 +38,7 @@ internal object HealthConnectCompanionWriter {
                 allSucceeded = false,
                 scaleSucceeded = false,
                 skinTempSucceeded = false,
+                activeCalSucceeded = false,
             )
         }
         return synchronized(lock) {
@@ -41,10 +46,11 @@ internal object HealthConnectCompanionWriter {
             if (incoming.isEmpty) {
                 return@synchronized CompanionWriteSummary(
                     insertedCount = 0,
-                    queuedCount = existing.scaleSamples.size + existing.wristTempSessions.size,
+                    queuedCount = existing.scaleSamples.size + existing.wristTempSessions.size + existing.activeCalories.size,
                     allSucceeded = true,
                     scaleQueuedCount = existing.scaleSamples.size,
                     skinTempQueuedCount = existing.wristTempSessions.size,
+                    activeCalQueuedCount = existing.activeCalories.size,
                 )
             }
             val merged = HealthConnectCompanionStore.merge(existing, incoming)
@@ -67,7 +73,14 @@ internal object HealthConnectCompanionWriter {
             }.onFailure { err ->
                 BridgeLog.e("HC companion async flush failed", err)
             }.getOrElse {
-                CompanionWriteSummary(0, HealthConnectCompanionStore.pendingCount(appContext), allSucceeded = false)
+                CompanionWriteSummary(
+                    insertedCount = 0,
+                    queuedCount = HealthConnectCompanionStore.pendingCount(appContext),
+                    allSucceeded = false,
+                    scaleSucceeded = false,
+                    skinTempSucceeded = false,
+                    activeCalSucceeded = false,
+                )
             }
             onComplete?.invoke(summary)
         }
@@ -85,6 +98,7 @@ internal object HealthConnectCompanionWriter {
         val allowBmr = PlatformHealthConnectApi34.hasPermission(context, PlatformHealthConnectApi34.PERM_BMR)
         val allowSkinTemp = Build.VERSION.SDK_INT >= 35 &&
             PlatformHealthConnectApi34.hasPermission(context, PlatformHealthConnectApi34.PERM_SKIN_TEMP)
+        val allowActiveCal = PlatformHealthConnectApi34.hasPermission(context, PlatformHealthConnectApi34.PERM_ACTIVE_CALORIES)
 
         return flushWithPlatform(
             context = context,
@@ -99,6 +113,19 @@ internal object HealthConnectCompanionWriter {
             deleteSupersededSkinTemp = { ids ->
                 if (Build.VERSION.SDK_INT >= 35) PlatformSkinTempApi35.deleteSkinTempRecordsByClientIds(context, ids) else true
             },
+            allowActiveCal = allowActiveCal,
+            deleteObsoleteActiveCal = { ids ->
+                val clean = ids.asSequence().map { it.trim() }.filter { it.isNotEmpty() }.distinct().toList()
+                if (clean.isEmpty()) emptySet()
+                else {
+                    val res = PlatformHealthConnectApi34.deleteRecordsByClientIdsDetailed(
+                        context,
+                        ActiveCaloriesBurnedRecord::class.java,
+                        clean,
+                    )
+                    res.succeededIds + res.invalidDroppedIds
+                }
+            },
         )
     }
 
@@ -110,6 +137,7 @@ internal object HealthConnectCompanionWriter {
         fun bodyWaterMass(sample: ExtractedScaleSample): R
         fun bmr(sample: ExtractedScaleSample): R
         fun skinTemperature(session: WristTempSession): R
+        fun activeCalories(entry: ActiveCalorieEntry): R
     }
 
     private object PlatformRecordBuilder : RecordBuilder<android.health.connect.datatypes.Record> {
@@ -118,6 +146,7 @@ internal object HealthConnectCompanionWriter {
         override fun bodyWaterMass(sample: ExtractedScaleSample) = PlatformHealthConnectApi34.bodyWaterMassRecord(sample)
         override fun bmr(sample: ExtractedScaleSample) = PlatformHealthConnectApi34.basalMetabolicRateRecord(sample)
         override fun skinTemperature(session: WristTempSession) = PlatformSkinTempApi35.skinTemperatureRecord(session)
+        override fun activeCalories(entry: ActiveCalorieEntry) = PlatformHealthConnectApi34.activeCaloriesBurnedRecord(entry)
     }
 
     internal fun <R> flushWithPlatform(
@@ -133,6 +162,8 @@ internal object HealthConnectCompanionWriter {
         deleteSupersededSkinTemp: (List<String>) -> Boolean,
         sdkInt: Int = Build.VERSION.SDK_INT,
         nowMsProvider: () -> Long = { System.currentTimeMillis() },
+        allowActiveCal: Boolean = false,
+        deleteObsoleteActiveCal: (List<String>) -> Set<String> = { it.toSet() },
     ): CompanionWriteSummary {
         val scaleRecords = mutableListOf<R>()
         val scaleRecordRefs = mutableListOf<Pair<Long, ScaleMetricKind>>()
@@ -241,7 +272,62 @@ internal object HealthConnectCompanionWriter {
             }
         }
 
-        val totalInserted = scaleInserted + skinTempInserted
+        var remainingObsoleteAcals = pending.obsoleteActiveCalIds
+        var activeCalDeleteSucceeded = true
+        if (allowActiveCal && pending.obsoleteActiveCalIds.isNotEmpty()) {
+            val cleanRequested = pending.obsoleteActiveCalIds
+                .asSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .toList()
+            val deletedIds = runCatching {
+                deleteObsoleteActiveCal(cleanRequested)
+            }.onFailure { err ->
+                BridgeLog.e("HC companion activeCal delete failed: ${err.javaClass.simpleName}", err)
+            }.getOrNull()
+            if (deletedIds != null) {
+                remainingObsoleteAcals = cleanRequested.filterNot { it in deletedIds }
+                activeCalDeleteSucceeded = remainingObsoleteAcals.isEmpty()
+            } else {
+                activeCalDeleteSucceeded = false
+            }
+        }
+
+        var activeCalInserted = 0
+        var activeCalInsertSucceeded = activeCalDeleteSucceeded
+        val clearAcals = HashSet<String>()
+        if (allowActiveCal && pending.activeCalories.isNotEmpty()) {
+            val acalRecords = mutableListOf<R>()
+            val acalIds = mutableListOf<String>()
+            for (entry in pending.activeCalories) {
+                runCatching { recordBuilder.activeCalories(entry) }
+                    .onSuccess {
+                        acalRecords += it
+                        acalIds += entry.clientRecordId
+                    }
+                    .onFailure { err ->
+                        clearAcals += entry.clientRecordId
+                        BridgeLog.e("HC companion invalid activeCal entry skipped", err)
+                    }
+            }
+            if (acalRecords.isNotEmpty()) {
+                runCatching {
+                    val acalRes = insertRecords(acalRecords, 500)
+                    activeCalInserted = acalRes.insertedCount
+                    activeCalInsertSucceeded = activeCalInsertSucceeded && acalRes.allSucceeded
+                    val handledIndices = acalRes.succeededIndices + acalRes.invalidDroppedIndices
+                    for (idx in handledIndices) {
+                        acalIds.getOrNull(idx)?.let { clearAcals += it }
+                    }
+                }.onFailure { error ->
+                    activeCalInsertSucceeded = false
+                    BridgeLog.e("HC companion activeCal write failed: ${error.javaClass.simpleName}", error)
+                }
+            }
+        }
+
+        val totalInserted = scaleInserted + skinTempInserted + activeCalInserted
         if (totalInserted > 0) {
             HealthConnectCompanionStore.recordSuccess(context, totalInserted, nowMsProvider())
         }
@@ -260,18 +346,21 @@ internal object HealthConnectCompanionWriter {
             sdkInt < 35 -> emptyList()
             else -> pending.wristTempSessions.filterNot { it.startTimeMs in clearTemp }
         }
+        val remainingAcals = pending.activeCalories.filterNot { it.clientRecordId in clearAcals }
 
         val nextPending = CompanionSyncPayload(
             scaleSamples = remainingScales,
             wristTempSessions = remainingTemps,
             supersededSkinTempClientIds = remainingSuperseded,
+            activeCalories = remainingAcals,
+            obsoleteActiveCalIds = remainingObsoleteAcals,
         )
         HealthConnectCompanionStore.save(context, nextPending)
-        val queuedCount = remainingScales.size + remainingTemps.size
-        if (scaleRecords.isNotEmpty() || skinSynced) {
+        val queuedCount = remainingScales.size + remainingTemps.size + remainingAcals.size
+        if (scaleRecords.isNotEmpty() || skinSynced || (allowActiveCal && pending.activeCalories.isNotEmpty())) {
             BridgeLog.i(
                 "HC companion inserted records count=$totalInserted scale=$scaleInserted " +
-                    "skinTemp=$skinTempInserted queued=$queuedCount",
+                    "skinTemp=$skinTempInserted activeCal=$activeCalInserted queued=$queuedCount",
             )
         }
         return CompanionWriteSummary(
@@ -279,11 +368,14 @@ internal object HealthConnectCompanionWriter {
             queuedCount = queuedCount,
             scaleInsertedCount = scaleInserted,
             skinTempInsertedCount = skinTempInserted,
-            allSucceeded = scaleInsertSucceeded && skinTempInsertSucceeded,
+            activeCalInsertedCount = activeCalInserted,
+            allSucceeded = scaleInsertSucceeded && skinTempInsertSucceeded && activeCalInsertSucceeded,
             scaleQueuedCount = remainingScales.size,
             skinTempQueuedCount = remainingTemps.size,
+            activeCalQueuedCount = remainingAcals.size,
             scaleSucceeded = scaleInsertSucceeded,
             skinTempSucceeded = skinTempInsertSucceeded,
+            activeCalSucceeded = activeCalInsertSucceeded,
         )
     }
 }

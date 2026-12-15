@@ -354,6 +354,8 @@ internal object OppoHealthDbReader {
                 val display = (OppoReflect.read(item, "getDisplay") as? Number)?.toInt() ?: 1
                 val meta = OppoReflect.readString(item, "getMetaData")
                 val abnormal = display == 2 || DailyActivityDeduplicator.parseAbnormalTrack(meta) != 0
+                val (workoutSteps, workoutCaloriesCal) = DailyActivityDeduplicator.parseWorkoutStats(meta)
+                val timezone = OppoReflect.readString(item, "getTimezone")
                 val key = s to e
                 val existing = seen[key]
                 // If an active non-abnormal track shares the exact [s, e], keep the active status.
@@ -362,6 +364,9 @@ internal object OppoHealthDbReader {
                         startMs = s,
                         endMs = e,
                         isAbnormalOrDeleted = abnormal,
+                        workoutSteps = workoutSteps,
+                        workoutCaloriesCal = workoutCaloriesCal,
+                        timezone = timezone,
                     )
                 }
             }
@@ -507,6 +512,31 @@ internal object OppoHealthDbReader {
                     zoneOffsetSeconds = resolveZoneOffsetSeconds(bucket.timezone, bucket.endMs),
                     caloriesSmallCal = bucket.caloriesCal.toDouble(),
                     clientRecordId = bucket.startMs.toString(),
+                    version = versionStampMs,
+                )
+            }
+        }
+        for (override in plan.workoutOverrides) {
+            if (override.endMs < minStartMs || override.endMs <= override.startMs) continue
+            val zoneOffsetSec = resolveZoneOffsetSeconds(override.timezone, override.endMs)
+            val cid = override.startMs.toString()
+            if (allowSteps && override.steps != null) {
+                records += PlatformHealthConnectApi34.stepsRecord(
+                    startMs = override.startMs,
+                    endMs = override.endMs,
+                    zoneOffsetSeconds = zoneOffsetSec,
+                    steps = override.steps.toLong(),
+                    clientRecordId = cid,
+                    version = versionStampMs,
+                )
+            }
+            if (allowCalories && override.caloriesCal != null) {
+                records += PlatformHealthConnectApi34.totalCaloriesBurnedRecord(
+                    startMs = override.startMs,
+                    endMs = override.endMs,
+                    zoneOffsetSeconds = zoneOffsetSec,
+                    caloriesSmallCal = override.caloriesCal.toDouble(),
+                    clientRecordId = cid,
                     version = versionStampMs,
                 )
             }
@@ -814,7 +844,7 @@ internal object OppoHealthDbReader {
     private fun zoneOffsetSeconds(timestampMs: Long, zoneId: ZoneId = ZoneId.systemDefault()): Int =
         zoneId.rules.getOffset(Instant.ofEpochMilli(timestampMs)).totalSeconds
 
-    private fun resolveZoneOffsetSeconds(timezone: String?, timestampMs: Long): Int {
+    internal fun resolveZoneOffsetSeconds(timezone: String?, timestampMs: Long): Int {
         val clean = timezone?.trim().orEmpty()
         if (clean.isEmpty()) return zoneOffsetSeconds(timestampMs)
         return runCatching {
