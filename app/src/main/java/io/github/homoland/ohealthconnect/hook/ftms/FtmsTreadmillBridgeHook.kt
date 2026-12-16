@@ -131,14 +131,14 @@ object FtmsTreadmillBridgeHook {
             }
             res
         }
-        XposedApi.hookAfter(connectionActivityClass, "b6") { chain, res ->
+        XposedApi.hookAfter(connectionActivityClass, "j6") { chain, res ->
             chain.args.firstOrNull()?.let { activity ->
                 activeConnectionActivityRef = WeakReference(activity)
                 updateConnectionModeSelector(activity)
             }
             res
         }
-        XposedApi.hookBefore(connectionActivityClass, "e6") { chain ->
+        XposedApi.hookBefore(connectionActivityClass, "m6") { chain ->
             val activity = chain.thisObject ?: return@hookBefore
             val vm = OppoReflect.readField(activity, "m")
             val manager = vm?.let { OppoReflect.readField(it, "j") }
@@ -418,7 +418,7 @@ object FtmsTreadmillBridgeHook {
                             reqHandler.sendEmptyMessage(2)
                         }
                     }
-                    BridgeLog.i("ftms deferred kl.b op=$opType while handshake active")
+                    BridgeLog.i("ftms deferred cj.b op=$opType while handshake active")
                     return@hookAll null
                 }
             }
@@ -448,13 +448,13 @@ object FtmsTreadmillBridgeHook {
             stopBleHrs()
         }
 
-        XposedApi.hookAfter(runningActivityClass, "e6") { chain, res ->
+        XposedApi.hookAfter(runningActivityClass, "l6") { chain, res ->
             val activity = chain.thisObject as? Activity ?: return@hookAfter res
             configureRunningModeBanner(activity)
             res
         }
 
-        XposedApi.hookAfter(runningActivityClass, "j6") { chain, res ->
+        XposedApi.hookAfter(runningActivityClass, "r6") { chain, res ->
             val activity = chain.thisObject as? Activity ?: return@hookAfter res
             val agg = FtmsSessionRuntime.currentAggregator() ?: return@hookAfter res
             applyRunningBanner(activity, agg)
@@ -616,7 +616,7 @@ object FtmsTreadmillBridgeHook {
             val bleClient = OppoReflect.readField(manager, "a")
             if (bleClient != null) {
                 val callbackHolder = OppoReflect.call(bleClient, "e")
-                val listeners = callbackHolder?.let { OppoReflect.readField(it, "k") as? MutableCollection<*> }
+                val listeners = callbackHolder?.let { OppoReflect.readField(it, "j") as? MutableCollection<*> }
                 listeners?.remove(manager)
                 OppoReflect.call(bleClient, "b")
             }
@@ -670,7 +670,7 @@ object FtmsTreadmillBridgeHook {
             subscribeDirectNotifyChar(bleClient, gatt, FtmsUuids.FTMS_SERVICE, FtmsUuids.FTMS_EXT_NOTIFY_CHAR) { bytes ->
                 runCatching {
                     val dataCls = cl.loadClass(OppoHostContract.TREADMILL_EXT_DATA)
-                    val extData = dataCls.getConstructor(ByteArray::class.java).newInstance(bytes)
+                    val extData = createTreadmillExtData(dataCls, bytes)
                     if (OppoReflect.call(extData, "b", 18, 2) != null) {
                         OppoReflect.set(manager, "j", extData)
                     }
@@ -1193,6 +1193,22 @@ object FtmsTreadmillBridgeHook {
         activeModePickerDialog = WeakReference(dialog)
         activeModePickerActivityRef = WeakReference(activity)
         dialog.show()
+    }
+
+    /**
+     * Instantiates `wr.d` (`TREADMILL_EXT_DATA`), whose 1-arg `(byte[])` constructor R8 may inline/strip
+     * into its superclass `ej.e(byte[])` (`a:[B`).
+     */
+    internal fun createTreadmillExtData(dataCls: Class<*>, bytes: ByteArray): Any {
+        val directCtor = runCatching {
+            dataCls.getDeclaredConstructor(ByteArray::class.java).apply { isAccessible = true }
+        }.getOrNull()
+        if (directCtor != null) {
+            return directCtor.newInstance(bytes)
+        }
+        return OppoReflect.allocateInstance(dataCls).also { instance ->
+            OppoReflect.set(instance, "a", bytes)
+        }
     }
 
     private fun dp(context: Context, value: Int): Int =

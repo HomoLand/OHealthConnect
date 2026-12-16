@@ -16,7 +16,7 @@ object ProductCatalogHook {
         XposedApi.hookBefore(lambdaClass, "invoke") { chain ->
             val receiver = chain.thisObject ?: return@hookBefore
             val mode = (OppoReflect.readField(receiver, "i") as? Number)?.toInt() ?: return@hookBefore
-            if (mode != 1) return@hookBefore
+            if (mode != 16) return@hookBefore
             val category = OppoReflect.readField(receiver, "j") ?: return@hookBefore
             val fragment = OppoReflect.readField(receiver, "k") ?: return@hookBefore
             if (!categoryClass.isInstance(category) || !fragmentClass.isInstance(fragment)) return@hookBefore
@@ -28,7 +28,7 @@ object ProductCatalogHook {
             }
         }
         HookInstallState.catalog = true
-        BridgeLog.i("product catalog hook installed (6.11.11)")
+        BridgeLog.i("product catalog hook installed (6.13.2)")
     }
 
     private fun inject(category: Any, cl: ClassLoader) {

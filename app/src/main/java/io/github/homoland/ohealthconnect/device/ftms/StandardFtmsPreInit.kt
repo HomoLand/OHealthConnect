@@ -27,7 +27,7 @@ interface StandardFtmsPreInitTransport {
  * Guarded pre-subscription state machine for standard FTMS 1.0 devices:
  * 1) Negotiate ATT MTU 247 (so long 0x2ACD/0x2ACE/0x2AD2 frames are not truncated at 20 bytes),
  * 2) Read mandatory Fitness Machine Feature (`0x2ACC`) if readable,
- * then hand back to OPPO Health's `manager.h()` CCCD subscription queue so `kl.b` is never disturbed.
+ * then hand back to OPPO Health's `manager.h()` CCCD subscription queue so `cj.b` is never disturbed.
  */
 class StandardFtmsPreInitMachine(
     private val transport: StandardFtmsPreInitTransport,

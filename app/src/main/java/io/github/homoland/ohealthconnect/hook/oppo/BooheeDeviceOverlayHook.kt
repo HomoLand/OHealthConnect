@@ -81,7 +81,7 @@ object BooheeDeviceOverlayHook {
             }.getOrDefault(original)
             chain.proceed(arrayOf(chain.getArg(0), updated, chain.getArg(2)))
         }
-        BridgeLog.i("device overlay hooks installed (6.11.11)")
+        BridgeLog.i("device overlay hooks installed (6.13.2)")
     }
 
     internal fun overlayUserDevices(

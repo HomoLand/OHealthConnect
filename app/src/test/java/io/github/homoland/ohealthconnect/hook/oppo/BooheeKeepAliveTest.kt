@@ -3,9 +3,8 @@ package io.github.homoland.ohealthconnect.hook.oppo
 import android.content.Context
 import android.content.ContextWrapper
 import com.boohee.scale_sdk.BHScaleManager
-import com.heytap.device.ui.weight.scale.boohee.a0
-import com.heytap.device.ui.weight.scale.boohee.h0
-import com.heytap.health.wallet.utils.j
+import com.heytap.device.ui.weight.scale.boohee.g0
+import com.heytap.device.ui.weight.scale.boohee.z
 import io.github.homoland.ohealthconnect.BridgeConstants
 import io.github.homoland.ohealthconnect.device.*
 import io.github.homoland.ohealthconnect.device.xiaomi.XiaomiModels
@@ -62,14 +61,14 @@ class BooheeKeepAliveTest {
 
     @Before fun reset() {
         OppoAfuRuntime.stopAll()
-        j.o().ssoid = "keep-alive-account"
-        a0.skip = true
-        h0.received = null
+        u0.b.p().ssoid = "keep-alive-account"
+        z.skip = true
+        g0.received = null
     }
 
     @After fun cleanup() {
         OppoAfuRuntime.stopAll()
-        j.o().ssoid = "fixture-account-A"
+        u0.b.p().ssoid = "fixture-account-A"
     }
 
     private fun start(driver: DeviceDriver, account: String = OppoAccount.key(loader)) =
@@ -82,7 +81,7 @@ class BooheeKeepAliveTest {
             assertEquals(1, driver.starts)
             assertEquals(model, OppoAfuRuntime.background!!.model)
             driver.state(true); driver.history(record); driver.state(false)
-            val received = h0.received!!
+            val received = g0.received!!
             assertTrue(received.isHistory)
             assertEquals(model, received.deviceModel.deviceModel)
             assertEquals(listOf(true, false), states)
@@ -147,18 +146,18 @@ class BooheeKeepAliveTest {
         OppoAfuRuntime.stopBackground()
         driver.state(true); driver.history(record); driver.failure(IllegalStateException("late"))
         assertFalse(ticket.active); assertTrue(states.isEmpty())
-        assertNull(h0.received)
+        assertNull(g0.received)
         start(driver)
         val switched = OppoAfuRuntime.background!!
-        j.o().ssoid = "other-account"
+        u0.b.p().ssoid = "other-account"
         driver.history(record); driver.state(true)
         assertFalse(switched.active); assertTrue(states.isEmpty())
-        assertNull(h0.received)
+        assertNull(g0.received)
     }
 
     @Test fun queuedRequestFromOldAccountCannotReplaceCurrentTicket() {
         val oldAccount = OppoAccount.key(loader)
-        j.o().ssoid = "other-account"
+        u0.b.p().ssoid = "other-account"
         val current = OppoAfuRuntime.Ticket(OppoAccount.key(loader))
         OppoAfuRuntime.background = current
         val driver = HistoryDriver(XiaomiModels.V2)

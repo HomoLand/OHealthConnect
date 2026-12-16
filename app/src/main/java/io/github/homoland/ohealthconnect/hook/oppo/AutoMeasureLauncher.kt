@@ -44,6 +44,12 @@ internal object AutoMeasureLauncher {
     fun install(cl: ClassLoader) {
         hostClassLoader = cl
         if (!installed.compareAndSet(false, true)) return
+        XposedApi.hookBefore(Activity::class.java, "onCreate") { chain ->
+            val activity = chain.thisObject as? Activity ?: return@hookBefore
+            if (activity.packageName != BridgeConstants.TARGET_PACKAGE) return@hookBefore
+            runCatching { onHostActivityCreated(activity) }
+                .onFailure { BridgeLog.e("AutoMeasureLauncher onCreate failed", it) }
+        }
         XposedApi.hookAfter(Activity::class.java, "onResume") { chain, _ ->
             val activity = chain.thisObject as? Activity ?: return@hookAfter Unit
             if (activity.packageName != BridgeConstants.TARGET_PACKAGE) return@hookAfter Unit
@@ -57,6 +63,13 @@ internal object AutoMeasureLauncher {
             runCatching { onHostActivityPaused(activity) }
                 .onFailure { BridgeLog.e("AutoMeasureLauncher onPause failed", it) }
         }
+        XposedApi.hookAfter(Activity::class.java, "onDestroy") { chain, _ ->
+            val activity = chain.thisObject as? Activity ?: return@hookAfter Unit
+            if (activity.packageName != BridgeConstants.TARGET_PACKAGE) return@hookAfter Unit
+            runCatching { onHostActivityDestroyed(activity) }
+                .onFailure { BridgeLog.e("AutoMeasureLauncher onDestroy failed", it) }
+            Unit
+        }
         XposedApi.hookAfter(Activity::class.java, "onNewIntent") { chain, _ ->
             val activity = chain.thisObject as? Activity ?: return@hookAfter Unit
             if (activity.packageName != BridgeConstants.TARGET_PACKAGE) return@hookAfter Unit
@@ -66,7 +79,7 @@ internal object AutoMeasureLauncher {
                 if (hasBridgedScaleExtras(hostClassLoader ?: activity.classLoader, newIntent) &&
                     !activity.isFinishing && !activity.isDestroyed
                 ) {
-                    OppoReflect.readField(activity, "k")?.let(::resetMeasureViewModelForRecreate)
+                    OppoReflect.readField(activity, "l")?.let(::resetMeasureViewModelForRecreate)
                     activity.intent = newIntent
                     activity.recreate()
                 }
@@ -82,18 +95,38 @@ internal object AutoMeasureLauncher {
         return act.isFinishing || act.isDestroyed
     }
 
+    fun shouldAbortBindFlow(capturedBindActivity: Activity?): Boolean {
+        if (capturedBindActivity != null && (capturedBindActivity.isFinishing || capturedBindActivity.isDestroyed)) {
+            return true
+        }
+        return isBindActivityDead()
+    }
+
     fun isAppInForeground(): Boolean =
         resumedActivity?.get()?.let { !it.isFinishing && !it.isDestroyed } == true
 
     fun isScaleFlowScreenVisible(): Boolean =
         measureVisible || bindVisible || pairGuideVisible
 
-    private fun onHostActivityResumed(activity: Activity, fallbackCl: ClassLoader) {
+    internal fun onHostActivityCreated(
+        activity: Activity,
+        activityClassName: String = activity.javaClass.name,
+    ) {
+        if (activityClassName == BIND_ACTIVITY && !activity.isFinishing && !activity.isDestroyed) {
+            bindActivityRef = WeakReference(activity)
+        }
+    }
+
+    internal fun onHostActivityResumed(
+        activity: Activity,
+        fallbackCl: ClassLoader,
+        activityClassName: String = activity.javaClass.name,
+    ) {
         resumedActivity = WeakReference(activity)
         pendingBgStopTask?.let(main::removeCallbacks)
         pendingBgStopTask = null
 
-        when (activity.javaClass.name) {
+        when (activityClassName) {
             WEIGHT_ACTIVITY -> measureVisible = true
             BIND_ACTIVITY -> {
                 bindVisible = true
@@ -116,14 +149,20 @@ internal object AutoMeasureLauncher {
         }
     }
 
-    private fun onHostActivityPaused(activity: Activity) {
-        when (activity.javaClass.name) {
+    internal fun onHostActivityPaused(
+        activity: Activity,
+        activityClassName: String = activity.javaClass.name,
+    ) {
+        when (activityClassName) {
             WEIGHT_ACTIVITY -> {
                 measureVisible = false
                 lastMeasureClosedAtMs = SystemClock.elapsedRealtime()
             }
             BIND_ACTIVITY -> {
                 bindVisible = false
+                if (activity.isFinishing && bindActivityRef?.get() === activity) {
+                    bindActivityRef = null
+                }
             }
             PAIR_GUIDE_ACTIVITY -> {
                 pairGuideVisible = false
@@ -144,6 +183,27 @@ internal object AutoMeasureLauncher {
             pendingBgStopTask = stopTask
             main.postDelayed(stopTask, KEEP_ALIVE_BG_STOP_DELAY_MS)
         }
+    }
+
+    internal fun onHostActivityDestroyed(
+        activity: Activity,
+        activityClassName: String = activity.javaClass.name,
+    ) {
+        if (activityClassName == BIND_ACTIVITY && bindActivityRef?.get() === activity) {
+            bindVisible = false
+            bindActivityRef = null
+        }
+        if (resumedActivity?.get() === activity) {
+            resumedActivity = null
+        }
+    }
+
+    internal fun resetBindStateForTesting() {
+        resumedActivity = null
+        bindActivityRef = null
+        measureVisible = false
+        bindVisible = false
+        pairGuideVisible = false
     }
 
     fun triggerIfForeground(context: Context, mac: String, model: String): Boolean {

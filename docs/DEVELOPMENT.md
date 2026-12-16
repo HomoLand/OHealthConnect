@@ -1,15 +1,15 @@
 # 技术与开发说明
 
-基于 Kotlin 与 **libxposed API 102** 实现的 OPPO 健康设备桥接与 Health Connect 数据扩展模块（`OHealth Connect`，包名 `io.github.homoland.ohealthconnect`），当前适配基线为 **OPPO 健康**（`com.heytap.health` `6.11.11_ef2b993_261127`）。
+基于 Kotlin 与 **libxposed API 102** 实现的 OPPO 健康设备桥接与 Health Connect 数据扩展模块（`OHealth Connect`，包名 `io.github.homoland.ohealthconnect`），当前适配基线为 **OPPO 健康**（`com.heytap.health` `6.13.2_002f743_261208`）。
 
 ## 模块结构
 
 ```text
-OPPO Health (6.11.11)
+OPPO Health (6.13.2)
   |
   +---> hook/oppo (体脂秤与 Health Connect)
   |       |-- ProductCatalogHook       注入 AFU B1 与 7 款小米秤目录项及图标
-  |       |-- ScaleRoutingHook         接管机型识别、来源列表与 yt.a 路由
+  |       |-- ScaleRoutingHook         接管机型识别、来源列表与 nq.a 路由
   |       |-- ScaleDisplayHook         对齐设备名称、来源标签与高清产品图加载缓存
   |       |-- ScaleFaqHook             调整体脂秤常见问题并注入已绑定设备使用提示
   |       |-- HealthConnectHook        增强 OPPO 健康 HC 写入，并触发伴侣通道同步
@@ -59,14 +59,16 @@ OPPO Health (6.11.11)
 ## Health Connect 双通道增强
 
 - **宿主内通道**（[HealthConnectHook.kt](../app/src/main/java/io/github/homoland/ohealthconnect/hook/oppo/HealthConnectHook.kt)、[OHealthConnectEntryHook.kt](../app/src/main/java/io/github/homoland/ohealthconnect/hook/oppo/OHealthConnectEntryHook.kt)）：
-  - **HRV**（`1073` `PhysicalMentalStatus`）：读取手表写入的 `1073` 表，补齐原生 `HCHrvStore` 查询旧表 `1032` 造成的缺失，并在本地入库时即时触发同步（配合 `:SportDaemonService` 与主进程间的文件锁和 48 小时回溯窗口）。
-  - **逐次称重**（`1021` `WeightBodyFat`）：Hook `BooheeWeightMapper.d`、`WeightScaleServiceImpl.r0` 与 `BodyFatStore.b`，每次称重或认领即时写入 `WeightRecord`、`BodyFatRecord` 与秤端 `HeartRateRecord`（附 15s 成功指纹去重，批量导入大于 3 条时收敛为单次增量同步）。
-  - **全分辨率心率**（`1008` `HeartRate`）：对单分钟超过 4 个采样点的区间沿用原生 `hr-<hash>-<bucketStart>` 标识并递增 `clientRecordVersion`，完整替换官方降采样桶（24 小时回溯窗口）。
-  - **睡眠呼吸监测秒级血氧**（`1014` `BloodOxygenSaturation`）：补写 `readHealthDataType = 4` 的血氧样本（48 小时回溯窗口）。
-  - **日常活动距离**（`1001` `SportDataDetail`）：补写 `workout == 0` 的非锻炼日常距离记录（24 小时回溯窗口）。
+  - 配合 `:SportDaemonService` 与主进程间的文件锁及分类型增量重叠窗口（延迟类指标 48 小时、高频类指标 24 小时；首次全量默认回溯 30 天）驱动协调同步，并拦截 `SyncWorkoutDataToHC.syncWorkoutToHc`（过滤 `display == 2` 或异常轨迹运动，并修正攀爬模式 `ExerciseTypes.WALKING` 映射）后触发运动后复同步。
+  - **HRV**（`1073` `PhysicalMentalStatus`）：读取手表写入的 `1073` 表，补齐原生 `HCHrvStore` 查询旧表 `1032` 造成的缺失，并在本地入库时即时触发同步（48 小时增量重叠窗口）。
+  - **逐次称重**（`1021` `WeightBodyFat`）：Hook `BooheeWeightMapper.d`、`WeightScaleServiceImpl.q0` 与 `BodyFatStore.b`，每次称重或认领即时写入 `WeightRecord`、`BodyFatRecord` 与秤端 `HeartRateRecord`（附 15s 成功指纹去重，批量导入大于 3 条时收敛为单次增量同步；全量同步使用 48 小时增量重叠窗口）。
+  - **睡眠呼吸监测秒级血氧**（`1014` `BloodOxygenSaturation`）：补写 `readHealthDataType = 4` 的血氧样本（48 小时增量重叠窗口）。
+  - **全分辨率心率**（`1008` `HeartRate`）：对单分钟超过 4 个采样点的区间沿用原生 `hr-<hash>-<bucketStart>` 标识并递增 `clientRecordVersion`，完整替换官方降采样桶（24 小时增量重叠窗口）。
+  - **睡眠**（拦截 `HCSleepDataStore.insert`）：短路原生实现（规避 30 分钟截断与水位线跳变），按 48 小时增量重叠窗口写入睡眠阶段记录。
+  - **日常活动步数、总热量与距离**（拦截 `HCDailyActivityStore.insert` + `1001` `SportDataDetail`）：短路原生实现，经 `DailyActivityDeduplicator` 排除运动区间与异常/已删除运动后写入日常步数、`TotalCaloriesBurnedRecord` 与非锻炼日常距离（24 小时增量重叠窗口），并清理过时日常活动及已消失/异常运动记录。
 - **伴侣通道**（`MiHomeProvider` + `HealthConnectCompanionWriter`）：
-  - 由 `OHealth Connect` 声明 OPPO 健康 Manifest 缺失的 5 项权限，经本地 IPC `"hc_sync_records"` 写入 `LeanBodyMassRecord`、`BoneMassRecord`、`BodyWaterMassRecord`、`BasalMetabolicRateRecord` 与 Android 15+ `SkinTemperatureRecord`（`1063` `WristTemperature` 按 2 小时最大间隔与相同基线聚合为夜间睡眠段落）。
-  - 支持在 OPPO 健康「我的」页面 `Health Connect` 上方直接进入，伴侣页支持「显示桌面图标」、「从最近任务隐藏」、后台关联启动拦截检测与即时状态刷新、「同步历史数据」30 天全量回溯及直接拉起 `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`。
+  - 由 `OHealth Connect` 声明 OPPO 健康 Manifest 缺失的 6 项权限，经本地 IPC `"hc_sync_records"` 写入 `LeanBodyMassRecord`、`BoneMassRecord`、`BodyWaterMassRecord`、`BasalMetabolicRateRecord`、`ActiveCaloriesBurnedRecord`（24 小时增量重叠窗口同步日常与运动主动消耗热量，并清理过时记录）与 Android 15+ `SkinTemperatureRecord`（`1063` `WristTemperature` 按 2 小时最大间隔与相同基线聚合为夜间睡眠段落，48 小时增量重叠窗口）。
+  - 支持在 OPPO 健康「我的」页面 `Health Connect` 上方直接进入，伴侣页支持「显示桌面图标」、「从最近任务隐藏」、后台关联启动拦截检测与即时状态刷新、「同步历史数据」预设 `30/90/180/365` 天及自定义 `1..3650` 天回溯，以及直接拉起 `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`。
 
 ## Xposed API 102 配置
 
@@ -79,7 +81,7 @@ OPPO Health (6.11.11)
 1. 宿主 DEX 符号契约校验：
 
 ```bash
-python -B scripts/verify_host_contract.py /path/to/ohealth_6.11.11.apk
+python -B scripts/verify_host_contract.py /path/to/ohealth_6.13.2.apk
 ```
 
 2. 单元测试与 APK 构建：

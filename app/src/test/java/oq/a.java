@@ -1,8 +1,10 @@
-package zt;
+package oq;
+
 public class a {
     public String deviceName, deviceUniqueId, id, mac, model, manufacturer;
     public boolean m, connectScale;
     public int deviceType;
+
     public void k(String v) { deviceName = v; }
     public void l(int v) { deviceType = v; }
     public void m(String v) { deviceUniqueId = v; }

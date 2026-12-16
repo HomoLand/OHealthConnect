@@ -9,7 +9,7 @@ object BooheeSearchHook {
 
     fun install(cl: ClassLoader) {
         val clazz = XposedApi.findClass(cl, OppoHostContract.BOOHEE_SCALE_BINDER)
-        XposedApi.hookAll(clazz, "c") { chain ->
+        XposedApi.hookAll(clazz, "d") { chain ->
             val args = chain.args
             if (args.size != 3) return@hookAll chain.proceed()
             val binder = chain.thisObject ?: return@hookAll chain.proceed()
@@ -20,10 +20,7 @@ object BooheeSearchHook {
             val onError = args[2]
             val bindRef = AutoMeasureLauncher.activeBindActivity()
             OppoReflect.postMain {
-                val bindAct = bindRef?.get()
-                if ((bindAct != null && (bindAct.isFinishing || bindAct.isDestroyed)) ||
-                    AutoMeasureLauncher.isBindActivityDead()
-                ) {
+                if (AutoMeasureLauncher.shouldAbortBindFlow(bindRef?.get())) {
                     return@postMain
                 }
                 var ticket: OppoAfuRuntime.Ticket? = null

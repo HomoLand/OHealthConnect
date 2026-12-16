@@ -15,13 +15,13 @@ internal object OppoAfuLifecycleHook {
     }
     fun install(cl: ClassLoader) {
         val binder = XposedApi.findClass(cl, OppoHostContract.BOOHEE_SCALE_BINDER)
-        for (name in listOf("stopSearch", "b", "release")) {
+        for (name in listOf("stopSearch", "c", "release")) {
             XposedApi.hookBefore(binder, name) { chain ->
                 val target = chain.thisObject ?: return@hookBefore
                 OppoReflect.postMain { OppoAfuRuntime.scans.remove(target)?.cancel() }
             }
         }
-        XposedApi.hookBefore(binder, "a") {
+        XposedApi.hookBefore(binder, "b") {
             val current = OppoAfuRuntime.bind ?: return@hookBefore
             OppoReflect.postMain { if (OppoAfuRuntime.bind === current) OppoAfuRuntime.stopBind() }
         }
@@ -48,7 +48,7 @@ internal object OppoAfuLifecycleHook {
 
         val gateway = XposedApi.findClass(cl, OppoHostContract.ACCOUNT_GATEWAY)
         val observed = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
-        XposedApi.hookAfter(gateway, "o") { _, account ->
+        XposedApi.hookAfter(gateway, "p") { _, account ->
             if (account == null) return@hookAfter null
             synchronized(observed) {
                 if (observed.add(account)) {
@@ -65,7 +65,7 @@ internal object OppoAfuLifecycleHook {
                             else -> null
                         }
                     }
-                    OppoReflect.call(account, "c", listener)
+                    OppoReflect.call(account, "e", listener)
                 }
             }
             account

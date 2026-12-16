@@ -9,10 +9,10 @@ import com.boohee.scale_sdk.device.BHDeviceModel
 import com.boohee.scale_sdk.device.BHScaleType
 import com.boohee.scale_sdk.user.BHUserGender
 import com.heytap.device.ui.weight.scale.BindableScaleDevice
-import com.heytap.device.ui.weight.scale.boohee.a0
-import com.heytap.device.ui.weight.scale.boohee.h0
+import com.heytap.device.ui.weight.scale.boohee.g0
+import com.heytap.device.ui.weight.scale.boohee.z
 import com.heytap.health.devicemanager.processor.bean.UserDeviceInfo
-import com.heytap.health.wallet.utils.j
+import io.github.homoland.ohealthconnect.BridgeConstants
 import io.github.homoland.ohealthconnect.device.DeviceRegistry
 import io.github.homoland.ohealthconnect.device.EightElectrodeImpedance
 import io.github.homoland.ohealthconnect.device.EightElectrodeMetrics
@@ -29,7 +29,7 @@ import org.junit.Before
 import org.junit.Test
 import java.lang.reflect.Proxy
 
-/** Fixtures reflect the inspected 6.11.11 signatures; this does not execute the proprietary algorithm. */
+/** Fixtures reflect the inspected 6.13.2 signatures; this does not execute the proprietary algorithm. */
 class OppoBridgeContractTest {
     class Manager {
         var manager: BHScaleManager? = null
@@ -59,13 +59,17 @@ class OppoBridgeContractTest {
     private val record = MeasurementRecord(1000, 61.05, 551)
 
     @Before fun reset() {
-        j.o().ssoid = "fixture-account-A"
-        a0.skip = true
-        h0.received = null
+        u0.b.p().ssoid = "fixture-account-A"
+        z.skip = true
+        g0.received = null
     }
 
     @After fun cleanup() {
-        j.o().ssoid = "fixture-account-A"
+        u0.b.p().ssoid = "fixture-account-A"
+    }
+
+    @Test fun targetVersionMatches6132() {
+        assertEquals("6.13.2_002f743_261208", BridgeConstants.TARGET_VERSION)
     }
 
     @Test fun firstUseInitializesWithContextAndRefreshesNullUserTag() {
@@ -106,7 +110,7 @@ class OppoBridgeContractTest {
     }
 
     @Test fun overlayDoesNotNeedExistingDeviceTemplate() {
-        val item = factory.createWeightDevice(mac, true) as zt.a
+        val item = factory.createWeightDevice(mac, true) as oq.a
         assertEquals(mac, item.id); assertEquals(mac, item.mac); assertEquals(100, item.deviceType)
         assertTrue(item.connectScale); assertTrue(item.m)
     }
@@ -124,16 +128,16 @@ class OppoBridgeContractTest {
 
     @Test fun historyUsesNativeUnclaimedImporterAndHistoryFlag() {
         val manager = Manager(); body.prepare(manager, null); body.importHistory(manager, mac, record)
-        val model = h0.received!!
+        val model = g0.received!!
         assertTrue(model.isHistory); assertEquals(551f, model.bodyResistance, 0f)
         assertEquals(0, manager.manager!!.transportWrites)
     }
 
     @Test fun staleTicketIsInvalidAfterAccountSwitch() {
-        j.o().ssoid = "fixture-account-A"
+        u0.b.p().ssoid = "fixture-account-A"
         val ticket = OppoAfuRuntime.Ticket(OppoAccount.key(loader))
         assertTrue(ticket.valid(loader))
-        j.o().ssoid = "fixture-account-B"
+        u0.b.p().ssoid = "fixture-account-B"
         assertFalse(ticket.valid(loader)); assertFalse(ticket.active)
     }
 
@@ -224,7 +228,7 @@ class OppoBridgeContractTest {
         val bh = factory.createBhDevice(mac, XiaomiModels.MS3001) as BHDeviceModel
         assertEquals(BHScaleType.BHScaleType_eight_bodyFat, bh.deviceType)
         assertFalse(bh.isConnectScale)
-        val item = factory.createWeightDevice(mac, false, XiaomiModels.MS3001) as zt.a
+        val item = factory.createWeightDevice(mac, false, XiaomiModels.MS3001) as oq.a
         assertEquals(XiaomiModels.MS3001, item.model)
         assertEquals("小米", item.manufacturer)
         assertFalse(item.m)

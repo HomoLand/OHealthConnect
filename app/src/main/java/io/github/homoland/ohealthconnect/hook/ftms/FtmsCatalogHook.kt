@@ -67,7 +67,7 @@ object FtmsCatalogHook {
         val prefGroupClass = cl.loadClass(OppoHostContract.PREFERENCE_GROUP)
         val clickListenerIface = cl.loadClass(OppoHostContract.PREFERENCE_CLICK_LISTENER)
 
-        XposedApi.hookAll(fragmentClass, "f0") { chain ->
+        XposedApi.hookAll(fragmentClass, "b0") { chain ->
             val fragment = chain.thisObject
             val prefScreen = chain.args.firstOrNull()
             if (fragment != null) {
@@ -106,8 +106,8 @@ object FtmsCatalogHook {
         ) {
             return
         }
-        val vm = OppoReflect.call(fragment, "Y") ?: return
-        val rsp = OppoReflect.call(vm, "B") ?: return
+        val vm = OppoReflect.call(fragment, "U") ?: return
+        val rsp = OppoReflect.call(vm, "z") ?: return
         val modelsList = OppoReflect.readField(rsp, "modelsList") as? List<*> ?: return
 
         val alreadyExists = modelsList.filterNotNull().any { cat ->

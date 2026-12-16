@@ -27,4 +27,17 @@ class OHealthConnectEntryHookTest {
         assertEquals(-1, OHealthConnectEntryHook.findInsertionIndex(emptyList()))
         assertEquals(-1, OHealthConnectEntryHook.findInsertionIndex(listOf(null, null)))
     }
+
+    @Test
+    fun injectIntoEntriesListMutatesMutableListAndCopiesUnmodifiableList() {
+        val mutable = arrayListOf<Any?>("a", "b", "c")
+        val afterMutable = OHealthConnectEntryHook.injectIntoEntriesList(mutable, 1, "X")
+        assert(afterMutable === mutable)
+        assertEquals(listOf("a", "X", "b", "c"), afterMutable)
+
+        val unmodifiable = java.util.Collections.unmodifiableList(listOf<Any?>("a", "b", "c"))
+        val afterCopy = OHealthConnectEntryHook.injectIntoEntriesList(unmodifiable, 1, "X")
+        assert(afterCopy !== unmodifiable)
+        assertEquals(listOf("a", "X", "b", "c"), afterCopy)
+    }
 }

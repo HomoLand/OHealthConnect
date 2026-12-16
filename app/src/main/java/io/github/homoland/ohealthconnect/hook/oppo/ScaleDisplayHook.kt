@@ -128,7 +128,7 @@ internal object ScaleDisplayHook {
             if (activity != null) patchScaleBindActivity(cl, activity)
             result
         }
-        XposedApi.hookAfter(bindActivityClass, "s6") { chain, result ->
+        XposedApi.hookAfter(bindActivityClass, "A6") { chain, result ->
             val activity = chain.thisObject as? Activity
             if (activity != null) patchScaleBindActivity(cl, activity)
             result
@@ -192,14 +192,14 @@ internal object ScaleDisplayHook {
             null
         }
 
-        BridgeLog.i("scale display hooks installed (6.11.11)")
+        BridgeLog.i("scale display hooks installed (6.13.2)")
     }
 
     private fun patchDeviceInfoIntent(cl: ClassLoader, activity: Activity) {
         val intent = activity.intent ?: return
         val keys = runCatching { cl.loadClass(OppoHostContract.SCALE_MODEL_KEYS) }.getOrNull()
         val keyName = keys?.let { OppoReflect.readStatic(it, "BODY_FAT_DEVICE_NAME") as? String } ?: "body_fat_device_name"
-        val keyModel = keys?.let { OppoReflect.readStatic(it, "BODY_FAT_DEVICE_MODEL") as? String } ?: "body_fat_device_model"
+        val keyModel = "body_fat_device_model"
         val keyType = keys?.let { OppoReflect.readStatic(it, "BODY_FAT_DEVICE_TYPE") as? String } ?: "body_fat_device_type"
         val keyMac = keys?.let { OppoReflect.readStatic(it, "BODY_FAT_DEVICE_MAC") as? String } ?: "body_fat_device_mac"
 
@@ -222,12 +222,12 @@ internal object ScaleDisplayHook {
 
     private fun patchScaleBindActivity(cl: ClassLoader, activity: Activity) {
         runCatching {
-            val boundDevice = OppoReflect.readField(activity, "G")
+            val boundDevice = OppoReflect.readField(activity, "H")
             val boundModel = boundDevice?.let { OppoReflect.readString(it, "getModel", "model") }
                 ?: boundDevice?.let { OppoReflect.readString(it, "getMac", "mac") }
                     ?.let { boundModel(cl, activity.applicationContext, it) }
             val clickedModel = selectedBindModel[activity]
-            val intentModel = OppoReflect.readFieldString(activity, "E")
+            val intentModel = OppoReflect.readFieldString(activity, "F")
                 ?: activity.intent?.getStringExtra("body_fat_device_type")
             val resolvedModel = resolveBindScaleModel(boundModel, clickedModel, intentModel)
             val actualModel = resolvedModel?.takeIf { displayNameForModel(it) != null }
@@ -246,9 +246,9 @@ internal object ScaleDisplayHook {
             } else {
                 emptyList()
             }
-            val currentH = OppoReflect.readFieldString(activity, "H")
-            if (isGenericScaleTitle(currentH) || (prevApplied != null && currentH?.trim() == prevApplied)) {
-                OppoReflect.set(activity, "H", actualDisplayName)
+            val currentTitle = OppoReflect.readFieldString(activity, "I")
+            if (isGenericScaleTitle(currentTitle) || (prevApplied != null && currentTitle?.trim() == prevApplied)) {
+                OppoReflect.set(activity, "I", actualDisplayName)
             }
             patchToolbarTitle(activity, actualDisplayName, extraTokens)
             patchGenericBooheeTexts(activity.findViewById(android.R.id.content), actualDisplayName, extraTokens)
@@ -271,7 +271,7 @@ internal object ScaleDisplayHook {
 
     private fun patchScalePairGuideActivity(activity: Activity) {
         runCatching {
-            val model = OppoReflect.readFieldString(activity, "o")
+            val model = OppoReflect.readFieldString(activity, "p")
                 ?: activity.intent?.getStringExtra("body_fat_device_type")
             val actualDisplayName = displayNameForModel(model) ?: return
             patchToolbarTitle(activity, actualDisplayName)

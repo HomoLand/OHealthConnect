@@ -14,7 +14,7 @@ object BooheeMeasureHook {
     fun install(cl: ClassLoader) {
         val callableClass = XposedApi.findClass(cl, OppoHostContract.MEASURE_ENTRY_CALLABLE)
         val activityClass = XposedApi.findClass(cl, OppoHostContract.BODY_FAT_MEASURE_ACTIVITY)
-        XposedApi.hookAll(callableClass, "N") { chain ->
+        XposedApi.hookAll(callableClass, "h") { chain ->
             val callable = chain.thisObject
             val target = callable?.let { OppoReflect.readField(it, "j") }
             if (target != null && activityClass.isInstance(target)) {
@@ -31,7 +31,7 @@ object BooheeMeasureHook {
             }
             val res = chain.proceed()
             if (target != null && activityClass.isInstance(target)) {
-                val vm = OppoReflect.readField(target, "k")
+                val vm = OppoReflect.readField(target, "l")
                 val targetMac = vm?.let { OppoReflect.readFieldString(it, "u") }
                 val context = OppoReflect.context()
                 val account = runCatching { OppoAccount.key(cl) }.getOrNull()
@@ -153,7 +153,7 @@ object BooheeMeasureHook {
                         } catch (err: Exception) {
                             BridgeLog.e("bridge measure final callback failed", err)
                             runCatching {
-                                listener?.let { OppoReflect.callFirst(it, listOf("v"), err.message ?: "measure failed") }
+                                listener?.let { OppoReflect.callFirst(it, listOf("z", "v"), err.message ?: "measure failed") }
                             }
                         } finally {
                             ticket.active = false
@@ -173,7 +173,7 @@ object BooheeMeasureHook {
                 { error ->
                     if (ticket.valid(cl)) {
                         try {
-                            listener?.let { OppoReflect.callFirst(it, listOf("v"), error.message ?: "measure failed") }
+                            listener?.let { OppoReflect.callFirst(it, listOf("z", "v"), error.message ?: "measure failed") }
                         } catch (err: Exception) {
                             BridgeLog.e("bridge measure error callback failed", err)
                         } finally {
@@ -186,7 +186,7 @@ object BooheeMeasureHook {
         } catch (error: Exception) {
             OppoAfuRuntime.stopMeasure()
             BridgeLog.e("bridge measure preparation failed", error)
-            listener?.let { OppoReflect.callFirst(it, listOf("v"), error.message ?: "measure failed") }
+            listener?.let { OppoReflect.callFirst(it, listOf("z", "v"), error.message ?: "measure failed") }
         }
     }
 

@@ -233,11 +233,11 @@ internal object HealthConnectHook {
         }
 
         val managerClass = XposedApi.findClass(cl, OppoHostContract.HC_DATA_MANAGER)
-        XposedApi.hookAfter(managerClass, "C4") { _, result ->
+        XposedApi.hookAfter(managerClass, "insertAllData") { _, result ->
             scheduleFullSync(cl)
             result
         }
-        XposedApi.hookAfter(managerClass, "h") { _, result ->
+        XposedApi.hookAfter(managerClass, "insertData") { _, result ->
             scheduleFullSync(cl)
             result
         }
@@ -250,7 +250,7 @@ internal object HealthConnectHook {
             OppoHostContract.HC_WORKOUT_STORE,
         ).forEach { className ->
             val storeClass = XposedApi.findClass(cl, className)
-            XposedApi.hookBefore(storeClass, "a") { _ ->
+            XposedApi.hookBefore(storeClass, "insert") { _ ->
                 scheduleFullSync(cl)
             }
         }
@@ -262,7 +262,7 @@ internal object HealthConnectHook {
             OppoHostContract.HC_DAILY_ACTIVITY_STORE,
         ).forEach { className ->
             val storeClass = XposedApi.findClass(cl, className)
-            XposedApi.hookAll(storeClass, "a") { chain ->
+            XposedApi.hookAll(storeClass, "insert") { chain ->
                 if (chain.args.firstOrNull() != null) {
                     scheduleFullSync(cl)
                 }
@@ -271,7 +271,7 @@ internal object HealthConnectHook {
         }
 
         val workoutSyncHelperClass = XposedApi.findClass(cl, OppoHostContract.HC_WORKOUT_SYNC_HELPER)
-        XposedApi.hookAll(workoutSyncHelperClass, "e") { chain ->
+        XposedApi.hookAll(workoutSyncHelperClass, "syncWorkoutToHc") { chain ->
             if (chain.args.size != 4) return@hookAll chain.proceed()
             val list = chain.args[1] as? List<*> ?: return@hookAll chain.proceed()
             val filtered = list.filter { item ->
@@ -295,7 +295,7 @@ internal object HealthConnectHook {
             schedulePostWorkoutResync(cl)
             res
         }
-        XposedApi.hookAfter(workoutSyncHelperClass, "c") { chain, result ->
+        XposedApi.hookAfter(workoutSyncHelperClass, "getExerciseType") { chain, result ->
             val mode = (chain.args.firstOrNull() as? Number)?.toInt()
             if (mode == FtmsUuids.OPPO_TREADMILL_CLIMB_SPORT_MODE && (result as? Number)?.toInt() == 0) {
                 79 // ExerciseTypes.WALKING
@@ -337,7 +337,7 @@ internal object HealthConnectHook {
         }
 
         val serviceClass = XposedApi.findClass(cl, OppoHostContract.WEIGHT_SCALE_SERVICE_IMPL)
-        XposedApi.hookAfter(serviceClass, "r0") { _, result ->
+        XposedApi.hookAfter(serviceClass, "q0") { _, result ->
             runCatching {
                 if (result != null) scheduleSingleScaleRecord(cl, result)
             }.onFailure { err ->

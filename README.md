@@ -1,6 +1,6 @@
 # OHealth Connect
 
-面向 **OPPO 健康**（OHealth `6.11.11`）的 **libxposed API 102** 模块，用于接入第三方体脂秤与标准 BLE FTMS 有氧器材，并增强 Health Connect 数据同步粒度。
+面向 **OPPO 健康**（OHealth `6.13.2`）的 **libxposed API 102** 模块，用于接入第三方体脂秤与标准 BLE FTMS 有氧器材，并增强 Health Connect 数据同步粒度。
 
 ## 核心功能
 

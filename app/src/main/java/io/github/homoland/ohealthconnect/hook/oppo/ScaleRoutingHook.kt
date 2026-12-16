@@ -15,7 +15,7 @@ object ScaleRoutingHook {
             if (isBridged(chain.args.firstOrNull())) booheeVendor else chain.proceed()
         }
 
-        // In 6.11.11 many callers invoke yt.a.a(model, BODY_FAT_MODELS_BOOHEE*) directly.
+        // In 6.13.2 many callers invoke nq.a.a(model, BODY_FAT_MODELS_BOOHEE*) directly.
         val keys = XposedApi.findClass(cl, OppoHostContract.SCALE_MODEL_KEYS)
         val modelsAll = OppoReflect.readStatic(keys, "BODY_FAT_MODELS_BOOHEE") as? Array<*>
         val modelsConnect = OppoReflect.readStatic(keys, "BODY_FAT_MODELS_BOOHEE_CONNECT") as? Array<*>
@@ -35,7 +35,7 @@ object ScaleRoutingHook {
         }
 
         HookInstallState.routing = true
-        BridgeLog.i("routing hooks installed (6.11.11): bridged scales -> BOOHEE/CONNECT")
+        BridgeLog.i("routing hooks installed (6.13.2): bridged scales -> BOOHEE/CONNECT")
     }
 
     private fun hookBoolean(clazz: Class<*>, name: String, result: Boolean) {

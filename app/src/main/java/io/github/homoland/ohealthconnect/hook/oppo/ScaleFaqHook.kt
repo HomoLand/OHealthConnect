@@ -29,7 +29,7 @@ internal object ScaleFaqHook {
             }
             Unit
         }
-        BridgeLog.i("scale FAQ hook installed (6.11.11)")
+        BridgeLog.i("scale FAQ hook installed (6.13.2)")
     }
 
     private fun enhanceFaq(cl: ClassLoader, activity: Activity) {

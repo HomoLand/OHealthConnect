@@ -22,9 +22,9 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 1. Preserves precomputed 8-electrode body composition when claiming unclaimed records
- *    (`WeightScaleServiceImpl.r0` returns `null` without Boohee raw impedance).
+ *    (`WeightScaleServiceImpl.q0` returns `null` without Boohee raw impedance).
  * 2. Syncs recent online cloud history for bound Xiaomi 8-electrode scales when opening
- *    「待认领数据」 (`BodyFatUnclaimedViewModel.v`), so offline measurements can be claimed directly.
+ *    「待认领数据」 (`BodyFatUnclaimedViewModel.t`), so offline measurements can be claimed directly.
  */
 internal object BooheeClaimHook {
     private const val SYNC_COOLDOWN_MS = 20_000L
@@ -47,14 +47,14 @@ internal object BooheeClaimHook {
 
     fun install(cl: ClassLoader) {
         val unclaimedVm = XposedApi.findClass(cl, OppoHostContract.BODY_FAT_UNCLAIMED_VM)
-        XposedApi.hookBefore(unclaimedVm, "s") { chain ->
+        XposedApi.hookBefore(unclaimedVm, "q") { chain ->
             val item = chain.args.getOrNull(0) ?: return@hookBefore
             val heightMm = (chain.args.getOrNull(2) as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: return@hookBefore
             pendingClaimHeightByItem[item] = heightMm
         }
 
         val serviceImpl = XposedApi.findClass(cl, OppoHostContract.WEIGHT_SCALE_SERVICE_IMPL)
-        XposedApi.hookAfter(serviceImpl, "r0") { chain, result ->
+        XposedApi.hookAfter(serviceImpl, "q0") { chain, result ->
             if (result != null || chain.args.size != 2) return@hookAfter result
             val item = chain.getArg(0) ?: return@hookAfter null
             val ownerUserTagId = (chain.getArg(1) as? String)?.takeIf { it.isNotBlank() } ?: return@hookAfter null
@@ -81,7 +81,7 @@ internal object BooheeClaimHook {
             item
         }
 
-        XposedApi.hookAfter(unclaimedVm, "v") { chain, result ->
+        XposedApi.hookAfter(unclaimedVm, "t") { chain, result ->
             val vm = chain.thisObject ?: return@hookAfter result
             val count = (chain.args.getOrNull(0) as? Number)?.toInt() ?: 40
             val endTime = (chain.args.getOrNull(1) as? Number)?.toLong() ?: 0L
@@ -113,7 +113,7 @@ internal object BooheeClaimHook {
             result
         }
 
-        BridgeLog.i("claim hook installed (6.11.11)")
+        BridgeLog.i("claim hook installed (6.13.2)")
     }
 
     private fun onImportInsertFinished(
@@ -149,7 +149,7 @@ internal object BooheeClaimHook {
                 Handler(Looper.getMainLooper()).post {
                     val targetVm = batch.vmRef.get() ?: return@post
                     if (runCatching { OppoAccount.key(cl) == batch.account }.getOrDefault(false)) {
-                        runCatching { OppoReflect.call(targetVm, "v", batch.count, Long.MAX_VALUE) }
+                        runCatching { OppoReflect.call(targetVm, "t", batch.count, Long.MAX_VALUE) }
                     }
                 }
             }
@@ -198,7 +198,7 @@ internal object BooheeClaimHook {
                 if (hadPending) {
                     val targetVm = vmRef.get() ?: return@postDelayed
                     if (runCatching { OppoAccount.key(cl) == account }.getOrDefault(false)) {
-                        runCatching { OppoReflect.call(targetVm, "v", count, Long.MAX_VALUE) }
+                        runCatching { OppoReflect.call(targetVm, "t", count, Long.MAX_VALUE) }
                     }
                 }
             }, 3_000L)
