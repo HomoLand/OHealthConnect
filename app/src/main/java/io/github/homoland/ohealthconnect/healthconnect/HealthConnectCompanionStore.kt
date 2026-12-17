@@ -2,6 +2,8 @@ package io.github.homoland.ohealthconnect.healthconnect
 
 import android.content.Context
 import android.content.SharedPreferences
+import io.github.homoland.ohealthconnect.BuildConfig
+import io.github.homoland.ohealthconnect.ui.ModuleUpdateChecker
 
 internal object HealthConnectCompanionStore {
     private const val PREFS = "ohealthconnect_hc_companion"
@@ -13,6 +15,17 @@ internal object HealthConnectCompanionStore {
     private const val KEY_EXCLUDE_FROM_RECENTS = "exclude_from_recents"
     private const val KEY_BLE_HRS_BROADCAST_ENABLED = "ble_hrs_broadcast_enabled"
     private const val KEY_LAST_LOOKBACK_DAYS = "last_lookback_days"
+    private const val KEY_UPDATE_LAST_CHECK_MS = "update_last_check_ms"
+    private const val KEY_UPDATE_LAST_ATTEMPT_MS = "update_last_attempt_ms"
+    private const val KEY_UPDATE_CACHED_TAG = "update_cached_tag"
+    private const val KEY_UPDATE_CACHED_VERSION = "update_cached_version"
+    private const val KEY_UPDATE_CACHED_TITLE = "update_cached_title"
+    private const val KEY_UPDATE_CACHED_NOTES = "update_cached_notes"
+    private const val KEY_UPDATE_CACHED_HTML_URL = "update_cached_html_url"
+    private const val KEY_UPDATE_CACHED_APK_URL = "update_cached_apk_url"
+    private const val KEY_UPDATE_CACHED_PUBLISHED_AT = "update_cached_published_at"
+    private const val KEY_UPDATE_CACHED_FOR_APP_CODE = "update_cached_for_app_code"
+    private const val KEY_UPDATE_CACHED_FOR_APP_NAME = "update_cached_for_app_name"
 
     fun load(context: Context): CompanionSyncPayload {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -187,6 +200,79 @@ internal object HealthConnectCompanionStore {
             .putInt(KEY_LAST_LOOKBACK_DAYS, HealthConnectSyncPolicy.clampLookbackDays(days))
             .commit()
     }
+
+    fun saveCachedRelease(
+        context: Context,
+        release: ModuleUpdateChecker.ReleaseInfo,
+        checkedAtMs: Long,
+        appVersionName: String = BuildConfig.VERSION_NAME,
+        appVersionCode: Int = BuildConfig.VERSION_CODE,
+    ) {
+        val editor = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_UPDATE_LAST_CHECK_MS, checkedAtMs)
+            .putLong(KEY_UPDATE_LAST_ATTEMPT_MS, checkedAtMs)
+            .putInt(KEY_UPDATE_CACHED_FOR_APP_CODE, appVersionCode)
+            .putString(KEY_UPDATE_CACHED_FOR_APP_NAME, appVersionName)
+            .putString(KEY_UPDATE_CACHED_TAG, release.tagName)
+            .putString(KEY_UPDATE_CACHED_VERSION, release.versionName)
+            .putString(KEY_UPDATE_CACHED_TITLE, release.title)
+            .putString(KEY_UPDATE_CACHED_NOTES, release.notes)
+            .putString(KEY_UPDATE_CACHED_HTML_URL, release.htmlUrl)
+        if (release.apkDownloadUrl != null) {
+            editor.putString(KEY_UPDATE_CACHED_APK_URL, release.apkDownloadUrl)
+        } else {
+            editor.remove(KEY_UPDATE_CACHED_APK_URL)
+        }
+        if (release.publishedAt != null) {
+            editor.putString(KEY_UPDATE_CACHED_PUBLISHED_AT, release.publishedAt)
+        } else {
+            editor.remove(KEY_UPDATE_CACHED_PUBLISHED_AT)
+        }
+        editor.commit()
+    }
+
+    fun recordUpdateAttempt(context: Context, attemptedAtMs: Long) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_UPDATE_LAST_ATTEMPT_MS, attemptedAtMs)
+            .commit()
+    }
+
+    fun loadCachedRelease(
+        context: Context,
+        expectedAppVersionName: String = BuildConfig.VERSION_NAME,
+        expectedAppVersionCode: Int = BuildConfig.VERSION_CODE,
+    ): ModuleUpdateChecker.ReleaseInfo? {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val cachedAppCode = prefs.getInt(KEY_UPDATE_CACHED_FOR_APP_CODE, Int.MIN_VALUE)
+        val cachedAppName = prefs.getString(KEY_UPDATE_CACHED_FOR_APP_NAME, null)
+        if (cachedAppCode != expectedAppVersionCode || cachedAppName != expectedAppVersionName) {
+            return null
+        }
+        val tagName = prefs.getString(KEY_UPDATE_CACHED_TAG, null)?.takeIf { it.isNotBlank() } ?: return null
+        val versionName = prefs.getString(KEY_UPDATE_CACHED_VERSION, null)?.takeIf { it.isNotBlank() } ?: return null
+        val htmlUrl = prefs.getString(KEY_UPDATE_CACHED_HTML_URL, null)?.takeIf { it.isNotBlank() } ?: return null
+        val title = prefs.getString(KEY_UPDATE_CACHED_TITLE, null).orEmpty().ifBlank { tagName }
+        val notes = prefs.getString(KEY_UPDATE_CACHED_NOTES, null).orEmpty()
+        val apkUrl = prefs.getString(KEY_UPDATE_CACHED_APK_URL, null)?.takeIf { it.isNotBlank() }
+        val publishedAt = prefs.getString(KEY_UPDATE_CACHED_PUBLISHED_AT, null)?.takeIf { it.isNotBlank() }
+        return ModuleUpdateChecker.ReleaseInfo(
+            tagName = tagName,
+            versionName = versionName,
+            title = title,
+            notes = notes,
+            htmlUrl = htmlUrl,
+            apkDownloadUrl = apkUrl,
+            publishedAt = publishedAt,
+        )
+    }
+
+    fun lastUpdateCheckMs(context: Context): Long =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong(KEY_UPDATE_LAST_CHECK_MS, 0L)
+
+    fun lastUpdateAttemptMs(context: Context): Long =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong(KEY_UPDATE_LAST_ATTEMPT_MS, 0L)
 
     fun isStatusPrefKey(key: String?): Boolean =
         key == KEY_BG_IPC_BLOCKED_MS || key == KEY_LAST_SYNC_MS || key == KEY_PENDING_COUNT

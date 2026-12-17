@@ -1,7 +1,6 @@
 package io.github.homoland.ohealthconnect.healthconnect
 
 import android.app.Activity
-import android.app.ActivityManager
 import android.app.AlertDialog
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
@@ -12,11 +11,8 @@ import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
-import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.RippleDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -33,8 +29,6 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
-import android.view.WindowInsets
-import android.view.WindowInsetsController
 import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
@@ -44,7 +38,19 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import io.github.homoland.ohealthconnect.BridgeConstants
+import io.github.homoland.ohealthconnect.BuildConfig
 import io.github.homoland.ohealthconnect.hook.oppo.HealthConnectHook
+import io.github.homoland.ohealthconnect.ui.AboutActivity
+import io.github.homoland.ohealthconnect.ui.BadgeTone
+import io.github.homoland.ohealthconnect.ui.BridgePageUi
+import io.github.homoland.ohealthconnect.ui.HostCompatStatus
+import io.github.homoland.ohealthconnect.ui.HostVersionInfo
+import io.github.homoland.ohealthconnect.ui.ModuleMetadata
+import io.github.homoland.ohealthconnect.ui.ModuleUpdateChecker
+import io.github.homoland.ohealthconnect.ui.ModuleUpdateChecker.UpdateCheckOutcome
+import io.github.homoland.ohealthconnect.ui.ModuleUpdateChecker.UpdateCompareResult
+import io.github.homoland.ohealthconnect.ui.ModuleUpdateDialog
+import io.github.homoland.ohealthconnect.ui.Palette
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -55,6 +61,10 @@ class HealthConnectBridgeActivity : Activity() {
         private const val REQ_HC_PERMS = 1042
         private const val ACTION_HEALTH_HOME_SETTINGS = "android.health.connect.action.HEALTH_HOME_SETTINGS"
         private const val ACTION_MANAGE_HEALTH_PERMISSIONS = "android.health.connect.action.MANAGE_HEALTH_PERMISSIONS"
+        private const val DIALOG_HISTORY = "history"
+        private const val DIALOG_CUSTOM_DAYS = "custom_days"
+        private const val DIALOG_UPDATE_SUCCESS = "update_success"
+        private const val DIALOG_UPDATE_ERROR = "update_error"
         internal const val LAUNCHER_ALIAS_SUFFIX = ".LauncherAlias"
 
         internal fun isLauncherAliasEnabled(componentState: Int): Boolean =
@@ -128,6 +138,27 @@ class HealthConnectBridgeActivity : Activity() {
     private var lastAutoSyncRequestMs: Long = 0L
     private var lastRequestedPermissions: Set<String> = emptySet()
     private var activeDialog: AlertDialog? = null
+    private var activeDialogKind: String? = null
+    private var customDaysInput: EditText? = null
+    private var updateChecking: Boolean = false
+    private var autoUpdateChecked: Boolean = false
+    private var latestUpdate: UpdateCheckOutcome.Success? = null
+    private var lastUpdateError: UpdateCheckOutcome.Error? = null
+    private var hostVersionInfo: HostVersionInfo? = null
+
+    private val manualUpdateListener: (UpdateCheckOutcome) -> Unit = { outcome ->
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            if (!ModuleUpdateChecker.consumePendingManualOutcome(outcome)) return@runOnUiThread
+            updateChecking = false
+            when (outcome) {
+                is UpdateCheckOutcome.Success -> latestUpdate = outcome
+                is UpdateCheckOutcome.Error -> lastUpdateError = outcome
+            }
+            render()
+            showUpdateOutcomeDialog(outcome)
+        }
+    }
 
     private val renderRunnable = Runnable {
         if (!isFinishing && !isDestroyed) render()
@@ -237,27 +268,62 @@ class HealthConnectBridgeActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         applyExcludeFromRecents(HealthConnectCompanionStore.isExcludeFromRecents(this))
-        val p = palette()
+        val p = BridgePageUi.palette(this)
         val root = ScrollView(this).apply {
             setBackgroundColor(p.pageBg)
             overScrollMode = View.OVER_SCROLL_NEVER
-            setOnApplyWindowInsetsListener { view, insets ->
-                val bars = insets.getInsets(WindowInsets.Type.systemBars())
-                view.setPadding(dp(16), dp(20) + bars.top, dp(16), dp(24) + bars.bottom)
-                insets
-            }
+            clipToPadding = false
+            BridgePageUi.applyEdgeToEdgeInsets(this, topDp = 20)
         }
         contentLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
         root.addView(contentLayout, MATCH_PARENT, WRAP_CONTENT)
         setContentView(root)
-        applySystemBarsAppearance(dark = p.isDark)
+        BridgePageUi.applySystemBarsAppearance(this, dark = p.isDark)
+        var savedDialogKind: String? = null
+        var savedCustomDaysDraft: String? = null
         if (savedInstanceState != null) {
             activeRequestId = savedInstanceState.getString("hc_req_id")
             syncAckReceived = savedInstanceState.getBoolean("hc_ack", false)
             lastAutoSyncRequestMs = savedInstanceState.getLong("hc_last_auto_ms", 0L)
+            autoUpdateChecked = savedInstanceState.getBoolean("hc_auto_update_checked", false)
             lastRequestedPermissions = savedInstanceState.getStringArrayList("hc_req_perms")?.toSet().orEmpty()
+            savedDialogKind = savedInstanceState.getString("hc_dialog_kind")
+            savedCustomDaysDraft = savedInstanceState.getString("hc_custom_days_draft")
+            val savedErrMsg = savedInstanceState.getString("hc_update_err_msg")
+            if (!savedErrMsg.isNullOrEmpty()) {
+                lastUpdateError = UpdateCheckOutcome.Error(
+                    message = savedErrMsg,
+                    rateLimited = savedInstanceState.getBoolean("hc_update_err_rate_limited", false),
+                )
+            }
+            val savedTag = savedInstanceState.getString("hc_update_tag")
+            val savedVer = savedInstanceState.getString("hc_update_ver")
+            val savedHtml = savedInstanceState.getString("hc_update_html")
+            if (!savedTag.isNullOrEmpty() && !savedVer.isNullOrEmpty() && !savedHtml.isNullOrEmpty()) {
+                val compareName = savedInstanceState.getString("hc_update_compare")
+                val compare = runCatching {
+                    compareName?.let { UpdateCompareResult.valueOf(it) }
+                }.getOrNull() ?: ModuleUpdateChecker.compareVersions(
+                    BuildConfig.VERSION_NAME,
+                    BuildConfig.VERSION_CODE,
+                    savedVer,
+                )
+                latestUpdate = UpdateCheckOutcome.Success(
+                    release = ModuleUpdateChecker.ReleaseInfo(
+                        tagName = savedTag,
+                        versionName = savedVer,
+                        title = savedInstanceState.getString("hc_update_title").orEmpty().ifEmpty { savedTag },
+                        notes = savedInstanceState.getString("hc_update_notes").orEmpty(),
+                        htmlUrl = savedHtml,
+                        apkDownloadUrl = savedInstanceState.getString("hc_update_apk"),
+                        publishedAt = savedInstanceState.getString("hc_update_pub"),
+                    ),
+                    compare = compare,
+                    fromCache = savedInstanceState.getBoolean("hc_update_from_cache", true),
+                )
+            }
             val savedState = savedInstanceState.getString("hc_state")
             if (savedState != null) {
                 syncStatus = SyncProgressSnapshot(
@@ -307,7 +373,20 @@ class HealthConnectBridgeActivity : Activity() {
                 statusReceiverRegistered = true
             }
         }
+        hydrateCachedUpdateAndHost()
+        updateChecking = ModuleUpdateChecker.isManualCheckInFlight()
+        if (!autoUpdateChecked) {
+            autoUpdateChecked = true
+            triggerSilentAutoUpdateCheck()
+        }
         render()
+        when (savedDialogKind) {
+            DIALOG_HISTORY -> showHistoryBackfillDialog()
+            DIALOG_CUSTOM_DAYS -> showCustomDaysDialog(savedCustomDaysDraft)
+            DIALOG_UPDATE_SUCCESS -> latestUpdate?.let { showUpdateOutcomeDialog(it) }
+            DIALOG_UPDATE_ERROR -> lastUpdateError?.let { showUpdateOutcomeDialog(it) }
+        }
+        ModuleUpdateChecker.attachManualCheckListener(manualUpdateListener)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -315,6 +394,26 @@ class HealthConnectBridgeActivity : Activity() {
         activeRequestId?.let { outState.putString("hc_req_id", it) }
         outState.putBoolean("hc_ack", syncAckReceived)
         outState.putLong("hc_last_auto_ms", lastAutoSyncRequestMs)
+        outState.putBoolean("hc_auto_update_checked", autoUpdateChecked)
+        activeDialogKind?.let { outState.putString("hc_dialog_kind", it) }
+        if (activeDialogKind == DIALOG_CUSTOM_DAYS) {
+            customDaysInput?.text?.toString()?.let { outState.putString("hc_custom_days_draft", it) }
+        }
+        lastUpdateError?.let { err ->
+            outState.putString("hc_update_err_msg", err.message)
+            outState.putBoolean("hc_update_err_rate_limited", err.rateLimited)
+        }
+        latestUpdate?.let { succ ->
+            outState.putString("hc_update_tag", succ.release.tagName)
+            outState.putString("hc_update_ver", succ.release.versionName)
+            outState.putString("hc_update_title", succ.release.title)
+            outState.putString("hc_update_notes", succ.release.notes)
+            outState.putString("hc_update_html", succ.release.htmlUrl)
+            succ.release.apkDownloadUrl?.let { outState.putString("hc_update_apk", it) }
+            succ.release.publishedAt?.let { outState.putString("hc_update_pub", it) }
+            outState.putString("hc_update_compare", succ.compare.name)
+            outState.putBoolean("hc_update_from_cache", succ.fromCache)
+        }
         if (lastRequestedPermissions.isNotEmpty()) {
             outState.putStringArrayList("hc_req_perms", ArrayList(lastRequestedPermissions))
         }
@@ -344,6 +443,11 @@ class HealthConnectBridgeActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (isChangingConfigurations) {
+            ModuleUpdateChecker.detachManualCheckListener(manualUpdateListener)
+        } else {
+            ModuleUpdateChecker.clearManualCheck(manualUpdateListener)
+        }
         dismissActiveDialog()
         mainHandler.removeCallbacks(ackTimeoutRunnable)
         mainHandler.removeCallbacks(stallTimeoutRunnable)
@@ -369,6 +473,7 @@ class HealthConnectBridgeActivity : Activity() {
     override fun onResume() {
         super.onResume()
         applyExcludeFromRecents(HealthConnectCompanionStore.isExcludeFromRecents(this))
+        hydrateCachedUpdateAndHost()
         refreshAndSync()
     }
 
@@ -432,11 +537,61 @@ class HealthConnectBridgeActivity : Activity() {
         render()
     }
 
-    private fun applySystemBarsAppearance(dark: Boolean) {
-        val controller = window.insetsController ?: return
-        val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-            WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-        controller.setSystemBarsAppearance(if (dark) 0 else mask, mask)
+    private fun hydrateCachedUpdateAndHost() {
+        hostVersionInfo = ModuleMetadata.readHostVersionInfo(this)
+        val cachedSuccess = HealthConnectCompanionStore.loadCachedRelease(this)?.let { cached ->
+            val compare = ModuleUpdateChecker.compareVersions(
+                BuildConfig.VERSION_NAME,
+                BuildConfig.VERSION_CODE,
+                cached.versionName,
+            )
+            UpdateCheckOutcome.Success(cached, compare, fromCache = true)
+        }
+        if (cachedSuccess != null) {
+            if (latestUpdate == null || latestUpdate?.fromCache == true) {
+                latestUpdate = cachedSuccess
+            }
+        } else if (latestUpdate?.fromCache == true) {
+            latestUpdate = null
+        }
+    }
+
+    private fun triggerSilentAutoUpdateCheck() {
+        ModuleUpdateChecker.checkLatestReleaseAsync(this, forceNetwork = false) { outcome ->
+            if (outcome !is UpdateCheckOutcome.Success) return@checkLatestReleaseAsync
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                latestUpdate = outcome
+                render()
+            }
+        }
+    }
+
+    private fun triggerManualUpdateCheck() {
+        if (updateChecking || ModuleUpdateChecker.isManualCheckInFlight()) return
+        updateChecking = true
+        render()
+        ModuleUpdateChecker.startManualUpdateCheck(this, manualUpdateListener)
+    }
+
+    private fun showUpdateOutcomeDialog(outcome: UpdateCheckOutcome) {
+        if (isFinishing || isDestroyed) return
+        dismissActiveDialog()
+        activeDialogKind = when (outcome) {
+            is UpdateCheckOutcome.Success -> DIALOG_UPDATE_SUCCESS
+            is UpdateCheckOutcome.Error -> DIALOG_UPDATE_ERROR
+        }
+        var shownDialog: AlertDialog? = null
+        shownDialog = ModuleUpdateDialog.show(this, outcome) {
+            if (activeDialog === shownDialog) {
+                activeDialog = null
+                activeDialogKind = null
+            }
+        }
+        activeDialog = shownDialog
+        if (shownDialog == null) {
+            activeDialogKind = null
+        }
     }
 
     private fun hasAnyCompanionPermission(): Boolean =
@@ -463,13 +618,7 @@ class HealthConnectBridgeActivity : Activity() {
     }
 
     private fun applyExcludeFromRecents(exclude: Boolean) {
-        runCatching {
-            val am = getSystemService(ActivityManager::class.java) ?: return
-            val targetTask = am.appTasks.firstOrNull {
-                runCatching { it.taskInfo.taskId == taskId }.getOrDefault(false)
-            } ?: return
-            targetTask.setExcludeFromRecents(exclude)
-        }
+        BridgePageUi.applyExcludeFromRecents(this, exclude)
     }
 
     private fun isIgnoringBatteryOptimizations(): Boolean =
@@ -495,6 +644,8 @@ class HealthConnectBridgeActivity : Activity() {
     private fun dismissActiveDialog() {
         val current = activeDialog
         activeDialog = null
+        activeDialogKind = null
+        customDaysInput = null
         if (current != null && current.isShowing) {
             runCatching { current.dismiss() }
         }
@@ -570,18 +721,23 @@ class HealthConnectBridgeActivity : Activity() {
             .setNegativeButton("取消", null)
             .create()
         dialog.setOnDismissListener {
-            if (activeDialog === dialog) activeDialog = null
+            if (activeDialog === dialog) {
+                activeDialog = null
+                activeDialogKind = null
+            }
         }
         activeDialog = dialog
+        activeDialogKind = DIALOG_HISTORY
         dialog.show()
     }
 
-    private fun showCustomDaysDialog() {
+    private fun showCustomDaysDialog(initialDraft: String? = null) {
         if (isFinishing || isDestroyed) return
         dismissActiveDialog()
         val builder = AlertDialog.Builder(this)
         val dialogContext = builder.context
-        val p = palette()
+        val p = BridgePageUi.palette(this)
+        val initialText = initialDraft ?: HealthConnectCompanionStore.lastLookbackDays(this@HealthConnectBridgeActivity).toString()
         val input = EditText(dialogContext).apply {
             inputType = InputType.TYPE_CLASS_NUMBER
             isSingleLine = true
@@ -589,7 +745,7 @@ class HealthConnectBridgeActivity : Activity() {
             imeOptions = EditorInfo.IME_ACTION_DONE
             setTextColor(p.textPrimary)
             setHintTextColor(p.textSecondary)
-            setText(HealthConnectCompanionStore.lastLookbackDays(this@HealthConnectBridgeActivity).toString())
+            setText(initialText)
             setSelection(text.length)
             hint = "请输入 ${HealthConnectSyncPolicy.MIN_LOOKBACK_DAYS} ~ ${HealthConnectSyncPolicy.MAX_LOOKBACK_DAYS} 天"
         }
@@ -606,9 +762,15 @@ class HealthConnectBridgeActivity : Activity() {
             .setNegativeButton("取消", null)
             .create()
         dialog.setOnDismissListener {
-            if (activeDialog === dialog) activeDialog = null
+            if (activeDialog === dialog) {
+                activeDialog = null
+                activeDialogKind = null
+                customDaysInput = null
+            }
         }
         activeDialog = dialog
+        activeDialogKind = DIALOG_CUSTOM_DAYS
+        customDaysInput = input
         dialog.show()
 
         val submitDays = {
@@ -642,7 +804,7 @@ class HealthConnectBridgeActivity : Activity() {
 
     private fun render() {
         if (isFinishing || isDestroyed) return
-        val p = palette()
+        val p = BridgePageUi.palette(this)
         contentLayout.removeAllViews()
 
         contentLayout.addView(
@@ -941,46 +1103,75 @@ class HealthConnectBridgeActivity : Activity() {
             )
         }
         contentLayout.addView(settingsCard)
+
+        contentLayout.addView(sectionHeader("其他", "", p, topMarginDp = 22))
+        val aboutHelpCard = cardContainer(p)
+        val (updateSubtitle, updateBadge, updateTone) = when {
+            updateChecking -> Triple("正在检查最新版本...", "检查中", BadgeTone.NEUTRAL)
+            latestUpdate?.compare == UpdateCompareResult.UPDATE_AVAILABLE -> Triple(
+                "发现新版本 v${latestUpdate?.release?.versionName}，点击查看更新",
+                "有新版本",
+                BadgeTone.ACCENT,
+            )
+            latestUpdate?.compare == UpdateCompareResult.DEV_BUILD_OLDER -> Triple(
+                "当前 v${BuildConfig.VERSION_NAME}，最新正式版 v${latestUpdate?.release?.versionName}",
+                "开发版",
+                BadgeTone.NEUTRAL,
+            )
+            latestUpdate?.compare == UpdateCompareResult.UP_TO_DATE -> Triple(
+                "当前版本 v${BuildConfig.VERSION_NAME}，已是最新",
+                "最新",
+                BadgeTone.OK,
+            )
+            else -> Triple("当前版本 v${BuildConfig.VERSION_NAME}", null, BadgeTone.NEUTRAL)
+        }
+        aboutHelpCard.addView(
+            settingRow(
+                title = "检查更新",
+                subtitle = updateSubtitle,
+                p = p,
+                badgeText = updateBadge,
+                badgeTone = updateTone,
+            ) {
+                triggerManualUpdateCheck()
+            }.apply {
+                isEnabled = !updateChecking
+                isClickable = !updateChecking
+                alpha = if (updateChecking) 0.55f else 1f
+            },
+        )
+        aboutHelpCard.addView(hairlineDivider(p))
+        val hostInfo = hostVersionInfo ?: ModuleMetadata.readHostVersionInfo(this).also { hostVersionInfo = it }
+        val compactVersion = ModuleMetadata.compactVersionName(BuildConfig.VERSION_NAME)
+        val (aboutSubtitle, aboutBadge, aboutTone) = when (hostInfo.status) {
+            HostCompatStatus.MISMATCH -> Triple("OPPO 健康版本与适配基线不同", "版本不同", BadgeTone.WARN)
+            HostCompatStatus.NOT_INSTALLED -> Triple("未检测到 OPPO 健康", "未安装", BadgeTone.WARN)
+            HostCompatStatus.MATCHED,
+            HostCompatStatus.MINOR_DIFF,
+            -> Triple("版本信息、运行环境与开源仓库", "v$compactVersion", BadgeTone.NEUTRAL)
+        }
+        aboutHelpCard.addView(
+            settingRow(
+                title = "关于",
+                subtitle = aboutSubtitle,
+                p = p,
+                badgeText = aboutBadge,
+                badgeTone = aboutTone,
+            ) {
+                startActivity(Intent(this, AboutActivity::class.java))
+            },
+        )
+        contentLayout.addView(aboutHelpCard)
     }
 
     private fun sectionHeader(title: String, trailing: String, p: Palette, topMarginDp: Int = 0): LinearLayout =
-        LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4), dp(topMarginDp), dp(4), dp(8))
-            addView(
-                TextView(this@HealthConnectBridgeActivity).apply {
-                    text = title
-                    setTextColor(p.textSecondary)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                    layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
-                },
-            )
-            if (trailing.isNotEmpty()) {
-                addView(
-                    TextView(this@HealthConnectBridgeActivity).apply {
-                        text = trailing
-                        setTextColor(p.textSecondary)
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                    },
-                )
-            }
-        }
+        BridgePageUi.sectionHeader(this, title, trailing, p, topMarginDp)
 
     private fun cardContainer(p: Palette): LinearLayout =
-        LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedRect(p.cardBg, dp(18).toFloat())
-            clipToOutline = true
-        }
+        BridgePageUi.cardContainer(this, p)
 
     private fun hairlineDivider(p: Palette): View =
-        View(this).apply {
-            setBackgroundColor(p.divider)
-            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, 1).apply {
-                marginStart = dp(16)
-            }
-        }
+        BridgePageUi.hairlineDivider(this, p)
 
     private fun capsuleButton(
         title: String,
@@ -1004,8 +1195,6 @@ class HealthConnectBridgeActivity : Activity() {
         setOnClickListener { onClick() }
     }
 
-    private enum class BadgeTone { OK, WARN, NEUTRAL }
-
     private fun settingRow(
         title: String,
         subtitle: String,
@@ -1014,133 +1203,22 @@ class HealthConnectBridgeActivity : Activity() {
         badgeTone: BadgeTone = BadgeTone.NEUTRAL,
         onClick: () -> Unit,
     ): LinearLayout =
-        LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = rippleRect(p.cardBg, 0f, p.divider)
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-            val textCol = LinearLayout(this@HealthConnectBridgeActivity).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
-                    marginEnd = dp(12)
-                }
-            }
-            textCol.addView(
-                TextView(this@HealthConnectBridgeActivity).apply {
-                    text = title
-                    setTextColor(p.textPrimary)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                },
-            )
-            textCol.addView(
-                TextView(this@HealthConnectBridgeActivity).apply {
-                    text = subtitle
-                    setTextColor(p.textSecondary)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                    setPadding(0, dp(2), 0, 0)
-                },
-            )
-            addView(textCol)
-            if (badgeText != null) {
-                val (fg, bg) = when (badgeTone) {
-                    BadgeTone.OK -> p.okFg to p.okBg
-                    BadgeTone.WARN -> p.warnFg to p.warnBg
-                    BadgeTone.NEUTRAL -> p.textSecondary to p.tonalBg
-                }
-                addView(
-                    TextView(this@HealthConnectBridgeActivity).apply {
-                        text = badgeText
-                        setTextColor(fg)
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                        background = roundedRect(bg, dp(10).toFloat())
-                        setPadding(dp(10), dp(4), dp(10), dp(4))
-                        layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
-                            marginEnd = dp(8)
-                        }
-                    },
-                )
-            }
-            addView(
-                TextView(this@HealthConnectBridgeActivity).apply {
-                    text = "›"
-                    setTextColor(p.textSecondary)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-                },
-            )
-            setOnClickListener { onClick() }
-        }
-
-    private data class Palette(
-        val isDark: Boolean,
-        val pageBg: Int,
-        val cardBg: Int,
-        val divider: Int,
-        val textPrimary: Int,
-        val textSecondary: Int,
-        val accent: Int,
-        val bannerBg: Int,
-        val tonalBg: Int,
-        val tonalFg: Int,
-        val okBg: Int,
-        val okFg: Int,
-        val warnBg: Int,
-        val warnFg: Int,
-    )
-
-    private fun palette(): Palette {
-        val dark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-        return if (dark) {
-            Palette(
-                isDark = true,
-                pageBg = 0xFF000000.toInt(),
-                cardBg = 0xFF1C1C1E.toInt(),
-                divider = 0x18FFFFFF,
-                textPrimary = 0xFFF2F3F5.toInt(),
-                textSecondary = 0xFF8E929B.toInt(),
-                accent = 0xFF478BFF.toInt(),
-                bannerBg = 0x24478BFF,
-                tonalBg = 0xFF2A2C30.toInt(),
-                tonalFg = 0xFFF2F3F5.toInt(),
-                okBg = 0x262E7D32,
-                okFg = 0xFF81C784.toInt(),
-                warnBg = 0x26D93025,
-                warnFg = 0xFFFF8A80.toInt(),
-            )
-        } else {
-            Palette(
-                isDark = false,
-                pageBg = 0xFFF5F6F8.toInt(),
-                cardBg = 0xFFFFFFFF.toInt(),
-                divider = 0x10000000,
-                textPrimary = 0xFF111214.toInt(),
-                textSecondary = 0xFF7A808A.toInt(),
-                accent = 0xFF1677FF.toInt(),
-                bannerBg = 0x141677FF,
-                tonalBg = 0xFFE8ECF2.toInt(),
-                tonalFg = 0xFF111214.toInt(),
-                okBg = 0x182E7D32,
-                okFg = 0xFF2E7D32.toInt(),
-                warnBg = 0x18D93025,
-                warnFg = 0xFFD93025.toInt(),
-            )
-        }
-    }
-
-    private fun roundedRect(color: Int, radius: Float) =
-        GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = radius
-            setColor(color)
-        }
-
-    private fun rippleRect(bgColor: Int, radius: Float, rippleColor: Int) =
-        RippleDrawable(
-            ColorStateList.valueOf(rippleColor),
-            roundedRect(bgColor, radius),
-            roundedRect(Color.WHITE, radius),
+        BridgePageUi.settingRow(
+            context = this,
+            title = title,
+            subtitle = subtitle,
+            p = p,
+            badgeText = badgeText,
+            badgeTone = badgeTone,
+            onClick = onClick,
         )
 
+    private fun roundedRect(color: Int, radius: Float) =
+        BridgePageUi.roundedRect(color, radius)
+
+    private fun rippleRect(bgColor: Int, radius: Float, rippleColor: Int) =
+        BridgePageUi.rippleRect(bgColor, radius, rippleColor)
+
     private fun dp(v: Int): Int =
-        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
+        BridgePageUi.dp(this, v)
 }
