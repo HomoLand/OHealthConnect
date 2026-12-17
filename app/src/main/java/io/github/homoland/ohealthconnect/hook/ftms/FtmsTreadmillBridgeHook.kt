@@ -2,6 +2,7 @@ package io.github.homoland.ohealthconnect.hook.ftms
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.PendingIntent
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
@@ -62,6 +63,10 @@ object FtmsTreadmillBridgeHook {
     private const val PROFILE_READ_TIMEOUT_MS = 800L
     private const val BLE_HRS_CACHE_FILE = "ohealthconnect_ble_hrs_pref.txt"
     private const val MODE_SELECTOR_BAR_TAG = "ohealthconnect_treadmill_mode_bar"
+    internal const val TREADMILL_NOTIFICATION_REUSE_FLAGS =
+        Intent.FLAG_ACTIVITY_NEW_TASK or
+            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+            Intent.FLAG_ACTIVITY_SINGLE_TOP
     private val loggedFirstTelemetry = AtomicBoolean(false)
     private val loggedBleHrsDisabledGen = AtomicLong(-1L)
     private val bleHrsSessionGen = AtomicLong(0L)
@@ -96,6 +101,188 @@ object FtmsTreadmillBridgeHook {
 
     @Volatile
     private var activeModePickerActivityRef: WeakReference<Activity>? = null
+
+    @Volatile
+    private var activeRunningActivityRef: WeakReference<Activity>? = null
+
+    private val destroyingStaleRunningActivityDepth = ThreadLocal.withInitial { 0 }
+
+    internal data class PreservedRunningSession(
+        val sessionHolder: Any?,
+        val runData: Any?,
+        val tipStatus: String?,
+        val currentMac: String?,
+        val isLocked: Boolean = false,
+        val isNfc: Boolean = false,
+    )
+
+    internal fun isActivityAlive(activity: Activity?): Boolean =
+        activity != null && !activity.isFinishing && !activity.isDestroyed
+
+    internal fun isStaleRunningActivity(
+        candidate: Any,
+        currentActive: Any?,
+        isCurrentActiveAlive: Boolean,
+    ): Boolean = currentActive != null && currentActive !== candidate && isCurrentActiveAlive
+
+    internal fun shouldSuppressManagerStopOnDestroy(
+        candidate: Any,
+        currentActive: Any?,
+        isCurrentActiveAlive: Boolean,
+        isChangingConfigurations: Boolean,
+    ): Boolean = isChangingConfigurations || isStaleRunningActivity(candidate, currentActive, isCurrentActiveAlive)
+
+    internal fun applyTreadmillNotificationReuseFlags(intent: Intent): Intent {
+        intent.addFlags(TREADMILL_NOTIFICATION_REUSE_FLAGS)
+        return intent
+    }
+
+    internal fun shouldRedirectNotificationToTreadmill(
+        hasAliveRunningActivity: Boolean,
+        isLockScreenService: Boolean,
+        isTreadmillLockService: Boolean,
+        hasActiveFtmsSession: Boolean,
+        isPhoneSportActive: Boolean,
+    ): Boolean {
+        if (!hasAliveRunningActivity || !isLockScreenService) return false
+        if (isTreadmillLockService) return true
+        return hasActiveFtmsSession && !isPhoneSportActive
+    }
+
+    internal fun shouldSkipLockScreenServiceRefresh(
+        isTreadmillLockService: Boolean,
+        hasAliveRunningActivity: Boolean,
+    ): Boolean = isTreadmillLockService && hasAliveRunningActivity
+
+    internal fun isLockScreenService(
+        context: Any,
+        expectedClassName: String = OppoHostContract.LOCK_SCREEN_SERVICE,
+    ): Boolean = context.javaClass.name == expectedClassName
+
+    internal fun isTreadmillLockService(
+        context: Any,
+        expectedClassName: String = OppoHostContract.LOCK_SCREEN_SERVICE,
+    ): Boolean = isLockScreenService(context, expectedClassName) &&
+        OppoReflect.readField(context, "p") == true
+
+    internal fun isPhoneSportActive(cl: ClassLoader): Boolean = runCatching {
+        val managerClass = XposedApi.findClass(cl, OppoHostContract.MOVE_LIFECYCLE_MANAGER)
+        val instance = OppoReflect.readStatic(managerClass, "INSTANCE") ?: return@runCatching true
+        OppoReflect.call(instance, "e") == true
+    }.onFailure {
+        if (it is VirtualMachineError) throw it
+    }.getOrDefault(true)
+
+    internal fun captureRunningSession(activity: Any): PreservedRunningSession? {
+        val vm = OppoReflect.readField(activity, "u") ?: return null
+        val sessionHolder = OppoReflect.readField(vm, "k") ?: return null
+        val manager = OppoReflect.readField(vm, "j") ?: return null
+        val activeSession = synchronized(manager) { OppoReflect.readField(manager, "i") }
+        if (activeSession !== sessionHolder) return null
+        val runData = OppoReflect.readField(activity, "E")
+        val tipStatus = OppoReflect.readFieldString(activity, "F")
+        val currentMac = OppoReflect.readFieldString(activity, "I")
+        val isLocked = OppoReflect.readField(activity, "C") == true
+        val isNfc = OppoReflect.readField(activity, "L") == true
+        return PreservedRunningSession(
+            sessionHolder = sessionHolder,
+            runData = runData,
+            tipStatus = tipStatus,
+            currentMac = currentMac,
+            isLocked = isLocked,
+            isNfc = isNfc,
+        )
+    }
+
+    internal fun restoreRunningSession(activity: Any, preserved: PreservedRunningSession) {
+        val vm = OppoReflect.readField(activity, "u")
+        val manager = vm?.let { OppoReflect.readField(it, "j") }
+        if (preserved.sessionHolder != null) {
+            if (vm != null) {
+                OppoReflect.set(vm, "k", preserved.sessionHolder)
+            }
+            if (manager != null) {
+                synchronized(manager) {
+                    OppoReflect.set(manager, "i", preserved.sessionHolder)
+                }
+            }
+        }
+        if (OppoReflect.readFieldString(activity, "I").isNullOrBlank() && !preserved.currentMac.isNullOrBlank()) {
+            OppoReflect.set(activity, "I", preserved.currentMac)
+        }
+        if (OppoReflect.readField(activity, "E") == null && preserved.runData != null) {
+            OppoReflect.set(activity, "E", preserved.runData)
+        }
+        if (OppoReflect.readFieldString(activity, "F").isNullOrBlank() && !preserved.tipStatus.isNullOrBlank()) {
+            OppoReflect.set(activity, "F", preserved.tipStatus)
+        }
+        if (preserved.isLocked && OppoReflect.readField(activity, "C") != true) {
+            OppoReflect.set(activity, "C", true)
+        }
+        if (preserved.isNfc && OppoReflect.readField(activity, "L") != true) {
+            OppoReflect.set(activity, "L", true)
+        }
+    }
+
+    internal fun retirePreviousRunningActivity(previous: Any) {
+        val vm = runCatching { OppoReflect.readField(previous, "u") }.onFailure {
+            if (it is VirtualMachineError) throw it
+        }.getOrNull()
+        val manager = vm?.let {
+            runCatching { OppoReflect.readField(it, "j") }.onFailure { err ->
+                if (err is VirtualMachineError) throw err
+            }.getOrNull()
+        }
+        if (manager != null) {
+            val observerBindings = arrayOf(
+                "e" to "Q",
+                "d" to "R",
+                "f" to "S",
+            )
+            for ((liveDataMethod, observerField) in observerBindings) {
+                runCatching {
+                    val observer = OppoReflect.readField(previous, observerField) ?: return@runCatching
+                    val liveData = OppoReflect.call(manager, liveDataMethod) ?: return@runCatching
+                    OppoReflect.call(liveData, "removeObserver", observer)
+                }.onFailure {
+                    if (it is VirtualMachineError) throw it
+                    BridgeLog.e("ftms failed detaching previous $observerField observer", it)
+                }
+            }
+        }
+        runCatching {
+            val alarm = OppoReflect.readField(previous, "M")
+            if (alarm != null) {
+                OppoReflect.call(alarm, "e")
+            }
+        }.onFailure {
+            if (it is VirtualMachineError) throw it
+            BridgeLog.e("ftms failed cancelling previous alarm scheduler", it)
+        }
+        runCatching {
+            val dialog = OppoReflect.readField(previous, "H")
+            if (dialog != null && OppoReflect.call(dialog, "isShowing") == true) {
+                OppoReflect.call(dialog, "dismiss")
+            }
+        }.onFailure {
+            if (it is VirtualMachineError) throw it
+            BridgeLog.e("ftms failed dismissing previous dialog", it)
+        }
+        if (previous is Activity) {
+            dismissModePickerDialog(onlyIfActivity = previous)
+            if (isActivityAlive(previous)) {
+                runCatching { previous.finish() }.onFailure {
+                    if (it is VirtualMachineError) throw it
+                    BridgeLog.e("ftms failed finishing previous TreadmillRunningActivity", it)
+                }
+            }
+        } else {
+            runCatching { OppoReflect.call(previous, "finish") }.onFailure {
+                if (it is VirtualMachineError) throw it
+                BridgeLog.e("ftms failed finishing previous running activity fixture", it)
+            }
+        }
+    }
 
     fun install(cl: ClassLoader) {
         val managerClass = XposedApi.findClass(cl, OppoHostContract.TREADMILL_MANAGER)
@@ -434,18 +621,56 @@ object FtmsTreadmillBridgeHook {
             null
         }
 
-        XposedApi.hookBefore(managerClass, "i") { chain ->
-            val manager = chain.thisObject ?: return@hookBefore
-            FtmsSessionRuntime.cancelActiveQrScan()
-            val mac = OppoReflect.readFieldString(manager, "e")
-            val gatt = gattOf(manager)
-            if (gatt != null) {
-                directNotifyHandlers.remove(gatt)
+        XposedApi.hookAll(managerClass, "i") { chain ->
+            if ((destroyingStaleRunningActivityDepth.get() ?: 0) > 0) {
+                BridgeLog.i("ftms suppressed manager.i() during TreadmillRunningActivity.onDestroy()")
+                return@hookAll null
             }
-            FtmsHandshakeCoordinator.cancel(gatt)
-            FtmsSessionRuntime.finishAndSnapshot(mac)
-            WatchHrBridge.setSessionActive(false)
-            stopBleHrs()
+            val manager = chain.thisObject
+            if (manager != null) {
+                FtmsSessionRuntime.cancelActiveQrScan()
+                val mac = OppoReflect.readFieldString(manager, "e")
+                val gatt = gattOf(manager)
+                if (gatt != null) {
+                    directNotifyHandlers.remove(gatt)
+                }
+                FtmsHandshakeCoordinator.cancel(gatt)
+                FtmsSessionRuntime.finishAndSnapshot(mac)
+                WatchHrBridge.setSessionActive(false)
+                stopBleHrs()
+            }
+            chain.proceed()
+        }
+
+        XposedApi.hookAll(runningActivityClass, "onCreate") { chain ->
+            val activity = chain.thisObject as? Activity
+            val previous = activeRunningActivityRef?.get()
+            val preserved = if (
+                activity != null &&
+                previous != null &&
+                previous !== activity &&
+                isActivityAlive(previous)
+            ) {
+                captureRunningSession(previous)
+            } else {
+                null
+            }
+            val result = chain.proceed()
+            if (activity != null) {
+                activeRunningActivityRef = WeakReference(activity)
+                if (preserved != null && previous != null) {
+                    runCatching {
+                        restoreRunningSession(activity, preserved)
+                        retirePreviousRunningActivity(previous)
+                        OppoReflect.call(activity, "l6")
+                        BridgeLog.i("ftms preserved active TreadmillRunningActivity session across duplicate instance")
+                    }.onFailure {
+                        if (it is VirtualMachineError) throw it
+                        BridgeLog.e("ftms restore duplicate TreadmillRunningActivity failed", it)
+                    }
+                }
+            }
+            result
         }
 
         XposedApi.hookAfter(runningActivityClass, "l6") { chain, res ->
@@ -461,11 +686,129 @@ object FtmsTreadmillBridgeHook {
             res
         }
 
-        XposedApi.hookAfter(runningActivityClass, "onDestroy") { chain, res ->
-            (chain.thisObject as? Activity)?.let { activity ->
-                dismissModePickerDialog(onlyIfActivity = activity)
+        XposedApi.hookAll(runningActivityClass, "onDestroy") { chain ->
+            val activity = chain.thisObject as? Activity
+            val currentActive = activeRunningActivityRef?.get()
+            val suppressStop = activity != null && shouldSuppressManagerStopOnDestroy(
+                candidate = activity,
+                currentActive = currentActive,
+                isCurrentActiveAlive = isActivityAlive(currentActive),
+                isChangingConfigurations = activity.isChangingConfigurations && !activity.isFinishing,
+            )
+            if (suppressStop) {
+                destroyingStaleRunningActivityDepth.set((destroyingStaleRunningActivityDepth.get() ?: 0) + 1)
             }
-            res
+            try {
+                chain.proceed()
+            } finally {
+                if (suppressStop) {
+                    destroyingStaleRunningActivityDepth.set(
+                        ((destroyingStaleRunningActivityDepth.get() ?: 1) - 1).coerceAtLeast(0),
+                    )
+                }
+                if (activity != null) {
+                    dismissModePickerDialog(onlyIfActivity = activity)
+                    if (activeRunningActivityRef?.get() === activity) {
+                        activeRunningActivityRef = null
+                    }
+                }
+            }
+        }
+
+        runCatching {
+            val lockNotifHelperClass = XposedApi.findClass(cl, OppoHostContract.LOCK_NOTIFICATION_HELPER)
+            XposedApi.hookAfter(lockNotifHelperClass, "a") { chain, res ->
+                val isTreadmill = chain.args.firstOrNull() as? Boolean ?: false
+                val resultIntent = res as? Intent
+                if (isTreadmill && resultIntent != null) {
+                    return@hookAfter applyTreadmillNotificationReuseFlags(resultIntent)
+                }
+                if (!isTreadmill) {
+                    val service = chain.thisObject?.let { OppoReflect.readField(it, "a") as? Context }
+                    val hasAlive = isActivityAlive(activeRunningActivityRef?.get())
+                    val isLockService = service != null && isLockScreenService(service)
+                    val isTreadmillService = isLockService && isTreadmillLockService(service!!)
+                    if (
+                        service != null &&
+                        shouldRedirectNotificationToTreadmill(
+                            hasAliveRunningActivity = hasAlive,
+                            isLockScreenService = isLockService,
+                            isTreadmillLockService = isTreadmillService,
+                            hasActiveFtmsSession = FtmsSessionRuntime.currentAggregator() != null,
+                            isPhoneSportActive = if (hasAlive && isLockService && !isTreadmillService) {
+                                isPhoneSportActive(cl)
+                            } else {
+                                false
+                            },
+                        )
+                    ) {
+                        BridgeLog.i("ftms redirected LockNotificationHelper intent to TreadmillRunningActivity")
+                        return@hookAfter applyTreadmillNotificationReuseFlags(Intent(service, runningActivityClass))
+                    }
+                }
+                res
+            }
+        }.onFailure {
+            if (it is VirtualMachineError) throw it
+            BridgeLog.e("ftms hook LockNotificationHelper failed", it)
+        }
+
+        runCatching {
+            val phoneCastNotifHelperClass = XposedApi.findClass(cl, OppoHostContract.PHONE_SPORT_CAST_NOTIFICATION_HELPER)
+            XposedApi.hookAll(phoneCastNotifHelperClass, "b") { chain ->
+                val ctx = chain.args.firstOrNull() as? Context
+                val hasAlive = isActivityAlive(activeRunningActivityRef?.get())
+                val isLockService = ctx != null && isLockScreenService(ctx)
+                val isTreadmillService = isLockService && isTreadmillLockService(ctx!!)
+                if (
+                    ctx != null &&
+                    shouldRedirectNotificationToTreadmill(
+                        hasAliveRunningActivity = hasAlive,
+                        isLockScreenService = isLockService,
+                        isTreadmillLockService = isTreadmillService,
+                        hasActiveFtmsSession = FtmsSessionRuntime.currentAggregator() != null,
+                        isPhoneSportActive = if (hasAlive && isLockService && !isTreadmillService) {
+                            isPhoneSportActive(cl)
+                        } else {
+                            false
+                        },
+                    )
+                ) {
+                    val intent = applyTreadmillNotificationReuseFlags(Intent(ctx, runningActivityClass))
+                    BridgeLog.i("ftms redirected live-update notification PendingIntent to TreadmillRunningActivity")
+                    return@hookAll PendingIntent.getActivity(
+                        ctx,
+                        561499,
+                        intent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                    )
+                }
+                chain.proceed()
+            }
+        }.onFailure {
+            if (it is VirtualMachineError) throw it
+            BridgeLog.e("ftms hook PhoneSportCastNotificationHelper failed", it)
+        }
+
+        runCatching {
+            val lockScreenServiceClass = XposedApi.findClass(cl, OppoHostContract.LOCK_SCREEN_SERVICE)
+            XposedApi.hookAll(lockScreenServiceClass, "d") { chain ->
+                val service = chain.thisObject as? Context
+                if (
+                    service != null &&
+                    shouldSkipLockScreenServiceRefresh(
+                        isTreadmillLockService = isTreadmillLockService(service),
+                        hasAliveRunningActivity = isActivityAlive(activeRunningActivityRef?.get()),
+                    )
+                ) {
+                    BridgeLog.i("ftms skipped LockScreenService.d() refresh during active treadmill session")
+                    return@hookAll null
+                }
+                chain.proceed()
+            }
+        }.onFailure {
+            if (it is VirtualMachineError) throw it
+            BridgeLog.e("ftms hook LockScreenService.d() failed", it)
         }
 
         BridgeLog.i("ftms treadmill bridge hook installed")

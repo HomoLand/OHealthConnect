@@ -450,6 +450,7 @@ REQUIRED = {
     },
     'com.heytap.sports.move.treadmill.manager.l': {
         'b(Ljava/lang/String;Z)V',
+        'd()Landroidx/lifecycle/MutableLiveData;',
         'e()Landroidx/lifecycle/MutableLiveData;',
         'f()Landroidx/lifecycle/MutableLiveData;',
         'h()V',
@@ -557,9 +558,28 @@ REQUIRED = {
         'onPreferenceClick(Landroidx/preference/Preference;)Z',
     },
     'com.heytap.sports.move.treadmill.ui.treadmill.TreadmillRunningActivity': {
+        'onCreate(Landroid/os/Bundle;)V',
         'l6()V',
         'r6(Lcom/heytap/sports/move/treadmill/manager/RunData;)V',
         'onDestroy()V',
+    },
+    'com.heytap.sports.move.service.LockScreenService': {
+        'd()V',
+    },
+    'com.heytap.sports.move.service.b': {
+        'a(Z)Landroid/content/Intent;',
+    },
+    'com.heytap.sports.cast.phone.r0': {
+        'b(Landroid/content/Context;)Landroid/app/PendingIntent;',
+    },
+    'com.heytap.health.base.app.d': {
+        'e()V',
+    },
+    'com.heytap.health.sport.moving.d': {
+        'e()Z',
+    },
+    'androidx.lifecycle.LiveData': {
+        'removeObserver(Landroidx/lifecycle/Observer;)V',
     },
 }
 
@@ -774,6 +794,30 @@ REQUIRED_FIELDS = {
     },
     'com.heytap.sports.move.treadmill.ui.treadmill.TreadmillRunningActivity': {
         'B:Landroid/widget/TextView;',
+        'C:Z',
+        'E:Lcom/heytap/sports/move/treadmill/manager/RunData;',
+        'F:Ljava/lang/String;',
+        'H:Landroidx/appcompat/app/AlertDialog;',
+        'I:Ljava/lang/String;',
+        'L:Z',
+        'M:Lcom/heytap/health/base/app/d;',
+        'Q:Lhu0/j;',
+        'R:Lhu0/j;',
+        'S:Lhu0/j;',
+        'u:Lcom/heytap/sports/move/treadmill/ui/treadmill/TreadmillRunningViewModel;',
+    },
+    'com.heytap.sports.move.treadmill.ui.treadmill.TreadmillRunningViewModel': {
+        'j:Lcom/heytap/sports/move/treadmill/manager/l;',
+        'k:Lcom/heytap/sports/move/treadmill/manager/h;',
+    },
+    'com.heytap.sports.move.service.b': {
+        'a:Lcom/heytap/sports/move/service/LockScreenService;',
+    },
+    'com.heytap.sports.move.service.LockScreenService': {
+        'p:Z',
+    },
+    'com.heytap.health.sport.moving.d': {
+        'INSTANCE:Lcom/heytap/health/sport/moving/d;',
     },
     'com.heytap.device.ui.weight.BodyFatScaleBindActivity': {
         'F:Ljava/lang/String;',
