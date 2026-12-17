@@ -41,7 +41,7 @@ internal object MiBeaconProtocol {
         val nonce = address + data.copyOfRange(2, 5) + data.copyOfRange(data.size - 7, data.size - 4)
         val authenticated = data.copyOfRange(offset, data.size - 7) + data.takeLast(4).toByteArray()
         val plain = try {
-            val ccm = CCMBlockCipher(AESEngine.newInstance())
+            val ccm = CCMBlockCipher.newInstance(AESEngine.newInstance())
             ccm.init(false, AEADParameters(KeyParameter(key), 32, nonce, byteArrayOf(0x11)))
             val out = ByteArray(ccm.getOutputSize(authenticated.size))
             val count = ccm.processBytes(authenticated, 0, authenticated.size, out, 0)

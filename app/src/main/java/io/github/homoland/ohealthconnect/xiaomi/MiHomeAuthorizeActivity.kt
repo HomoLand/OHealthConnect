@@ -32,6 +32,7 @@ import android.widget.TextView
 import io.github.homoland.ohealthconnect.BridgeConstants
 import io.github.homoland.ohealthconnect.BridgeLog
 import io.github.homoland.ohealthconnect.R
+import io.github.homoland.ohealthconnect.getParcelableExtraCompat
 import io.github.homoland.ohealthconnect.device.xiaomi.AuthSource
 import io.github.homoland.ohealthconnect.device.xiaomi.ScaleSpec
 import io.github.homoland.ohealthconnect.device.xiaomi.XiaomiModels
@@ -78,8 +79,7 @@ class MiHomeAuthorizeActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        @Suppress("DEPRECATION")
-        val proof = intent.getParcelableExtra<PendingIntent>("caller")
+        val proof = intent.getParcelableExtraCompat("caller", PendingIntent::class.java)
         val hostUid = try {
             packageManager.getApplicationInfo(BridgeConstants.TARGET_PACKAGE, 0).uid
         } catch (_: Exception) {
@@ -118,8 +118,7 @@ class MiHomeAuthorizeActivity : Activity() {
             uri,
             Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION,
         )
-        @Suppress("DEPRECATION")
-        val receiver = intent.getParcelableExtra<ResultReceiver>("ready")
+        val receiver = intent.getParcelableExtraCompat("ready", ResultReceiver::class.java)
         readyReceiver = receiver
         receiver?.send(0, Bundle())
 

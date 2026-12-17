@@ -91,7 +91,7 @@ internal object EcoBleCrypto {
 
     fun aesCcmEncrypt(key: ByteArray, nonce12: ByteArray, plaintext: ByteArray): ByteArray {
         require(key.size == 16 && nonce12.size == 12)
-        val ccm = CCMBlockCipher(AESEngine.newInstance())
+        val ccm = CCMBlockCipher.newInstance(AESEngine.newInstance())
         ccm.init(true, AEADParameters(KeyParameter(key), 32, nonce12, null))
         val out = ByteArray(ccm.getOutputSize(plaintext.size))
         val len = ccm.processBytes(plaintext, 0, plaintext.size, out, 0)
@@ -102,7 +102,7 @@ internal object EcoBleCrypto {
     fun aesCcmDecrypt(key: ByteArray, nonce12: ByteArray, ciphertextWithTag4: ByteArray): ByteArray? {
         if (key.size != 16 || nonce12.size != 12 || ciphertextWithTag4.size < 4) return null
         return try {
-            val ccm = CCMBlockCipher(AESEngine.newInstance())
+            val ccm = CCMBlockCipher.newInstance(AESEngine.newInstance())
             ccm.init(false, AEADParameters(KeyParameter(key), 32, nonce12, null))
             val out = ByteArray(ccm.getOutputSize(ciphertextWithTag4.size))
             val len = ccm.processBytes(ciphertextWithTag4, 0, ciphertextWithTag4.size, out, 0)

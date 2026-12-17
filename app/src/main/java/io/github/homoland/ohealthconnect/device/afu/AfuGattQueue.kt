@@ -11,7 +11,6 @@ internal class AfuGattQueue(
     private val operations = AfuOperationQueue(schedule, onFatalError)
     private var lastReadValue: ByteArray? = null
 
-    @Suppress("DEPRECATION")
     @SuppressLint("MissingPermission")
     fun enqueueRead(characteristic: BluetoothGattCharacteristic, description: String, done: (ByteArray?) -> Unit = {}) {
         operations.enqueue(characteristic, description, {

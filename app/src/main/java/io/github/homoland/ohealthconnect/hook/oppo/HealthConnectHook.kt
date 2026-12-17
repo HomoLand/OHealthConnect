@@ -22,6 +22,7 @@ import android.os.SystemClock
 import io.github.homoland.ohealthconnect.BridgeConstants
 import io.github.homoland.ohealthconnect.BridgeLog
 import io.github.homoland.ohealthconnect.BuildConfig
+import io.github.homoland.ohealthconnect.getParcelableExtraCompat
 import io.github.homoland.ohealthconnect.device.ftms.FtmsUuids
 import io.github.homoland.ohealthconnect.healthconnect.ActiveCalorieEntry
 import io.github.homoland.ohealthconnect.healthconnect.CompanionSyncPayload
@@ -407,8 +408,7 @@ internal object HealthConnectHook {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 if (intent?.action == ACTION_REQUEST_HC_SYNC) {
-                    @Suppress("DEPRECATION")
-                    val proof = intent.getParcelableExtra<PendingIntent>(EXTRA_CALLER_PROOF)
+                    val proof = intent.getParcelableExtraCompat(EXTRA_CALLER_PROOF, PendingIntent::class.java)
                     val fromPkg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) sentFromPackage else null
                     val fromUid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) sentFromUid else android.os.Process.INVALID_UID
                     if (!isValidCallerBroadcast(

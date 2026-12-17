@@ -39,6 +39,7 @@ import android.widget.TextView
 import android.widget.Toast
 import io.github.homoland.ohealthconnect.BridgeConstants
 import io.github.homoland.ohealthconnect.BuildConfig
+import io.github.homoland.ohealthconnect.getParcelableExtraCompat
 import io.github.homoland.ohealthconnect.hook.oppo.HealthConnectHook
 import io.github.homoland.ohealthconnect.ui.AboutActivity
 import io.github.homoland.ohealthconnect.ui.BadgeTone
@@ -195,8 +196,7 @@ class HealthConnectBridgeActivity : Activity() {
             val expectedReqId = activeRequestId ?: return
             val incomingReqId = intent.getStringExtra(HealthConnectSyncStatus.EXTRA_REQUEST_ID)
             if (incomingReqId != expectedReqId) return
-            @Suppress("DEPRECATION")
-            val hostProof = intent.getParcelableExtra<PendingIntent>(HealthConnectHook.EXTRA_HOST_PROOF)
+            val hostProof = intent.getParcelableExtraCompat(HealthConnectHook.EXTRA_HOST_PROOF, PendingIntent::class.java)
             val expectedHostUid = runCatching {
                 packageManager.getApplicationInfo(BridgeConstants.TARGET_PACKAGE, 0).uid
             }.getOrNull() ?: return

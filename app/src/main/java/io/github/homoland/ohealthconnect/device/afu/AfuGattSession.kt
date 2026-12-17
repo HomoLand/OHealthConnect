@@ -93,7 +93,6 @@ internal class AfuGattSession(
             @Suppress("DEPRECATION") val value = characteristic.value?.copyOf() ?: return
             dispatch { handleNotification(value) }
         }
-        @Suppress("OVERRIDE_DEPRECATION")
         override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray) {
             val copy = value.copyOf()
             dispatch { handleNotification(copy) }

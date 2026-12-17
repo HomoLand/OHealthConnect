@@ -45,7 +45,7 @@ class OppoReflectTest {
 
         val prevLocale = java.util.Locale.getDefault()
         try {
-            java.util.Locale.setDefault(java.util.Locale("tr", "TR"))
+            java.util.Locale.setDefault(java.util.Locale.forLanguageTag("tr-TR"))
             OppoReflect.set(fixture, "id", "turkish-ok")
             assertEquals("turkish-ok", fixture.recordedId)
         } finally {
