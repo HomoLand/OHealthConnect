@@ -178,6 +178,6 @@ class OppoBodyComposition(private val classLoader: ClassLoader, private val fact
     }
 
     companion object {
-        const val CAPABILITY = OppoHostContract.BOOHEE_CAPABILITY
+        val CAPABILITY: String get() = OppoHostContract.BOOHEE_CAPABILITY
     }
 }

@@ -27,7 +27,7 @@ interface StandardFtmsPreInitTransport {
  * Guarded pre-subscription state machine for standard FTMS 1.0 devices:
  * 1) Negotiate ATT MTU 247 (so long 0x2ACD/0x2ACE/0x2AD2 frames are not truncated at 20 bytes),
  * 2) Read mandatory Fitness Machine Feature (`0x2ACC`) if readable,
- * then hand back to OPPO Health's `manager.h()` CCCD subscription queue so `cj.b` is never disturbed.
+ * then hand back to OPPO Health's `manager.h()` CCCD subscription queue so `vi.b` is never disturbed.
  */
 class StandardFtmsPreInitMachine(
     private val transport: StandardFtmsPreInitTransport,
@@ -94,10 +94,10 @@ class StandardFtmsPreInitMachine(
                 beginFeatureRead()
             }
         }
+        synchronized(inFlightOps) { inFlightOps.add(InFlightOp.MTU) }
         val dispatched = transport.requestMtu(TARGET_MTU)
-        if (dispatched) {
-            synchronized(inFlightOps) { inFlightOps.add(InFlightOp.MTU) }
-        } else {
+        if (!dispatched) {
+            synchronized(inFlightOps) { inFlightOps.remove(InFlightOp.MTU) }
             cancelTimer()
             if (attempt < MAX_MTU_RETRIES) {
                 transport.log("ftms standard requestMtu=false attempt=$attempt; retrying")
@@ -165,10 +165,10 @@ class StandardFtmsPreInitMachine(
                 finish()
             }
         }
+        synchronized(inFlightOps) { inFlightOps.add(InFlightOp.READ_FEATURE) }
         val dispatched = transport.readFeatureCharacteristic()
-        if (dispatched) {
-            synchronized(inFlightOps) { inFlightOps.add(InFlightOp.READ_FEATURE) }
-        } else {
+        if (!dispatched) {
+            synchronized(inFlightOps) { inFlightOps.remove(InFlightOp.READ_FEATURE) }
             cancelTimer()
             if (attempt < MAX_READ_RETRIES) {
                 armTimeout(READ_RETRY_DELAY_MS) {

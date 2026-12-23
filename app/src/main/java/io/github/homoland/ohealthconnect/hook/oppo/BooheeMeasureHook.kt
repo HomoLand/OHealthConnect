@@ -9,56 +9,97 @@ import io.github.homoland.ohealthconnect.device.DeviceRegistry
 import io.github.homoland.ohealthconnect.hook.XposedApi
 import io.github.homoland.ohealthconnect.store.BridgeBindingStore
 import java.lang.ref.WeakReference
+import java.lang.reflect.InvocationTargetException
+import java.lang.reflect.Method
+import java.lang.reflect.Proxy
 
 object BooheeMeasureHook {
+    internal fun isPermDeniedMethodResolved(
+        snapshot: HostContractSnapshot = OppoHostContract.current,
+    ): Boolean = "permCallbackDeniedMethod" !in snapshot.missingSymbols &&
+        "dex:permCallbackDeniedMethod" !in snapshot.missingSymbols
+
+    internal fun isPermGrantedMethod(method: Method, deniedMethod: String): Boolean =
+        !method.isDefault &&
+            method.parameterCount == 0 &&
+            method.returnType == Void.TYPE &&
+            method.name != deniedMethod
+
+    internal fun isPermGrantedMethod(
+        method: Method,
+        deniedMethod: String,
+        snapshot: HostContractSnapshot,
+    ): Boolean = isPermDeniedMethodResolved(snapshot) && isPermGrantedMethod(method, deniedMethod)
+
     fun install(cl: ClassLoader) {
-        val callableClass = XposedApi.findClass(cl, OppoHostContract.MEASURE_ENTRY_CALLABLE)
+        if (!isPermDeniedMethodResolved()) {
+            BridgeLog.e("skipping BooheeMeasureHook: permCallbackDeniedMethod unresolved in host contract")
+            return
+        }
+        val permHelperClass = XposedApi.findClass(cl, OppoHostContract.PERM_HELPER)
+        val permCallbackIface = cl.loadClass(OppoHostContract.PERM_CALLBACK_INTERFACE)
         val activityClass = XposedApi.findClass(cl, OppoHostContract.BODY_FAT_MEASURE_ACTIVITY)
-        XposedApi.hookAll(callableClass, "h") { chain ->
-            val callable = chain.thisObject
-            val target = callable?.let { OppoReflect.readField(it, "j") }
-            if (target != null && activityClass.isInstance(target)) {
-                val context = OppoReflect.context()
-                val account = runCatching { OppoAccount.key(cl) }.getOrNull()
-                if (context != null && account != null) {
-                    val matchedMac = patchMeasureIntent(cl, target, context, account)
-                    val matchedModel = matchedMac?.let { BridgeBindingStore.model(context, account, it) }
-                    val matchedDriver = matchedModel?.let(DeviceRegistry::byModel)
-                    if (matchedMac != null) {
-                        matchedDriver?.prepareHandoffToMeasure(matchedMac)
-                    }
-                }
+        XposedApi.hookBefore(permHelperClass, "g") { chain ->
+            val helper = chain.thisObject ?: return@hookBefore
+            val target = OppoReflect.readField(helper, "a") as? Activity ?: return@hookBefore
+            if (!activityClass.isInstance(target)) return@hookBefore
+            val origCallback = OppoReflect.readField(helper, "c") ?: return@hookBefore
+            if (Proxy.isProxyClass(origCallback.javaClass)) return@hookBefore
+            if (!isPermDeniedMethodResolved()) {
+                BridgeLog.e("skipping BooheeMeasureHook perm callback wrap: permCallbackDeniedMethod unresolved in host contract")
+                return@hookBefore
             }
-            val res = chain.proceed()
-            if (target != null && activityClass.isInstance(target)) {
-                val vm = OppoReflect.readField(target, "l")
-                val targetMac = vm?.let { OppoReflect.readFieldString(it, "u") }
-                val context = OppoReflect.context()
-                val account = runCatching { OppoAccount.key(cl) }.getOrNull()
-                if (targetMac != null && context != null && account != null) {
-                    val model = BridgeBindingStore.model(context, account, targetMac)
-                    val driver = model?.let(DeviceRegistry::byModel)
-                    if (model != null && driver != null) {
-                        val userTag = OppoReflect.readFieldString(vm, "v")
-                        val activityRef = WeakReference(target as Activity)
-                        val vmRef = WeakReference(vm)
-                        OppoReflect.postMain {
-                            startBridgeMeasure(
-                                cl = cl,
-                                context = context,
-                                account = account,
-                                mac = targetMac,
-                                userTag = userTag,
-                                model = model,
-                                driver = driver,
-                                activityRef = activityRef,
-                                vmRef = vmRef,
-                            )
+            val deniedMethod = OppoHostContract.PERM_CALLBACK_DENIED_METHOD
+            val wrappedCallback = OppoReflect.newProxy(cl, permCallbackIface) { method, args ->
+                val isGranted = isPermGrantedMethod(method, deniedMethod, OppoHostContract.current)
+                if (isGranted) {
+                    val context = OppoReflect.context()
+                    val account = runCatching { OppoAccount.key(cl) }.getOrNull()
+                    if (context != null && account != null) {
+                        val matchedMac = patchMeasureIntent(cl, target, context, account)
+                        val matchedModel = matchedMac?.let { BridgeBindingStore.model(context, account, it) }
+                        val matchedDriver = matchedModel?.let(DeviceRegistry::byModel)
+                        if (matchedMac != null) {
+                            matchedDriver?.prepareHandoffToMeasure(matchedMac)
                         }
                     }
                 }
+                val result = try {
+                    method.invoke(origCallback, *(args ?: emptyArray()))
+                } catch (e: InvocationTargetException) {
+                    throw e.targetException
+                }
+                if (isGranted && !target.isFinishing && !target.isDestroyed) {
+                    val vm = OppoReflect.readField(target, "l")
+                    val targetMac = vm?.let { OppoReflect.readFieldString(it, "u") }
+                    val context = OppoReflect.context()
+                    val account = runCatching { OppoAccount.key(cl) }.getOrNull()
+                    if (targetMac != null && context != null && account != null) {
+                        val model = BridgeBindingStore.model(context, account, targetMac)
+                        val driver = model?.let(DeviceRegistry::byModel)
+                        if (model != null && driver != null) {
+                            val userTag = OppoReflect.readFieldString(vm, "v")
+                            val activityRef = WeakReference(target)
+                            val vmRef = WeakReference(vm)
+                            OppoReflect.postMain {
+                                startBridgeMeasure(
+                                    cl = cl,
+                                    context = context,
+                                    account = account,
+                                    mac = targetMac,
+                                    userTag = userTag,
+                                    model = model,
+                                    driver = driver,
+                                    activityRef = activityRef,
+                                    vmRef = vmRef,
+                                )
+                            }
+                        }
+                    }
+                }
+                result
             }
-            res
+            OppoReflect.set(helper, "c", wrappedCallback)
         }
         HookInstallState.measure = true
     }
@@ -153,7 +194,7 @@ object BooheeMeasureHook {
                         } catch (err: Exception) {
                             BridgeLog.e("bridge measure final callback failed", err)
                             runCatching {
-                                listener?.let { OppoReflect.callFirst(it, listOf("z", "v"), err.message ?: "measure failed") }
+                                listener?.let { OppoReflect.callFirst(it, listOf(OppoHostContract.BOOHEE_MEASURE_ERROR_METHOD), err.message ?: "measure failed") }
                             }
                         } finally {
                             ticket.active = false
@@ -173,7 +214,7 @@ object BooheeMeasureHook {
                 { error ->
                     if (ticket.valid(cl)) {
                         try {
-                            listener?.let { OppoReflect.callFirst(it, listOf("z", "v"), error.message ?: "measure failed") }
+                            listener?.let { OppoReflect.callFirst(it, listOf(OppoHostContract.BOOHEE_MEASURE_ERROR_METHOD), error.message ?: "measure failed") }
                         } catch (err: Exception) {
                             BridgeLog.e("bridge measure error callback failed", err)
                         } finally {
@@ -186,7 +227,9 @@ object BooheeMeasureHook {
         } catch (error: Exception) {
             OppoAfuRuntime.stopMeasure()
             BridgeLog.e("bridge measure preparation failed", error)
-            listener?.let { OppoReflect.callFirst(it, listOf("z", "v"), error.message ?: "measure failed") }
+            runCatching {
+                listener?.let { OppoReflect.callFirst(it, listOf(OppoHostContract.BOOHEE_MEASURE_ERROR_METHOD), error.message ?: "measure failed") }
+            }
         }
     }
 

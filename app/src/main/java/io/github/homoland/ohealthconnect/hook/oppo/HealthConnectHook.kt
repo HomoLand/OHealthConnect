@@ -338,7 +338,7 @@ internal object HealthConnectHook {
         }
 
         val serviceClass = XposedApi.findClass(cl, OppoHostContract.WEIGHT_SCALE_SERVICE_IMPL)
-        XposedApi.hookAfter(serviceClass, "q0") { _, result ->
+        XposedApi.hookAfter(serviceClass, OppoHostContract.WEIGHT_SCALE_CLAIM_METHOD) { _, result ->
             runCatching {
                 if (result != null) scheduleSingleScaleRecord(cl, result)
             }.onFailure { err ->

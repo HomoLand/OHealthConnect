@@ -12,7 +12,7 @@ object FtmsPersistenceHook {
     fun install(cl: ClassLoader) {
         val managerClass = XposedApi.findClass(cl, OppoHostContract.RUN_DATA_MANAGER)
 
-        XposedApi.hookAfter(managerClass, "b") { chain, res ->
+        XposedApi.hookAfter(managerClass, OppoHostContract.RUN_DATA_ONE_TIME_SPORT_METHOD) { chain, res ->
             val sport = res ?: return@hookAfter res
             val runSession = chain.args.firstOrNull() ?: return@hookAfter res
             runCatching {
@@ -46,7 +46,7 @@ object FtmsPersistenceHook {
             sport
         }
 
-        XposedApi.hookAfter(managerClass, "a") { chain, res ->
+        XposedApi.hookAfter(managerClass, OppoHostContract.RUN_DATA_DETAIL_METHOD) { chain, res ->
             val detail = res ?: return@hookAfter res
             val runSession = chain.args.getOrNull(0) ?: return@hookAfter res
             runCatching {

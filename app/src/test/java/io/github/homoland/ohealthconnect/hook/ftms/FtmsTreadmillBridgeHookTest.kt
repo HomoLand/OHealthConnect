@@ -22,7 +22,7 @@ class FtmsTreadmillBridgeHookTest {
         }
     }
 
-    /** Mirrors R8-stripped `wr.d extends ej.e` where neither `([B)` nor `()` constructor exists. */
+    /** Mirrors R8-stripped `pr.d extends xi.e` where neither `([B)` nor `()` constructor exists. */
     class StrippedExtData private constructor(@Suppress("UNUSED_PARAMETER") unused: Int) : BaseExtData(ByteArray(0))
 
     class DirectExtData(bytes: ByteArray) : BaseExtData(bytes)
@@ -399,5 +399,42 @@ class FtmsTreadmillBridgeHookTest {
         FtmsTreadmillBridgeHook.retirePreviousRunningActivity(previousWithHiddenDialog)
         assertEquals(0, hiddenDialog.dismissCount)
         assertEquals(1, previousWithHiddenDialog.finishCount)
+    }
+
+    class RecordingPostValueLiveData {
+        val posted = mutableListOf<Any?>()
+        fun postValue(value: Any?) {
+            posted += value
+        }
+    }
+
+    class ConnectManagerFixture(
+        @JvmField var a: Any? = null,
+        @JvmField var c: Int = 1,
+        @JvmField var g: RecordingPostValueLiveData? = RecordingPostValueLiveData(),
+    )
+
+    @Test
+    fun connectCallbackGuardsIgnoreStaleClientAndHandleNullResultSafely() {
+        val oldClient = Any()
+        val newClient = Any()
+        val manager = ConnectManagerFixture(a = oldClient, c = 2)
+
+        assertFalse(FtmsTreadmillBridgeHook.shouldIgnoreStaleConnectCallback(manager, oldClient))
+        assertFalse(FtmsTreadmillBridgeHook.shouldIgnoreStaleConnectCallback(manager, null))
+
+        // After manager.b() swaps manager.a, callbacks for oldClient must be ignored.
+        manager.a = newClient
+        assertTrue(FtmsTreadmillBridgeHook.shouldIgnoreStaleConnectCallback(manager, oldClient))
+
+        // Non-null result is not intercepted.
+        assertFalse(FtmsTreadmillBridgeHook.handleNullConnectResult(manager, Any()))
+        assertEquals(2, manager.c)
+        assertTrue(manager.g!!.posted.isEmpty())
+
+        // Null result resets manager.c = 0 and posts 0 to manager.g instead of NPEing origCb.
+        assertTrue(FtmsTreadmillBridgeHook.handleNullConnectResult(manager, null))
+        assertEquals(0, manager.c)
+        assertEquals(listOf<Any?>(0), manager.g!!.posted)
     }
 }

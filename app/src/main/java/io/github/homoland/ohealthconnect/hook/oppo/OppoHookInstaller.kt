@@ -8,6 +8,7 @@ import io.github.homoland.ohealthconnect.hook.ftms.FtmsPersistenceHook
 import io.github.homoland.ohealthconnect.hook.ftms.FtmsScanFilterHook
 import io.github.homoland.ohealthconnect.hook.ftms.FtmsTreadmillBridgeHook
 import io.github.homoland.ohealthconnect.hook.ftms.watch.WatchHrBridge
+import java.io.File
 
 internal object HookProcessPolicy {
     enum class ProcessRole {
@@ -26,12 +27,30 @@ internal object HookProcessPolicy {
 }
 
 object OppoHookInstaller {
-    fun install(cl: ClassLoader, explicitProcessName: String? = null) {
+    fun install(
+        cl: ClassLoader,
+        explicitProcessName: String? = null,
+        apkPath: String? = null,
+        cacheDir: File? = null,
+    ) {
         val processName = explicitProcessName?.takeIf { it.isNotBlank() }
             ?: runCatching { Application.getProcessName() }.getOrNull()?.takeIf { it.isNotBlank() }
             ?: readProcCmdline()
         val role = HookProcessPolicy.classify(processName)
         BridgeLog.i("process=${processName ?: "unknown"} role=${role.name}")
+        if (role == HookProcessPolicy.ProcessRole.MAIN || role == HookProcessPolicy.ProcessRole.SPORT_DAEMON) {
+            runCatching {
+                HostContractResolver.initialize(
+                    cl = cl,
+                    apkPath = apkPath,
+                    cacheDir = cacheDir,
+                    skipDexScan = role == HookProcessPolicy.ProcessRole.SPORT_DAEMON,
+                )
+            }.onFailure {
+                if (it is VirtualMachineError) throw it
+                BridgeLog.e("host contract resolver failed; continuing with defaults", it)
+            }
+        }
         when (role) {
             HookProcessPolicy.ProcessRole.MAIN -> {
                 install("lifecycle") { OppoAfuLifecycleHook.install(cl) }

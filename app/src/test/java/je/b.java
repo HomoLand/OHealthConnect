@@ -1,4 +1,4 @@
-package qe;
+package je;
 
 public interface b {
     void onLoginSuccess();

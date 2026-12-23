@@ -9,7 +9,7 @@ object BooheeSearchHook {
 
     fun install(cl: ClassLoader) {
         val clazz = XposedApi.findClass(cl, OppoHostContract.BOOHEE_SCALE_BINDER)
-        XposedApi.hookAll(clazz, "d") { chain ->
+        XposedApi.hookAll(clazz, OppoHostContract.BOOHEE_BINDER_SEARCH_METHOD) { chain ->
             val args = chain.args
             if (args.size != 3) return@hookAll chain.proceed()
             val binder = chain.thisObject ?: return@hookAll chain.proceed()

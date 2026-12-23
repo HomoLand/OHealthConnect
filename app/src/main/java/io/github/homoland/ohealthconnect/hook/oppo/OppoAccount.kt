@@ -5,7 +5,7 @@ import java.security.MessageDigest
 internal object OppoAccount {
     fun manager(cl: ClassLoader): Any {
         val gateway = cl.loadClass(OppoHostContract.ACCOUNT_GATEWAY)
-        return gateway.getMethod("p").invoke(null) ?: error("OPPO account unavailable")
+        return gateway.getMethod(OppoHostContract.ACCOUNT_GATEWAY_METHOD).invoke(null) ?: error("OPPO account unavailable")
     }
 
     fun key(cl: ClassLoader): String {

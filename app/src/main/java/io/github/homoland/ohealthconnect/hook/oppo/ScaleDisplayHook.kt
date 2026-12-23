@@ -192,7 +192,7 @@ internal object ScaleDisplayHook {
             null
         }
 
-        BridgeLog.i("scale display hooks installed (6.13.2)")
+        BridgeLog.i("scale display hooks installed (${OppoHostContract.current.profileId})")
     }
 
     private fun patchDeviceInfoIntent(cl: ClassLoader, activity: Activity) {

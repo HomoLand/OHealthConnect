@@ -1144,7 +1144,7 @@ class HealthConnectBridgeActivity : Activity() {
         val hostInfo = hostVersionInfo ?: ModuleMetadata.readHostVersionInfo(this).also { hostVersionInfo = it }
         val compactVersion = ModuleMetadata.compactVersionName(BuildConfig.VERSION_NAME)
         val (aboutSubtitle, aboutBadge, aboutTone) = when (hostInfo.status) {
-            HostCompatStatus.MISMATCH -> Triple("OPPO 健康版本与适配基线不同", "版本不同", BadgeTone.WARN)
+            HostCompatStatus.MISMATCH -> Triple("OPPO 健康版本未验证，将尝试动态适配", "未验证", BadgeTone.WARN)
             HostCompatStatus.NOT_INSTALLED -> Triple("未检测到 OPPO 健康", "未安装", BadgeTone.WARN)
             HostCompatStatus.MATCHED,
             HostCompatStatus.MINOR_DIFF,

@@ -8,7 +8,7 @@ import io.github.homoland.ohealthconnect.store.BridgeBindingStore
 object BooheeBindHook {
     fun install(cl: ClassLoader) {
         val binderClass = XposedApi.findClass(cl, OppoHostContract.BOOHEE_SCALE_BINDER)
-        XposedApi.hookAll(binderClass, "a") { chain ->
+        XposedApi.hookAll(binderClass, OppoHostContract.BOOHEE_BINDER_BIND_METHOD) { chain ->
             val args = chain.args
             if (args.size != 3) return@hookAll chain.proceed()
             val binder = chain.thisObject ?: return@hookAll chain.proceed()
@@ -85,16 +85,27 @@ object BooheeBindHook {
     private fun notifyBindSuccess(cl: ClassLoader, binder: Any, device: Any, onSuccess: Any, onFail: Any) {
         val adapter = runCatching {
             val clazz = cl.loadClass(OppoHostContract.BIND_CALLBACK_ADAPTER)
-            val ctor = clazz.getConstructor(
-                Any::class.java,
-                Int::class.javaPrimitiveType,
-                Any::class.java,
-                Any::class.java,
-            )
-            ctor.newInstance(binder, 4, onSuccess, onFail)
+            val directCtor = runCatching {
+                clazz.getConstructor(
+                    Any::class.java,
+                    Int::class.javaPrimitiveType,
+                    Any::class.java,
+                    Any::class.java,
+                )
+            }.getOrNull()
+            if (directCtor != null) {
+                directCtor.newInstance(binder, 4, onSuccess, onFail)
+            } else {
+                OppoReflect.allocateInstance(clazz).also { inst ->
+                    OppoReflect.set(inst, "i", 4)
+                    OppoReflect.set(inst, "j", binder)
+                    OppoReflect.set(inst, "k", onSuccess)
+                    OppoReflect.set(inst, "l", onFail)
+                }
+            }
         }.getOrNull()
         if (adapter != null) {
-            OppoReflect.call(adapter, "N0", device)
+            OppoReflect.call(adapter, OppoHostContract.BIND_CALLBACK_SUCCESS_METHOD, device)
         } else {
             OppoReflect.call(onSuccess, "invoke", device)
         }

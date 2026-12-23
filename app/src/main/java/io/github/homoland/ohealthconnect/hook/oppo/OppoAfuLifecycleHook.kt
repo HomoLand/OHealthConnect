@@ -1,5 +1,6 @@
 package io.github.homoland.ohealthconnect.hook.oppo
 
+import io.github.homoland.ohealthconnect.BridgeLog
 import io.github.homoland.ohealthconnect.device.xiaomi.XiaomiModels
 import io.github.homoland.ohealthconnect.hook.XposedApi
 import io.github.homoland.ohealthconnect.store.BridgeBindingStore
@@ -13,17 +14,45 @@ internal object OppoAfuLifecycleHook {
     private val ipcExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "OHB-Scale-Unbind").apply { isDaemon = true }
     }
+
+    internal fun shouldHookBinderMethod(
+        methodKey: String,
+        snapshot: HostContractSnapshot = OppoHostContract.current,
+    ): Boolean = methodKey !in snapshot.missingSymbols && "dex:$methodKey" !in snapshot.missingSymbols
+
+    internal fun shouldRegisterLoginListener(
+        snapshot: HostContractSnapshot = OppoHostContract.current,
+    ): Boolean {
+        val missing = snapshot.missingSymbols
+        return "accountAddListenerMethod" !in missing &&
+            "loginListener" !in missing &&
+            "dex:accountAddListenerMethod" !in missing
+    }
+
     fun install(cl: ClassLoader) {
         val binder = XposedApi.findClass(cl, OppoHostContract.BOOHEE_SCALE_BINDER)
-        for (name in listOf("stopSearch", "c", "release")) {
+        val searchCancelMethods = buildList {
+            add("stopSearch")
+            if (shouldHookBinderMethod("booheeBinderEndSearchMethod")) {
+                add(OppoHostContract.BOOHEE_BINDER_END_SEARCH_METHOD)
+            } else {
+                BridgeLog.e("skipping booheeBinderEndSearchMethod hook: unresolved in host contract")
+            }
+            add("release")
+        }.distinct()
+        for (name in searchCancelMethods) {
             XposedApi.hookBefore(binder, name) { chain ->
                 val target = chain.thisObject ?: return@hookBefore
                 OppoReflect.postMain { OppoAfuRuntime.scans.remove(target)?.cancel() }
             }
         }
-        XposedApi.hookBefore(binder, "b") {
-            val current = OppoAfuRuntime.bind ?: return@hookBefore
-            OppoReflect.postMain { if (OppoAfuRuntime.bind === current) OppoAfuRuntime.stopBind() }
+        if (shouldHookBinderMethod("booheeBinderCancelBindMethod")) {
+            XposedApi.hookBefore(binder, OppoHostContract.BOOHEE_BINDER_CANCEL_BIND_METHOD) {
+                val current = OppoAfuRuntime.bind ?: return@hookBefore
+                OppoReflect.postMain { if (OppoAfuRuntime.bind === current) OppoAfuRuntime.stopBind() }
+            }
+        } else {
+            BridgeLog.e("skipping booheeBinderCancelBindMethod hook: unresolved in host contract")
         }
         XposedApi.hookBefore(binder, "release") {
             val current = OppoAfuRuntime.bind ?: return@hookBefore
@@ -46,29 +75,37 @@ internal object OppoAfuLifecycleHook {
             OppoReflect.postMain { remove(cl, mac) }
         }
 
-        val gateway = XposedApi.findClass(cl, OppoHostContract.ACCOUNT_GATEWAY)
-        val observed = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
-        XposedApi.hookAfter(gateway, "p") { _, account ->
-            if (account == null) return@hookAfter null
-            synchronized(observed) {
-                if (observed.add(account)) {
-                    val listenerType = cl.loadClass(OppoHostContract.LOGIN_LISTENER)
-                    val listener = Proxy.newProxyInstance(cl, arrayOf(listenerType)) { proxy, method, args ->
-                        when (method.name) {
-                            "onLoginSuccess", "onLogout" -> {
-                                OppoReflect.postMain { OppoAfuRuntime.stopAll() }
-                                null
+        if (!shouldRegisterLoginListener()) {
+            BridgeLog.e("skipping IAccount login listener registration: accountAddListenerMethod or loginListener unresolved in host contract")
+        } else {
+            val gateway = XposedApi.findClass(cl, OppoHostContract.ACCOUNT_GATEWAY)
+            val observed = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+            XposedApi.hookAfter(gateway, OppoHostContract.ACCOUNT_GATEWAY_METHOD) { _, account ->
+                if (account == null) return@hookAfter null
+                synchronized(observed) {
+                    if (observed.add(account)) {
+                        runCatching {
+                            val listenerType = cl.loadClass(OppoHostContract.LOGIN_LISTENER)
+                            val listener = Proxy.newProxyInstance(cl, arrayOf(listenerType)) { proxy, method, args ->
+                                when (method.name) {
+                                    "onLoginSuccess", "onLogout" -> {
+                                        OppoReflect.postMain { OppoAfuRuntime.stopAll() }
+                                        null
+                                    }
+                                    "hashCode" -> System.identityHashCode(proxy)
+                                    "equals" -> proxy === args?.firstOrNull()
+                                    "toString" -> "ScaleBridge account lifecycle listener"
+                                    else -> null
+                                }
                             }
-                            "hashCode" -> System.identityHashCode(proxy)
-                            "equals" -> proxy === args?.firstOrNull()
-                            "toString" -> "ScaleBridge account lifecycle listener"
-                            else -> null
+                            OppoReflect.call(account, OppoHostContract.ACCOUNT_ADD_LISTENER_METHOD, listener)
+                        }.onFailure { err ->
+                            BridgeLog.e("failed to register IAccount login listener", err)
                         }
                     }
-                    OppoReflect.call(account, "e", listener)
                 }
+                account
             }
-            account
         }
         HookInstallState.lifecycle = true
     }

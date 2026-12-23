@@ -17,6 +17,7 @@ internal data class HostVersionInfo(
     val installedVersionCode: Long?,
     val targetVersion: String,
     val status: HostCompatStatus,
+    val verifiedVersions: List<String> = BridgeConstants.VERIFIED_VERSIONS,
 )
 
 internal object ModuleMetadata {
@@ -27,18 +28,42 @@ internal object ModuleMetadata {
 
     fun classifyHostCompatibility(
         installedVersionName: String?,
-        targetVersion: String = BridgeConstants.TARGET_VERSION,
+        targetVersion: String,
+    ): HostCompatStatus = classifyHostCompatibility(installedVersionName, listOf(targetVersion))
+
+    fun classifyHostCompatibility(
+        installedVersionName: String?,
+        verifiedVersions: List<String> = BridgeConstants.VERIFIED_VERSIONS,
     ): HostCompatStatus {
         val installed = installedVersionName?.trim()?.takeIf { it.isNotEmpty() } ?: return HostCompatStatus.NOT_INSTALLED
-        val target = targetVersion.trim()
-        if (installed == target) return HostCompatStatus.MATCHED
-        val installedMajor = installed.substringBefore('_').trim()
-        val targetMajor = target.substringBefore('_').trim()
-        if (installedMajor.isNotEmpty() && installedMajor == targetMajor) {
+        val normalized = verifiedVersions.map { it.trim() }.filter { it.isNotEmpty() }
+        if (normalized.any { it == installed }) return HostCompatStatus.MATCHED
+        val installedSeries = majorMinorOf(installed)
+        if (installedSeries != null && normalized.any { majorMinorOf(it) == installedSeries }) {
             return HostCompatStatus.MINOR_DIFF
         }
         return HostCompatStatus.MISMATCH
     }
+
+    private fun majorMinorOf(versionName: String): String? {
+        val clean = versionName.substringBefore('_').trim()
+        val parts = clean.split('.')
+        return if (parts.size >= 2 &&
+            parts[0].isNotEmpty() && parts[1].isNotEmpty() &&
+            parts[0].all(Char::isDigit) && parts[1].all(Char::isDigit)
+        ) {
+            "${parts[0]}.${parts[1]}"
+        } else {
+            null
+        }
+    }
+
+    fun formatVerifiedSummary(verifiedVersions: List<String> = BridgeConstants.VERIFIED_VERSIONS): String =
+        verifiedVersions
+            .map { it.substringBefore('_').trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .joinToString(" / ")
 
     fun readHostVersionInfo(context: Context): HostVersionInfo {
         val pkgInfo = runCatching {
@@ -53,7 +78,8 @@ internal object ModuleMetadata {
             installedVersionName = installedName,
             installedVersionCode = installedCode,
             targetVersion = BridgeConstants.TARGET_VERSION,
-            status = classifyHostCompatibility(installedName, BridgeConstants.TARGET_VERSION),
+            status = classifyHostCompatibility(installedName, BridgeConstants.VERIFIED_VERSIONS),
+            verifiedVersions = BridgeConstants.VERIFIED_VERSIONS,
         )
     }
 
@@ -88,20 +114,23 @@ internal object ModuleMetadata {
         } else {
             "$moduleVersionCode"
         }
-        val hostInstalled = hostInfo.installedVersionName?.let { ver ->
+        val normalizedInstalled = hostInfo.installedVersionName?.trim()?.takeIf { it.isNotEmpty() }
+        val hostInstalled = normalizedInstalled?.let { ver ->
             val codePart = hostInfo.installedVersionCode?.let { " ($it)" }.orEmpty()
             "$ver$codePart"
         } ?: "未安装"
         val compatLabel = when (hostInfo.status) {
-            HostCompatStatus.MATCHED -> "完全匹配"
-            HostCompatStatus.MINOR_DIFF -> "主版本一致"
-            HostCompatStatus.MISMATCH -> "版本不同"
+            HostCompatStatus.MATCHED -> "已验证"
+            HostCompatStatus.MINOR_DIFF -> "同系列动态适配"
+            HostCompatStatus.MISMATCH -> "跨版本动态适配"
             HostCompatStatus.NOT_INSTALLED -> "未安装"
         }
+        val verifiedSummary = formatVerifiedSummary(hostInfo.verifiedVersions)
+            .ifEmpty { hostInfo.targetVersion.ifBlank { "无" } }
         return buildString {
             appendLine("模块版本: v$moduleVersionName ($versionSuffix)")
             appendLine("OPPO 健康: $hostInstalled [$compatLabel]")
-            appendLine("适配基线: ${hostInfo.targetVersion}")
+            appendLine("已验证基线: $verifiedSummary（其余版本自动动态适配，默认 ${hostInfo.targetVersion}）")
             appendLine("系统版本: Android $androidRelease (API $sdkInt)")
             append("设备型号: $deviceModel")
         }

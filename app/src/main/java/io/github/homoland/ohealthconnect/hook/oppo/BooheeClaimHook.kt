@@ -22,7 +22,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 1. Preserves precomputed 8-electrode body composition when claiming unclaimed records
- *    (`WeightScaleServiceImpl.q0` returns `null` without Boohee raw impedance).
+ *    (`WeightScaleServiceImpl.u0` returns `null` without Boohee raw impedance).
  * 2. Syncs recent online cloud history for bound Xiaomi 8-electrode scales when opening
  *    「待认领数据」 (`BodyFatUnclaimedViewModel.t`), so offline measurements can be claimed directly.
  */
@@ -54,7 +54,7 @@ internal object BooheeClaimHook {
         }
 
         val serviceImpl = XposedApi.findClass(cl, OppoHostContract.WEIGHT_SCALE_SERVICE_IMPL)
-        XposedApi.hookAfter(serviceImpl, "q0") { chain, result ->
+        XposedApi.hookAfter(serviceImpl, OppoHostContract.WEIGHT_SCALE_CLAIM_METHOD) { chain, result ->
             if (result != null || chain.args.size != 2) return@hookAfter result
             val item = chain.getArg(0) ?: return@hookAfter null
             val ownerUserTagId = (chain.getArg(1) as? String)?.takeIf { it.isNotBlank() } ?: return@hookAfter null
@@ -113,7 +113,7 @@ internal object BooheeClaimHook {
             result
         }
 
-        BridgeLog.i("claim hook installed (6.13.2)")
+        BridgeLog.i("claim hook installed (${OppoHostContract.current.profileId})")
     }
 
     private fun onImportInsertFinished(

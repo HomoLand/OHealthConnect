@@ -1,4 +1,4 @@
-package oq;
+package hq;
 
 public class a {
     public String deviceName, deviceUniqueId, id, mac, model, manufacturer;

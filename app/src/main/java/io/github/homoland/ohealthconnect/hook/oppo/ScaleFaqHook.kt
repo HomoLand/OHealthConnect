@@ -29,7 +29,7 @@ internal object ScaleFaqHook {
             }
             Unit
         }
-        BridgeLog.i("scale FAQ hook installed (6.13.2)")
+        BridgeLog.i("scale FAQ hook installed (${OppoHostContract.current.profileId})")
     }
 
     private fun enhanceFaq(cl: ClassLoader, activity: Activity) {

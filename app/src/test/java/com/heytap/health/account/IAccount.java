@@ -1,6 +1,6 @@
 package com.heytap.health.account;
 
-import qe.b;
+import je.b;
 
 public class IAccount {
     public String ssoid = "fixture-account-A";
@@ -9,6 +9,11 @@ public class IAccount {
         return ssoid;
     }
 
+    /** removeLoginListener in OPPO Health 6.13.3 (renamed from e -> h in jadx). */
     public void e(b listener) {
+    }
+
+    /** addLoginListener in OPPO Health 6.13.3. */
+    public void f(b listener) {
     }
 }

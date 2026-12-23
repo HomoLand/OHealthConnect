@@ -56,7 +56,9 @@ object FtmsCatalogHook {
         if (modelIds != null && FtmsUuids.FTMS_GENERIC_MODEL !in modelIds) {
             modelIds.add(FtmsUuids.FTMS_GENERIC_MODEL)
         }
-        whitelistExtended.set(true)
+        if (beans != null && types != null && modelIds != null) {
+            whitelistExtended.set(true)
+        }
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -107,7 +109,7 @@ object FtmsCatalogHook {
             return
         }
         val vm = OppoReflect.call(fragment, "U") ?: return
-        val rsp = OppoReflect.call(vm, "z") ?: return
+        val rsp = OppoReflect.call(vm, OppoHostContract.BASIC_STATE_VM_DATA_METHOD) ?: return
         val modelsList = OppoReflect.readField(rsp, "modelsList") as? List<*> ?: return
 
         val alreadyExists = modelsList.filterNotNull().any { cat ->

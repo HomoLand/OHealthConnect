@@ -153,27 +153,32 @@ class ModuleUpdateAndMetadataTest {
     fun hostCompatibilityClassificationAndDiagnostics() {
         assertEquals(
             HostCompatStatus.MATCHED,
-            ModuleMetadata.classifyHostCompatibility(BridgeConstants.TARGET_VERSION, BridgeConstants.TARGET_VERSION),
+            ModuleMetadata.classifyHostCompatibility("6.13.3_cca23a1_261221", BridgeConstants.VERIFIED_VERSIONS),
+        )
+        assertEquals(
+            HostCompatStatus.MATCHED,
+            ModuleMetadata.classifyHostCompatibility("6.13.2_002f743_261208", BridgeConstants.VERIFIED_VERSIONS),
         )
         assertEquals(
             HostCompatStatus.MINOR_DIFF,
-            ModuleMetadata.classifyHostCompatibility("6.13.2_9999999_261220", "6.13.2_002f743_261208"),
+            ModuleMetadata.classifyHostCompatibility("6.13.4_9999999_261225", BridgeConstants.VERIFIED_VERSIONS),
         )
         assertEquals(
             HostCompatStatus.MISMATCH,
-            ModuleMetadata.classifyHostCompatibility("6.14.0_0000001_270101", "6.13.2_002f743_261208"),
+            ModuleMetadata.classifyHostCompatibility("6.14.0_0000001_270101", BridgeConstants.VERIFIED_VERSIONS),
         )
         assertEquals(
             HostCompatStatus.NOT_INSTALLED,
-            ModuleMetadata.classifyHostCompatibility(null, "6.13.2_002f743_261208"),
+            ModuleMetadata.classifyHostCompatibility(null, BridgeConstants.VERIFIED_VERSIONS),
         )
+        assertEquals("6.13.3 / 6.13.2", ModuleMetadata.formatVerifiedSummary(BridgeConstants.VERIFIED_VERSIONS))
 
         val diag = ModuleMetadata.buildDiagnosticText(
             moduleVersionName = "2.1.1",
             moduleVersionCode = 123,
             hostInfo = HostVersionInfo(
-                installedVersionName = "6.13.2_002f743_261208",
-                installedVersionCode = 6013002L,
+                installedVersionName = "6.13.3_cca23a1_261221",
+                installedVersionCode = 6130300L,
                 targetVersion = BridgeConstants.TARGET_VERSION,
                 status = HostCompatStatus.MATCHED,
             ),
@@ -182,8 +187,9 @@ class ModuleUpdateAndMetadataTest {
             deviceModel = "PMA120",
         )
         assertTrue(diag.contains("v2.1.1 (123)"))
-        assertTrue(diag.contains("6.13.2_002f743_261208 (6013002)"))
-        assertTrue(diag.contains("完全匹配"))
+        assertTrue(diag.contains("6.13.3_cca23a1_261221 (6130300)"))
+        assertTrue(diag.contains("已验证"))
+        assertTrue(diag.contains("6.13.3 / 6.13.2"))
         assertTrue(diag.contains("Android 16 (API 36)"))
 
         assertEquals("2.2.1-ci", ModuleMetadata.compactVersionName("2.2.1-ci.60655b7"))
@@ -208,8 +214,8 @@ class ModuleUpdateAndMetadataTest {
             moduleVersionName = "2.2.1-dev",
             moduleVersionCode = 18,
             hostInfo = HostVersionInfo(
-                installedVersionName = "6.13.2_002f743_261208",
-                installedVersionCode = 6013002L,
+                installedVersionName = "6.13.3_cca23a1_261221",
+                installedVersionCode = 6130300L,
                 targetVersion = BridgeConstants.TARGET_VERSION,
                 status = HostCompatStatus.MATCHED,
             ),
@@ -225,6 +231,95 @@ class ModuleUpdateAndMetadataTest {
         assertTrue(ModuleUpdateChecker.isDevOrCiBuild("2.3.0-rc.1.dev", 19))
         assertTrue(ModuleUpdateChecker.isDevOrCiBuild("2.3.0-rc.1.ci.60655b7", 19))
         assertFalse(ModuleUpdateChecker.isDevOrCiBuild("2.3.0-rc.1", 19))
+    }
+
+    @Test
+    fun hostCompatibilityEdgeCasesAndDiagnosticFormatting() {
+        // 2-arg overload
+        assertEquals(
+            HostCompatStatus.MATCHED,
+            ModuleMetadata.classifyHostCompatibility("6.13.3_cca23a1_261221", "6.13.3_cca23a1_261221"),
+        )
+        assertEquals(
+            HostCompatStatus.MINOR_DIFF,
+            ModuleMetadata.classifyHostCompatibility("6.13.3", "6.13.3_cca23a1_261221"),
+        )
+        assertEquals(
+            HostCompatStatus.MINOR_DIFF,
+            ModuleMetadata.classifyHostCompatibility("6.13.2", BridgeConstants.VERIFIED_VERSIONS),
+        )
+        assertEquals(
+            HostCompatStatus.MINOR_DIFF,
+            ModuleMetadata.classifyHostCompatibility("6.13.3_foo", BridgeConstants.VERIFIED_VERSIONS),
+        )
+        assertEquals(
+            HostCompatStatus.NOT_INSTALLED,
+            ModuleMetadata.classifyHostCompatibility("", BridgeConstants.VERIFIED_VERSIONS),
+        )
+        assertEquals(
+            HostCompatStatus.NOT_INSTALLED,
+            ModuleMetadata.classifyHostCompatibility("   ", BridgeConstants.VERIFIED_VERSIONS),
+        )
+        // Non-numeric / single-segment strings must NOT match as MINOR_DIFF.
+        assertEquals(
+            HostCompatStatus.MISMATCH,
+            ModuleMetadata.classifyHostCompatibility("6", BridgeConstants.VERIFIED_VERSIONS),
+        )
+        assertEquals(
+            HostCompatStatus.MISMATCH,
+            ModuleMetadata.classifyHostCompatibility("foo", listOf("foo_bar")),
+        )
+        assertEquals(
+            HostCompatStatus.MISMATCH,
+            ModuleMetadata.classifyHostCompatibility("6.13.3", emptyList()),
+        )
+
+        val minorDiag = ModuleMetadata.buildDiagnosticText(
+            moduleVersionName = "2.2.0",
+            moduleVersionCode = 17,
+            hostInfo = HostVersionInfo(
+                installedVersionName = "6.13.4",
+                installedVersionCode = null,
+                targetVersion = BridgeConstants.TARGET_VERSION,
+                status = HostCompatStatus.MINOR_DIFF,
+            ),
+            androidRelease = "16",
+            sdkInt = 36,
+            deviceModel = "PMA120",
+        )
+        assertTrue(minorDiag.contains("6.13.4 [同系列动态适配]"))
+
+        val mismatchDiag = ModuleMetadata.buildDiagnosticText(
+            moduleVersionName = "2.2.0",
+            moduleVersionCode = 17,
+            hostInfo = HostVersionInfo(
+                installedVersionName = "7.0.0",
+                installedVersionCode = 7000000L,
+                targetVersion = BridgeConstants.TARGET_VERSION,
+                status = HostCompatStatus.MISMATCH,
+                verifiedVersions = emptyList(),
+            ),
+            androidRelease = "16",
+            sdkInt = 36,
+            deviceModel = "PMA120",
+        )
+        assertTrue(mismatchDiag.contains("7.0.0 (7000000) [跨版本动态适配]"))
+        assertTrue(mismatchDiag.contains("已验证基线: ${BridgeConstants.TARGET_VERSION}"))
+
+        val blankDiag = ModuleMetadata.buildDiagnosticText(
+            moduleVersionName = "2.2.0",
+            moduleVersionCode = 17,
+            hostInfo = HostVersionInfo(
+                installedVersionName = "   ",
+                installedVersionCode = 123L,
+                targetVersion = BridgeConstants.TARGET_VERSION,
+                status = HostCompatStatus.NOT_INSTALLED,
+            ),
+            androidRelease = "16",
+            sdkInt = 36,
+            deviceModel = "PMA120",
+        )
+        assertTrue(blankDiag.contains("OPPO 健康: 未安装 [未安装]"))
     }
 
     @Test

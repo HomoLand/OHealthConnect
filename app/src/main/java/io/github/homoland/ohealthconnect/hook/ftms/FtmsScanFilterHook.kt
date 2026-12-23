@@ -25,6 +25,7 @@ import io.github.homoland.ohealthconnect.device.ftms.FtmsUuids
 import io.github.homoland.ohealthconnect.hook.XposedApi
 import io.github.homoland.ohealthconnect.hook.oppo.OppoHostContract
 import io.github.homoland.ohealthconnect.hook.oppo.OppoReflect
+import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -36,7 +37,9 @@ object FtmsScanFilterHook {
     private const val UI_POST_THROTTLE_MS = 2_500L
     private const val CLICK_DEBOUNCE_MS = 800L
 
-    private val hookedViews: MutableSet<View> = Collections.newSetFromMap(WeakHashMap())
+    private val hookedViews: MutableSet<View> = Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap()))
+    private val originalClickListeners: MutableMap<View, WeakReference<View.OnClickListener>> =
+        Collections.synchronizedMap(WeakHashMap())
     private val stoppedForConnect: MutableSet<Activity> = Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap()))
     private val lastUiPostByVm: MutableMap<Any, Long> = Collections.synchronizedMap(WeakHashMap())
     private val lastPostedKeysByVm: MutableMap<Any, List<String>> = Collections.synchronizedMap(WeakHashMap())
@@ -269,7 +272,6 @@ object FtmsScanFilterHook {
 
     private fun hookDeviceListClick(cl: ClassLoader) {
         val adapterClass = XposedApi.findClass(cl, OppoHostContract.DEVICE_LIST_ADAPTER)
-        val clickClass = cl.loadClass(OppoHostContract.DEVICE_LIST_CLICK_LISTENER)
 
         XposedApi.hookAfter(adapterClass, "onBindViewHolder") { chain, res ->
             val adapter = chain.thisObject ?: return@hookAfter res
@@ -296,7 +298,7 @@ object FtmsScanFilterHook {
                 null
             }
             if (info != null) {
-                hookedViews.add(itemView)
+                saveOriginalClickListenerIfNeeded(itemView)
                 itemView.setOnClickListener { view ->
                     val nowElapsed = SystemClock.elapsedRealtime()
                     if (nowElapsed - lastItemClickElapsedMs < CLICK_DEBOUNCE_MS) return@setOnClickListener
@@ -318,15 +320,117 @@ object FtmsScanFilterHook {
                         FtmsSessionRuntime.launchTreadmillConnection(activity, mac)
                     } ?: FtmsSessionRuntime.launchTreadmillConnection(view.context, mac)
                 }
-            } else if (hookedViews.remove(itemView)) {
-                runCatching {
-                    val originalListener = clickClass.getConstructor(Any::class.java, Int::class.javaPrimitiveType)
-                        .newInstance(holder, 27) as View.OnClickListener
-                    itemView.setOnClickListener(originalListener)
+            } else {
+                restoreOriginalClickListenerIfHooked(itemView) {
+                    createNativeItemClickListener(adapter, holder, itemView.context)
                 }
             }
             res
         }
+    }
+
+    internal fun saveOriginalClickListenerIfNeeded(
+        itemView: View,
+        readExisting: (View) -> View.OnClickListener? = ::readOnClickListener,
+    ): Boolean {
+        if (!hookedViews.add(itemView)) return false
+        readExisting(itemView)?.let { originalClickListeners[itemView] = WeakReference(it) }
+        return true
+    }
+
+    internal fun restoreOriginalClickListenerIfHooked(
+        itemView: View,
+        fallbackFactory: () -> View.OnClickListener?,
+    ): Boolean {
+        if (!hookedViews.contains(itemView)) return false
+        val originalListener = originalClickListeners[itemView]?.get()
+            ?: runCatching { fallbackFactory() }.getOrNull()
+        if (originalListener == null) {
+            BridgeLog.e("ftms scan item click listener restore failed; clearing stale listener")
+            runCatching { itemView.setOnClickListener(null) }
+            originalClickListeners.remove(itemView)
+            hookedViews.remove(itemView)
+            return false
+        }
+        val installed = runCatching {
+            itemView.setOnClickListener(originalListener)
+            true
+        }.getOrDefault(false)
+        if (!installed) return false
+        originalClickListeners.remove(itemView)
+        hookedViews.remove(itemView)
+        return true
+    }
+
+    internal fun clearCachedListenersForTesting() {
+        hookedViews.clear()
+        originalClickListeners.clear()
+    }
+
+    internal fun isViewHookedForTesting(view: View): Boolean = hookedViews.contains(view)
+
+    internal fun cachedOriginalListenerForTesting(view: View): View.OnClickListener? =
+        originalClickListeners[view]?.get()
+
+    internal fun putCachedListenerRefForTesting(view: View, ref: WeakReference<View.OnClickListener>) {
+        originalClickListeners[view] = ref
+    }
+
+    private fun clearListenersForActivity(activity: Activity) {
+        synchronized(originalClickListeners) {
+            val it = originalClickListeners.entries.iterator()
+            while (it.hasNext()) {
+                val entry = it.next()
+                val view = entry.key
+                if (entry.value.get() == null || findActivity(view.context) === activity) {
+                    it.remove()
+                }
+            }
+        }
+        synchronized(hookedViews) {
+            val it = hookedViews.iterator()
+            while (it.hasNext()) {
+                val view = it.next()
+                if (findActivity(view.context) === activity) {
+                    it.remove()
+                }
+            }
+        }
+    }
+
+    private fun readOnClickListener(view: View): View.OnClickListener? = runCatching {
+        val getListenerInfo = View::class.java.getDeclaredMethod("getListenerInfo").apply { isAccessible = true }
+        val listenerInfo = getListenerInfo.invoke(view) ?: return@runCatching null
+        val field = listenerInfo.javaClass.getDeclaredField("mOnClickListener").apply { isAccessible = true }
+        field.get(listenerInfo) as? View.OnClickListener
+    }.getOrNull()
+
+    /**
+     * Reconstructs the adapter ViewHolder's native click listener without depending on R8-merged
+     * synthetic listener class names or switch case tags.
+     */
+    internal fun createNativeItemClickListener(
+        adapter: Any,
+        holder: Any,
+        context: Context,
+    ): View.OnClickListener? {
+        var captured: View.OnClickListener? = null
+        val probeView = object : View(context) {
+            override fun setOnClickListener(l: OnClickListener?) {
+                captured = l
+            }
+        }
+        val ctor = holder.javaClass.getDeclaredConstructor(adapter.javaClass, View::class.java).apply {
+            isAccessible = true
+        }
+        val probeHolder = ctor.newInstance(adapter, probeView)
+        val listener = captured ?: return null
+        val holderField = listener.javaClass.declaredFields.firstOrNull { field ->
+            field.isAccessible = true
+            runCatching { field.get(listener) === probeHolder }.getOrDefault(false)
+        } ?: return null
+        holderField.set(listener, holder)
+        return listener
     }
 
     private fun hookDeviceListLifecycleAndMenu(cl: ClassLoader) {
@@ -342,6 +446,13 @@ object FtmsScanFilterHook {
                     if (vm != null) OppoReflect.call(vm, "p")
                 }
             }
+            res
+        }
+
+        XposedApi.hookAfter(activityClass, "onDestroy") { chain, res ->
+            val activity = chain.thisObject as? Activity ?: return@hookAfter res
+            stoppedForConnect.remove(activity)
+            clearListenersForActivity(activity)
             res
         }
 
@@ -374,7 +485,7 @@ object FtmsScanFilterHook {
 
     private fun hookCaptureQr(cl: ClassLoader) {
         val captureClass = XposedApi.findClass(cl, OppoHostContract.CAPTURE_ACTIVITY)
-        XposedApi.hookAll(captureClass, "o4") { chain ->
+        XposedApi.hookAll(captureClass, OppoHostContract.CAPTURE_QR_HANDLE_METHOD) { chain ->
             val activity = chain.thisObject as? Activity
             if (activity != null && OppoReflect.readField(activity, "s") == true) {
                 return@hookAll false

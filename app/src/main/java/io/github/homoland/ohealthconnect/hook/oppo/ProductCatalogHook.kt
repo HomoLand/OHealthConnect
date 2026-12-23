@@ -5,30 +5,35 @@ import io.github.homoland.ohealthconnect.BridgeLog
 import io.github.homoland.ohealthconnect.device.xiaomi.XiaomiModels
 import io.github.homoland.ohealthconnect.hook.XposedApi
 
+/**
+ * Injects bridged scales into OPPO Health's product catalog by mutating `ProductCategoryRsp.modelsList`
+ * directly before `ProductCategorFragment.b0(PreferenceScreen)` builds preferences.
+ * Eliminates any dependency on R8-merged synthetic lambda classes or case tags.
+ */
 object ProductCatalogHook {
     private val known = setOf("3102", "3105", "3107", "3501", "3504", "GBF-2008-BF1")
 
     fun install(cl: ClassLoader) {
         check(HookInstallState.coreReady)
-        val lambdaClass = XposedApi.findClass(cl, OppoHostContract.PRODUCT_CATEGORY_LAMBDA)
-        val categoryClass = XposedApi.findClass(cl, OppoHostContract.PRODUCT_CATEGORY)
         val fragmentClass = XposedApi.findClass(cl, OppoHostContract.PRODUCT_CATEGORY_FRAGMENT)
-        XposedApi.hookBefore(lambdaClass, "invoke") { chain ->
-            val receiver = chain.thisObject ?: return@hookBefore
-            val mode = (OppoReflect.readField(receiver, "i") as? Number)?.toInt() ?: return@hookBefore
-            if (mode != 16) return@hookBefore
-            val category = OppoReflect.readField(receiver, "j") ?: return@hookBefore
-            val fragment = OppoReflect.readField(receiver, "k") ?: return@hookBefore
-            if (!categoryClass.isInstance(category) || !fragmentClass.isInstance(fragment)) return@hookBefore
+        XposedApi.hookBefore(fragmentClass, "b0") { chain ->
+            val fragment = chain.thisObject ?: return@hookBefore
             runCatching {
-                inject(category, cl)
+                val vm = OppoReflect.call(fragment, "U") ?: return@runCatching
+                val rsp = OppoReflect.call(vm, OppoHostContract.BASIC_STATE_VM_DATA_METHOD) ?: return@runCatching
+                val modelsList = OppoReflect.readField(rsp, "modelsList") as? List<*> ?: return@runCatching
+                for (category in modelsList) {
+                    if (category != null) {
+                        inject(category, cl)
+                    }
+                }
             }.onFailure { err ->
                 if (err is VirtualMachineError) throw err
                 BridgeLog.e("product catalog inject failed", err)
             }
         }
         HookInstallState.catalog = true
-        BridgeLog.i("product catalog hook installed (6.13.2)")
+        BridgeLog.i("product catalog hook installed (${OppoHostContract.current.profileId})")
     }
 
     private fun inject(category: Any, cl: ClassLoader) {
@@ -66,9 +71,11 @@ object ProductCatalogHook {
             if (spec.model in existing) continue
             replacement += buildProduct(spec.model, spec.displayName, spec.subtitle, spec.iconUrl)
         }
-        OppoReflect.set(category, "modelList", replacement)
         val injected = replacement.size - original.size
-        if (injected > 0) BridgeLog.i("product catalog injected $injected bridged scales")
+        if (injected > 0) {
+            OppoReflect.set(category, "modelList", replacement)
+            BridgeLog.i("product catalog injected $injected bridged scales")
+        }
     }
 
     private fun modelOf(product: Any) = OppoReflect.readString(product, "getModel", "model")

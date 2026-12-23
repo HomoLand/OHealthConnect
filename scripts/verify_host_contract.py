@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify actual DEX declarations used by the 6.13.2 bridge, without executing the APK."""
+"""Verify actual DEX declarations used by multi-version (6.13.2 / 6.13.3) bridge profiles, without executing the APK."""
 import argparse
 import struct
 import zipfile
@@ -89,9 +89,9 @@ REQUIRED = {
     },
     BASE + 'c': {'a()Lcom/heytap/device/ui/weight/scale/boohee/h;'},
     BASE + 'y': {
-        'd(Lcom/heytap/device/ui/weight/scale/f;Lkotlin/jvm/functions/Function0;Lcom/heytap/device/ui/weight/scale/f;)V',
-        'a(Lcom/heytap/device/ui/weight/scale/BindableScaleDevice;Lcom/heytap/device/ui/weight/scale/f;Laa/d;)V',
-        'b()V', 'c()V', 'stopSearch()V', 'release()V',
+        'c(Lcom/heytap/device/ui/weight/scale/e;Lkotlin/jvm/functions/Function0;Lcom/heytap/device/ui/weight/scale/e;)V',
+        'd(Lcom/heytap/device/ui/weight/scale/BindableScaleDevice;Lcom/heytap/device/ui/weight/scale/e;Lal/a;)V',
+        'a()V', 'b()V', 'stopSearch()V', 'release()V',
     },
     BASE + 'w': {'a()V', 'b(Lcom/boohee/scale_sdk/device/BHDeviceModel;)Z', 'c(Ljava/lang/String;)V'},
     BASE + 'z': {'a(Ljava/lang/String;)V', 'c(Ljava/lang/String;)V'},
@@ -103,15 +103,15 @@ REQUIRED = {
     BASE + 'k': {'apply(Ljava/lang/Object;)Ljava/lang/Object;'},
     'com.heytap.device.ui.weight.scale.w': {'o()V', 'q(Ljava/lang/String;)V'},
     'com.heytap.device.manager.WeightScaleServiceImpl': {
-        'q0(Lcom/heytap/databaseengine/model/weight/WeightBodyFat;Ljava/lang/String;)Lcom/heytap/databaseengine/model/weight/WeightBodyFat;',
+        'u0(Lcom/heytap/databaseengine/model/weight/WeightBodyFat;Ljava/lang/String;)Lcom/heytap/databaseengine/model/weight/WeightBodyFat;',
     },
     'com.heytap.databaseengineservice.store.business.BodyFatStore': {
         'b(Ljava/util/List;)I',
     },
-    'com.heytap.sporthealth.blib.compose.composable.k': {
+    'com.heytap.sporthealth.blib.compose.composable.l': {
         'c(Ljava/lang/String;Ljava/util/List;Landroidx/compose/ui/Modifier;Landroidx/compose/runtime/Composer;I)V',
     },
-    'com.heytap.sporthealth.blib.compose.composable.h': {
+    'com.heytap.sporthealth.blib.compose.composable.i': {
         '<init>(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;ZZLkotlin/jvm/functions/Function0;)V',
     },
     'com.heytap.health.bodyfat.viewmodel.BodyFatUnclaimedViewModel': {
@@ -300,18 +300,25 @@ REQUIRED = {
         'isBooheeConnectModel(Ljava/lang/String;)Z',
         'isBooheeBroadcastModel(Ljava/lang/String;)Z',
     },
-    'nq.a': {'a(Ljava/lang/String;[Ljava/lang/String;)Z', 'b(Ljava/lang/String;)Ljava/lang/String;'},
-    'qh1.a': {'h()V'},
-    'c31.a': {
+    'gq.a': {'a(Ljava/lang/String;[Ljava/lang/String;)Z', 'b(Ljava/lang/String;)Ljava/lang/String;'},
+    'com.heytap.health.devicemanager.util.g': {
+        'a()V',
+        'b(Landroidx/appcompat/app/AppCompatActivity;[Ljava/lang/String;Z)Lcom/heytap/health/devicemanager/util/a;',
+        'g()V',
+    },
+    'com.heytap.health.devicemanager.util.f': {
+        'C0()V', 'N()V', 'Q()V',
+    },
+    'fh1.a': {
         'monitorProcessData(Lcom/boohee/scale_sdk/device/BHDeviceModel;Lcom/boohee/scale_sdk/data/BHScaleModel;)V',
         'monitorLockData(Lcom/boohee/scale_sdk/device/BHDeviceModel;Lcom/boohee/scale_sdk/data/BHScaleModel;)V',
         'monitorHistoryData(Lcom/boohee/scale_sdk/device/BHDeviceModel;Lcom/boohee/scale_sdk/data/BHScaleModel;)V',
     },
-    's81.a': {'z(Ljava/lang/String;)V'},
-    'com.platform.account.third.api.b': {
+    'bg1.b': {'u(Ljava/lang/String;)V'},
+    'n11.c': {
         '<init>(Ljava/lang/Object;ILjava/lang/Object;Ljava/lang/Object;)V',
-        'N0(Lcom/heytap/device/ui/weight/scale/BindableScaleDevice;)V',
-        'M0(Ljava/lang/String;)V',
+        'G0(Lcom/heytap/device/ui/weight/scale/BindableScaleDevice;)V',
+        'F0(Ljava/lang/String;)V',
     },
     'com.heytap.device.ui.weight.scale.BindableScaleDevice': {
         '<init>(Lcom/heytap/device/ui/weight/scale/ScaleVendor;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZLjava/lang/Object;)V',
@@ -356,15 +363,14 @@ REQUIRED = {
         'getBuilder()Lcom/boohee/scale_sdk/BHScaleManager$Builder;',
         'handleTheHistoryScaleModelDetailByScaleModel(Lcom/boohee/scale_sdk/data/BHScaleModel;)Lcom/boohee/scale_sdk/data/BHScaleModel;',
     },
-    'u0.b': {'p()Lcom/heytap/health/account/IAccount;'},
-    'com.heytap.health.account.IAccount': {'getSsoid()Ljava/lang/String;', 'e(Lqe/b;)V'},
-    'qe.b': {'onLoginSuccess()V', 'onLogout()V'},
-    'oq.a': {
+    'qg.a': {'h()Lcom/heytap/health/account/IAccount;'},
+    'com.heytap.health.account.IAccount': {'getSsoid()Ljava/lang/String;', 'f(Lje/b;)V'},
+    'je.b': {'onLoginSuccess()V', 'onLogout()V'},
+    'hq.a': {
         '<init>()V', 'd()Ljava/lang/String;', 'f()Ljava/lang/String;',
         'i(Z)V', 'k(Ljava/lang/String;)V', 'l(I)V', 'm(Ljava/lang/String;)V',
         'n(Ljava/lang/String;)V', 'o(Ljava/lang/String;)V', 'p(Ljava/lang/String;)V', 'q(Ljava/lang/String;)V',
     },
-    'com.heytap.health.wallet.iccoa.k': {'invoke(Ljava/lang/Object;)Ljava/lang/Object;'},
     'com.heytap.health.watchpair.watchconnect.pair.producttype.ProductCategorFragment': {
         'b0(Landroidx/preference/PreferenceScreen;)V',
     },
@@ -392,23 +398,23 @@ REQUIRED = {
         'getModel()Ljava/lang/String;',
         'getDeviceType()Ljava/lang/String;',
     },
-    'com.heytap.health.devicemanager.bluetooth.a': {
+    'com.heytap.health.devicemanager.bluetooth.b': {
         '<init>(Ljava/lang/String;Ljava/lang/String;)V',
     },
-    'com.heytap.health.devicemanager.bluetooth.c': {
-        '<init>(Lcom/heytap/health/devicemanager/bluetooth/k;)V',
+    'com.heytap.health.devicemanager.bluetooth.d': {
+        '<init>(Lcom/heytap/health/devicemanager/bluetooth/l;)V',
         'onScanFailed(I)V',
         'onScanResult(ILandroid/bluetooth/le/ScanResult;)V',
     },
-    'com.heytap.health.devicemanager.bluetooth.k': {
+    'com.heytap.health.devicemanager.bluetooth.l': {
         'g()Z',
         'j()V',
         'k()V',
     },
     'com.heytap.health.watchpair.watchconnect.pair.pair.DeviceListViewModel': {
-        'o()Lcom/heytap/health/devicemanager/bluetooth/k;',
+        'o()Lcom/heytap/health/devicemanager/bluetooth/l;',
         'p()V',
-        'u(Lcom/heytap/health/devicemanager/bluetooth/a;)V',
+        'O(Lcom/heytap/health/devicemanager/bluetooth/b;)V',
         'run()V',
     },
     'com.heytap.health.watchpair.watchconnect.pair.pair.DeviceListActivity': {
@@ -419,12 +425,8 @@ REQUIRED = {
     'com.heytap.health.watchpair.watchconnect.pair.pair.DeviceListAdapter': {
         'onBindViewHolder(Landroidx/recyclerview/widget/RecyclerView$ViewHolder;I)V',
     },
-    'com.oplus.pay.opensdk.web.ui.e': {
-        '<init>(Ljava/lang/Object;I)V',
-        'onClick(Landroid/view/View;)V',
-    },
     'com.heytap.health.zxinglite.CaptureActivity': {
-        'o4(Lrk0/g;)Z',
+        'd2(Lkk0/f;)Z',
         'v6()V',
     },
     'com.heytap.health.base.base.BaseActivity': {
@@ -448,7 +450,7 @@ REQUIRED = {
         'onCreate(Landroid/os/Bundle;)V',
         'onNewIntent(Landroid/content/Intent;)V',
     },
-    'com.heytap.sports.move.treadmill.manager.l': {
+    'com.heytap.sports.move.treadmill.manager.k': {
         'b(Ljava/lang/String;Z)V',
         'd()Landroidx/lifecycle/MutableLiveData;',
         'e()Landroidx/lifecycle/MutableLiveData;',
@@ -456,23 +458,16 @@ REQUIRED = {
         'h()V',
         'i()V',
     },
-    'com.heytap.sports.move.treadmill.manager.i': {
-        'b(Ldj/b;)V',
-        'onCharacteristicChanged([B)V',
-    },
-    'com.heytap.sports.move.treadmill.manager.f': {
+    'com.heytap.sports.move.treadmill.manager.e': {
         'a()V',
         'b(Lcom/heytap/sports/move/treadmill/manager/RunData;)V',
-    },
-    'com.heytap.device.data.a': {
-        'b(Ldj/b;)V',
     },
     'com.heytap.sports.move.treadmill.manager.RunData': {
         '<init>(IIIIIIZJ)V',
     },
-    'com.heytap.sports.move.treadmill.manager.e': {
-        'a(Lcom/heytap/sports/move/treadmill/manager/g;Ljava/lang/Long;Ljava/lang/Integer;Ljava/lang/Integer;Ljava/lang/Integer;Ljava/lang/String;)Lcom/heytap/databaseengine/model/SportDataDetail;',
-        'b(Lcom/heytap/sports/move/treadmill/manager/g;)Lcom/heytap/databaseengine/model/OneTimeSport;',
+    'com.heytap.sports.move.treadmill.manager.d': {
+        'a(Lcom/heytap/sports/move/treadmill/manager/f;Ljava/lang/Long;Ljava/lang/Integer;Ljava/lang/Integer;Ljava/lang/Integer;Ljava/lang/String;)Lcom/heytap/databaseengine/model/SportDataDetail;',
+        'b(Lcom/heytap/sports/move/treadmill/manager/f;)Lcom/heytap/databaseengine/model/OneTimeSport;',
     },
     'com.heytap.databaseengine.model.OneTimeSport': {
         'getSsoid()Ljava/lang/String;',
@@ -486,15 +481,15 @@ REQUIRED = {
         'setMetaData(Ljava/lang/String;)V',
         'setSportMode(I)V',
     },
-    'cj.b': {
-        'a(Lfj/a;)V',
+    'vi.b': {
+        'a(Lyi/a;)V',
         'b()V',
-        'c(Ljava/util/UUID;Ljava/util/UUID;)Ldj/f;',
-        'e()Lcom/platform/account/third/api/b;',
-        'j(Lfj/a;)V',
-        'k(Ljava/util/UUID;Ljava/util/UUID;)Lfj/a;',
+        'c(Ljava/util/UUID;Ljava/util/UUID;)Lwi/f;',
+        'e()Ls9/e1;',
+        'j(Lyi/a;)V',
+        'k(Ljava/util/UUID;Ljava/util/UUID;)Lyi/a;',
     },
-    'cj.d': {
+    'vi.d': {
         'onCharacteristicChanged(Landroid/bluetooth/BluetoothGatt;Landroid/bluetooth/BluetoothGattCharacteristic;)V',
         'onCharacteristicRead(Landroid/bluetooth/BluetoothGatt;Landroid/bluetooth/BluetoothGattCharacteristic;I)V',
         'onCharacteristicWrite(Landroid/bluetooth/BluetoothGatt;Landroid/bluetooth/BluetoothGattCharacteristic;I)V',
@@ -502,10 +497,10 @@ REQUIRED = {
         'onMtuChanged(Landroid/bluetooth/BluetoothGatt;II)V',
         'onConnectionStateChange(Landroid/bluetooth/BluetoothGatt;II)V',
     },
-    'dj.a': {
-        'b(Ldj/b;)V',
+    'wi.a': {
+        'b(Lwi/b;)V',
     },
-    'dj.d': {
+    'wi.d': {
         'onCharacteristicChanged([B)V',
     },
     'com.heytap.sports.cast.watch.protocol.c': {
@@ -514,14 +509,14 @@ REQUIRED = {
     'com.heytap.databaseengineservice.store.business.HeartRateStore': {
         'b(Ljava/util/List;)I',
     },
-    'com.heytap.device.ui.weight.utils.h0': {
-        'f()Lcom/heytap/device/ui/weight/utils/g0;',
+    'com.heytap.device.ui.weight.utils.i0': {
+        'f()Lcom/heytap/device/ui/weight/utils/h0;',
     },
     'com.heytap.sporthealth.blib.basic.ui.BasicPreferenceFragment': {
         'U()Lcom/heytap/sporthealth/blib/basic/BasicStateViewModel;',
     },
     'com.heytap.sporthealth.blib.basic.BasicStateViewModel': {
-        'z()Ljava/lang/Object;',
+        'y()Ljava/lang/Object;',
     },
     'com.heytap.health.devicemanager.processor.cloudaccess.response.ProductCategoryRsp': {
         '<init>()V',
@@ -536,11 +531,11 @@ REQUIRED = {
         'writeLock()V',
         'writeUnLock()V',
     },
-    'fj.a': {
+    'yi.a': {
         'b()I',
     },
-    'wr.d': set(),
-    'ej.e': {
+    'pr.d': set(),
+    'xi.e': {
         '<init>([B)V',
         'b(II)Ljava/lang/Integer;',
     },
@@ -569,7 +564,7 @@ REQUIRED = {
     'com.heytap.sports.move.service.b': {
         'a(Z)Landroid/content/Intent;',
     },
-    'com.heytap.sports.cast.phone.r0': {
+    'com.heytap.sports.cast.phone.p0': {
         'b(Landroid/content/Context;)Landroid/app/PendingIntent;',
     },
     'com.heytap.health.base.app.d': {
@@ -584,11 +579,6 @@ REQUIRED = {
 }
 
 REQUIRED_FIELDS = {
-    'com.heytap.health.wallet.iccoa.k': {
-        'i:I',
-        'j:Ljava/lang/Object;',
-        'k:Ljava/lang/Object;',
-    },
     BASE + 'y': {
         'd:Lcom/heytap/device/ui/weight/scale/boohee/h;',
         'g:Ljava/lang/String;',
@@ -596,9 +586,9 @@ REQUIRED_FIELDS = {
     BASE + 'h': {
         'Companion:Lcom/heytap/device/ui/weight/scale/boohee/c;',
         'e:Landroid/os/Handler;',
-        'j:La10/c;',
+        'j:Lab1/a;',
         'v:Lcom/heytap/device/ui/weight/scale/boohee/w;',
-        'x:Lc31/a;',
+        'x:Lfh1/a;',
         'n:Z',
     },
     BASE + 'z': {
@@ -627,11 +617,11 @@ REQUIRED_FIELDS = {
     },
     BASE + 'w': {
         'b:Z',
-        'e:Ls81/a;',
+        'e:Lbg1/b;',
     },
-    'qh1.a': {
-        'i:I',
-        'j:Ljava/lang/Object;',
+    'com.heytap.health.devicemanager.util.g': {
+        'a:Landroidx/appcompat/app/AppCompatActivity;',
+        'c:Lcom/heytap/health/devicemanager/util/f;',
     },
     'com.heytap.device.ui.weight.BodyFatMeasureActivity': {
         'l:Lcom/heytap/device/ui/weight/BodyFatMeasureViewModel;',
@@ -657,7 +647,7 @@ REQUIRED_FIELDS = {
         '$image:Landroid/widget/ImageView;',
         'label:I',
     },
-    'oq.a': {
+    'hq.a': {
         'd:I',
         'f:Ljava/lang/String;',
         'm:Z',
@@ -667,20 +657,20 @@ REQUIRED_FIELDS = {
         'TREADMILL_TYPES:Ljava/util/List;',
         'TREADMILL_MODELIDS:Ljava/util/List;',
     },
-    'com.heytap.health.devicemanager.bluetooth.a': {
+    'com.heytap.health.devicemanager.bluetooth.b': {
         'a:Ljava/lang/String;',
         'b:Ljava/lang/String;',
         'c:Landroid/bluetooth/le/ScanRecord;',
         'e:I',
     },
-    'com.heytap.health.devicemanager.bluetooth.c': {
-        'a:Lcom/heytap/health/devicemanager/bluetooth/k;',
+    'com.heytap.health.devicemanager.bluetooth.d': {
+        'a:Lcom/heytap/health/devicemanager/bluetooth/l;',
     },
-    'com.heytap.health.devicemanager.bluetooth.k': {
+    'com.heytap.health.devicemanager.bluetooth.l': {
         'r:Landroid/bluetooth/le/BluetoothLeScanner;',
-        's:Lcom/heytap/health/devicemanager/bluetooth/c;',
+        's:Lcom/heytap/health/devicemanager/bluetooth/d;',
     },
-    'am1.a': {
+    'com.heytap.health.devicemanager.bluetooth.a': {
         'j:Ljava/lang/Object;',
     },
     'com.heytap.health.watchpair.watchconnect.pair.pair.DeviceListViewModel': {
@@ -696,7 +686,7 @@ REQUIRED_FIELDS = {
         'o:Z',
     },
     'com.heytap.sports.move.treadmill.ui.treadmill.SportDeviceConnectViewModel': {
-        'j:Lcom/heytap/sports/move/treadmill/manager/l;',
+        'j:Lcom/heytap/sports/move/treadmill/manager/k;',
     },
     'com.heytap.health.watchpair.watchconnect.pair.pair.DeviceListActivity': {
         'o:Lcom/airbnb/lottie/LottieAnimationView;',
@@ -707,74 +697,73 @@ REQUIRED_FIELDS = {
     'com.heytap.health.watchpair.watchconnect.pair.pair.DeviceListAdapter': {
         'i:Ljava/util/LinkedList;',
     },
-    'ik0.e': {
+    'bk0.e': {
         'a:Ljava/lang/String;',
         'b:Ljava/lang/String;',
         'c:I',
     },
-    'rk0.g': {
+    'kk0.f': {
         'a:Ljava/lang/String;',
     },
     'com.heytap.health.base.base.BaseActivity': {
         'mToolbar:Lcom/coui/appcompat/toolbar/COUIToolbar;',
     },
-    'com.heytap.sports.move.treadmill.manager.l': {
-        'a:Lcj/b;',
+    'com.heytap.sports.move.treadmill.manager.k': {
+        'a:Lvi/b;',
         'c:I',
         'd:I',
         'e:Ljava/lang/String;',
         'g:Landroidx/lifecycle/MutableLiveData;',
-        'i:Lcom/heytap/sports/move/treadmill/manager/f;',
-        'j:Lwr/d;',
+        'i:Lcom/heytap/sports/move/treadmill/manager/e;',
+        'j:Lpr/d;',
         'k:Lcom/heytap/sports/move/treadmill/manager/RunData;',
     },
-    'com.heytap.sports.move.treadmill.manager.i': {
-        'i:I',
-        'j:Lcom/heytap/sports/move/treadmill/manager/l;',
-    },
-    'com.heytap.sports.move.treadmill.manager.g': {
+    'com.heytap.sports.move.treadmill.manager.f': {
         'c:Ljava/lang/String;',
     },
-    'com.heytap.device.data.a': {
-        'j:Ljava/lang/Object;',
-    },
-    'dj.b': {
+    'wi.b': {
         'a:I',
     },
-    'cj.b': {
+    'vi.b': {
         'i:Ljava/lang/String;',
         'j:Landroid/os/Handler;',
-        'l:Lcj/d;',
+        'l:Lvi/d;',
         'm:Ljava/util/LinkedList;',
         'o:Ljava/util/concurrent/atomic/AtomicReference;',
     },
-    'com.platform.account.third.api.b': {
+    's9.e1': {
         'j:Ljava/lang/Object;',
         'l:Ljava/lang/Object;',
     },
-    'cj.d': {
+    'n11.c': {
+        'i:I',
+        'j:Ljava/lang/Object;',
+        'k:Ljava/lang/Object;',
+        'l:Ljava/lang/Object;',
+    },
+    'vi.d': {
         'b:Landroid/bluetooth/BluetoothGatt;',
     },
-    'dj.f': {
-        'a:Lux0/a;',
-        'b:Lk31/b;',
-        'c:Ldj/d;',
+    'wi.f': {
+        'a:Ljx0/j0;',
+        'b:Lsp/a;',
+        'c:Lwi/d;',
         'd:I',
     },
-    'fj.a': {
+    'yi.a': {
         'a:I',
-        'c:Ldj/a;',
+        'c:Lwi/a;',
     },
     'com.heytap.sporthealth.blib.helper.HCOUIJumpPreference': {
         'j:Ljava/lang/String;',
         'k:I',
     },
-    'com.heytap.sporthealth.blib.compose.composable.h': {
+    'com.heytap.sporthealth.blib.compose.composable.i': {
         'a:Ljava/lang/String;',
         'e:Ljava/lang/Integer;',
         'f:Z',
     },
-    'com.heytap.device.ui.weight.utils.g0': {
+    'com.heytap.device.ui.weight.utils.h0': {
         'd:Ljava/lang/Boolean;',
         'e:I',
         'f:F',
@@ -801,14 +790,14 @@ REQUIRED_FIELDS = {
         'I:Ljava/lang/String;',
         'L:Z',
         'M:Lcom/heytap/health/base/app/d;',
-        'Q:Lhu0/j;',
-        'R:Lhu0/j;',
-        'S:Lhu0/j;',
+        'Q:Lwt0/i;',
+        'R:Lwt0/i;',
+        'S:Lwt0/i;',
         'u:Lcom/heytap/sports/move/treadmill/ui/treadmill/TreadmillRunningViewModel;',
     },
     'com.heytap.sports.move.treadmill.ui.treadmill.TreadmillRunningViewModel': {
-        'j:Lcom/heytap/sports/move/treadmill/manager/l;',
-        'k:Lcom/heytap/sports/move/treadmill/manager/h;',
+        'j:Lcom/heytap/sports/move/treadmill/manager/k;',
+        'k:Lcom/heytap/sports/move/treadmill/manager/g;',
     },
     'com.heytap.sports.move.service.b': {
         'a:Lcom/heytap/sports/move/service/LockScreenService;',
@@ -827,7 +816,7 @@ REQUIRED_FIELDS = {
     'com.heytap.device.ui.weight.BodyFatScalePairGuideActivity': {
         'p:Ljava/lang/String;',
     },
-    'nq.a': {
+    'gq.a': {
         'BODY_FAT_DEVICE_TYPE:Ljava/lang/String;',
         'BODY_FAT_DEVICE_NAME:Ljava/lang/String;',
         'BODY_FAT_DEVICE_MAC:Ljava/lang/String;',
@@ -837,7 +826,7 @@ REQUIRED_FIELDS = {
         'BODY_FAT_MODELS_BOOHEE_BROADCAST:[Ljava/lang/String;',
         'BODY_FAT_MODELS_BOOHEE_CONNECT:[Ljava/lang/String;',
     },
-    'ej.e': {
+    'xi.e': {
         'a:[B',
     },
     'com.heytap.health.devicemanager.processor.cloudaccess.response.ProductCategoryRsp': {
@@ -860,13 +849,157 @@ REQUIRED_FIELDS = {
 
 
 REQUIRED_SUPERCLASSES = {
-    'wr.d': 'ej.e',
+    'pr.d': 'xi.e',
+    'com.heytap.health.devicemanager.bluetooth.l': 'com.heytap.health.devicemanager.bluetooth.a',
 }
+
+
+def build_profile_6132():
+    req = {k: set(v) for k, v in REQUIRED.items()}
+    flds = {k: set(v) for k, v in REQUIRED_FIELDS.items()}
+    supers = dict(REQUIRED_SUPERCLASSES)
+
+    def rename_cls(m, old, new):
+        if old in m:
+            m[new] = m.pop(old)
+
+    rename_cls(req, 'com.heytap.sporthealth.blib.compose.composable.l', 'com.heytap.sporthealth.blib.compose.composable.k')
+    rename_cls(req, 'com.heytap.sporthealth.blib.compose.composable.i', 'com.heytap.sporthealth.blib.compose.composable.h')
+    rename_cls(flds, 'com.heytap.sporthealth.blib.compose.composable.i', 'com.heytap.sporthealth.blib.compose.composable.h')
+    req[BASE + 'y'] = {
+        'd(Lcom/heytap/device/ui/weight/scale/f;Lkotlin/jvm/functions/Function0;Lcom/heytap/device/ui/weight/scale/f;)V',
+        'a(Lcom/heytap/device/ui/weight/scale/BindableScaleDevice;Lcom/heytap/device/ui/weight/scale/f;Laa/d;)V',
+        'b()V', 'c()V', 'stopSearch()V', 'release()V',
+    }
+    req['com.heytap.device.manager.WeightScaleServiceImpl'] = {
+        'q0(Lcom/heytap/databaseengine/model/weight/WeightBodyFat;Ljava/lang/String;)Lcom/heytap/databaseengine/model/weight/WeightBodyFat;',
+    }
+    req['com.heytap.health.devicemanager.util.f'] = {'M()V', 'b0()V', 'h()V'}
+    rename_cls(req, 'gq.a', 'nq.a')
+    rename_cls(flds, 'gq.a', 'nq.a')
+    rename_cls(req, 'fh1.a', 'c31.a')
+    rename_cls(req, 'bg1.b', 's81.a')
+    req['s81.a'] = {'z(Ljava/lang/String;)V'}
+    rename_cls(req, 'n11.c', 'com.platform.account.third.api.b')
+    req['com.platform.account.third.api.b'] = {
+        '<init>(Ljava/lang/Object;ILjava/lang/Object;Ljava/lang/Object;)V',
+        'N0(Lcom/heytap/device/ui/weight/scale/BindableScaleDevice;)V',
+        'M0(Ljava/lang/String;)V',
+    }
+    rename_cls(req, 'qg.a', 'u0.b')
+    req['u0.b'] = {'p()Lcom/heytap/health/account/IAccount;'}
+    req['com.heytap.health.account.IAccount'] = {'getSsoid()Ljava/lang/String;', 'e(Lqe/b;)V'}
+    rename_cls(req, 'je.b', 'qe.b')
+    rename_cls(req, 'hq.a', 'oq.a')
+    rename_cls(flds, 'hq.a', 'oq.a')
+    rename_cls(req, 'com.heytap.health.devicemanager.bluetooth.b', 'com.heytap.health.devicemanager.bluetooth.a')
+    flds.pop('com.heytap.health.devicemanager.bluetooth.a', None)
+    rename_cls(flds, 'com.heytap.health.devicemanager.bluetooth.b', 'com.heytap.health.devicemanager.bluetooth.a')
+    req['com.heytap.health.devicemanager.bluetooth.c'] = {
+        '<init>(Lcom/heytap/health/devicemanager/bluetooth/k;)V',
+        'onScanFailed(I)V',
+        'onScanResult(ILandroid/bluetooth/le/ScanResult;)V',
+    }
+    req.pop('com.heytap.health.devicemanager.bluetooth.d', None)
+    rename_cls(req, 'com.heytap.health.devicemanager.bluetooth.l', 'com.heytap.health.devicemanager.bluetooth.k')
+    flds['com.heytap.health.devicemanager.bluetooth.c'] = {'a:Lcom/heytap/health/devicemanager/bluetooth/k;'}
+    flds.pop('com.heytap.health.devicemanager.bluetooth.d', None)
+    flds['com.heytap.health.devicemanager.bluetooth.k'] = {
+        'r:Landroid/bluetooth/le/BluetoothLeScanner;',
+        's:Lcom/heytap/health/devicemanager/bluetooth/c;',
+    }
+    flds.pop('com.heytap.health.devicemanager.bluetooth.l', None)
+    flds['am1.a'] = {'j:Ljava/lang/Object;'}
+    req['com.heytap.health.watchpair.watchconnect.pair.pair.DeviceListViewModel'] = {
+        'o()Lcom/heytap/health/devicemanager/bluetooth/k;',
+        'p()V',
+        'u(Lcom/heytap/health/devicemanager/bluetooth/a;)V',
+        'run()V',
+    }
+    req['com.heytap.health.zxinglite.CaptureActivity'] = {'o4(Lrk0/g;)Z', 'v6()V'}
+    rename_cls(flds, 'bk0.e', 'ik0.e')
+    rename_cls(flds, 'kk0.f', 'rk0.g')
+    rename_cls(req, 'com.heytap.sports.move.treadmill.manager.k', 'com.heytap.sports.move.treadmill.manager.l')
+    req['com.heytap.sports.move.treadmill.manager.e'] = {
+        'a(Lcom/heytap/sports/move/treadmill/manager/g;Ljava/lang/Long;Ljava/lang/Integer;Ljava/lang/Integer;Ljava/lang/Integer;Ljava/lang/String;)Lcom/heytap/databaseengine/model/SportDataDetail;',
+        'b(Lcom/heytap/sports/move/treadmill/manager/g;)Lcom/heytap/databaseengine/model/OneTimeSport;',
+    }
+    req['com.heytap.sports.move.treadmill.manager.f'] = {'a()V', 'b(Lcom/heytap/sports/move/treadmill/manager/RunData;)V'}
+    req.pop('com.heytap.sports.move.treadmill.manager.d', None)
+    flds['com.heytap.sports.move.treadmill.manager.l'] = {
+        'a:Lcj/b;', 'c:I', 'd:I', 'e:Ljava/lang/String;',
+        'g:Landroidx/lifecycle/MutableLiveData;',
+        'i:Lcom/heytap/sports/move/treadmill/manager/f;',
+        'j:Lwr/d;', 'k:Lcom/heytap/sports/move/treadmill/manager/RunData;',
+    }
+    flds.pop('com.heytap.sports.move.treadmill.manager.k', None)
+    flds['com.heytap.sports.move.treadmill.manager.g'] = {'c:Ljava/lang/String;'}
+    flds.pop('com.heytap.sports.move.treadmill.manager.f', None)
+    flds['com.heytap.sports.move.treadmill.ui.treadmill.SportDeviceConnectViewModel'] = {
+        'j:Lcom/heytap/sports/move/treadmill/manager/l;',
+    }
+    flds['com.heytap.sports.move.treadmill.ui.treadmill.TreadmillRunningViewModel'] = {
+        'j:Lcom/heytap/sports/move/treadmill/manager/l;',
+        'k:Lcom/heytap/sports/move/treadmill/manager/h;',
+    }
+    flds['com.heytap.sports.move.treadmill.ui.treadmill.TreadmillRunningActivity'] = {
+        (x.replace('Lwt0/i;', 'Lhu0/j;') if 'Lwt0/i;' in x else x)
+        for x in flds['com.heytap.sports.move.treadmill.ui.treadmill.TreadmillRunningActivity']
+    }
+    req['cj.b'] = {
+        'a(Lfj/a;)V', 'b()V', 'c(Ljava/util/UUID;Ljava/util/UUID;)Ldj/f;',
+        'e()Lcom/platform/account/third/api/b;', 'j(Lfj/a;)V', 'k(Ljava/util/UUID;Ljava/util/UUID;)Lfj/a;',
+    }
+    req.pop('vi.b', None)
+    rename_cls(req, 'vi.d', 'cj.d')
+    rename_cls(flds, 'vi.d', 'cj.d')
+    flds['cj.b'] = {
+        'i:Ljava/lang/String;', 'j:Landroid/os/Handler;', 'l:Lcj/d;',
+        'm:Ljava/util/LinkedList;', 'o:Ljava/util/concurrent/atomic/AtomicReference;',
+    }
+    flds.pop('vi.b', None)
+    flds.pop('n11.c', None)
+    flds['com.platform.account.third.api.b'] = {
+        'i:I',
+        'j:Ljava/lang/Object;',
+        'k:Ljava/lang/Object;',
+        'l:Ljava/lang/Object;',
+    }
+    flds.pop('s9.e1', None)
+    req['dj.a'] = {'b(Ldj/b;)V'}
+    req.pop('wi.a', None)
+    rename_cls(req, 'wi.d', 'dj.d')
+    rename_cls(flds, 'wi.b', 'dj.b')
+    flds['dj.f'] = {'a:Lux0/a;', 'b:Lk31/b;', 'c:Ldj/d;', 'd:I'}
+    flds.pop('wi.f', None)
+    rename_cls(req, 'yi.a', 'fj.a')
+    flds['fj.a'] = {'a:I', 'c:Ldj/a;'}
+    flds.pop('yi.a', None)
+    req['com.heytap.device.ui.weight.utils.h0'] = {'f()Lcom/heytap/device/ui/weight/utils/g0;'}
+    req.pop('com.heytap.device.ui.weight.utils.i0', None)
+    rename_cls(flds, 'com.heytap.device.ui.weight.utils.h0', 'com.heytap.device.ui.weight.utils.g0')
+    req['com.heytap.sporthealth.blib.basic.BasicStateViewModel'] = {'z()Ljava/lang/Object;'}
+    rename_cls(req, 'pr.d', 'wr.d')
+    rename_cls(req, 'xi.e', 'ej.e')
+    rename_cls(flds, 'xi.e', 'ej.e')
+    rename_cls(req, 'com.heytap.sports.cast.phone.p0', 'com.heytap.sports.cast.phone.r0')
+    flds[BASE + 'h'] = {
+        'Companion:Lcom/heytap/device/ui/weight/scale/boohee/c;',
+        'e:Landroid/os/Handler;', 'j:La10/c;',
+        'v:Lcom/heytap/device/ui/weight/scale/boohee/w;',
+        'x:Lc31/a;', 'n:Z',
+    }
+    flds[BASE + 'w'] = {'b:Z', 'e:Ls81/a;'}
+    supers.clear()
+    supers['wr.d'] = 'ej.e'
+    supers['com.heytap.health.devicemanager.bluetooth.k'] = 'am1.a'
+    return req, flds, supers
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('apk')
+    parser.add_argument('--profile', choices=['auto', '6.13.3', '6.13.2'], default='auto')
     args = parser.parse_args()
     classes = {}
     all_fields = {}
@@ -880,22 +1013,34 @@ def main():
                 for owner, flds in fields_map.items():
                     all_fields.setdefault(owner, set()).update(flds)
                 all_superclasses.update(super_map)
-    for owner, methods in REQUIRED.items():
+    profile = args.profile
+    if profile == 'auto':
+        if 'BODY_FAT_MODELS_BOOHEE:[Ljava/lang/String;' in all_fields.get('gq.a', set()):
+            profile = '6.13.3'
+        elif 'BODY_FAT_MODELS_BOOHEE:[Ljava/lang/String;' in all_fields.get('nq.a', set()):
+            profile = '6.13.2'
+        else:
+            raise SystemExit('Could not auto-detect profile; specify --profile explicitly')
+    if profile == '6.13.2':
+        req, req_fields, req_supers = build_profile_6132()
+    else:
+        req, req_fields, req_supers = REQUIRED, REQUIRED_FIELDS, REQUIRED_SUPERCLASSES
+    for owner, methods in req.items():
         if owner not in classes:
             raise SystemExit('Missing class: ' + owner)
         if not (methods <= classes[owner]):
             raise SystemExit('Missing methods: ' + owner + ' ' + repr(methods - classes[owner]))
-    for owner, flds in REQUIRED_FIELDS.items():
+    for owner, flds in req_fields.items():
         if owner not in all_fields:
             raise SystemExit('Missing field owner: ' + owner)
         if not (flds <= all_fields[owner]):
             raise SystemExit('Missing fields: ' + owner + ' ' + repr(flds - all_fields[owner]))
-    for cls, expected_super in REQUIRED_SUPERCLASSES.items():
+    for cls, expected_super in req_supers.items():
         actual_super = all_superclasses.get(cls)
         if actual_super != expected_super:
             raise SystemExit('Unexpected superclass: %s expected %s got %r' % (cls, expected_super, actual_super))
-    print('PASS: %d host classes, %d method signatures, %d exact fields, and %d superclasses verified for OPPO Health 6.13.2' %
-          (len(REQUIRED), sum(map(len, REQUIRED.values())), sum(map(len, REQUIRED_FIELDS.values())), len(REQUIRED_SUPERCLASSES)))
+    print('PASS: %d host classes, %d method signatures, %d exact fields, and %d superclasses verified for OPPO Health %s' %
+          (len(req), sum(map(len, req.values())), sum(map(len, req_fields.values())), len(req_supers), profile))
 
 
 if __name__ == '__main__':

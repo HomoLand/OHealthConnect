@@ -44,6 +44,8 @@ import io.github.homoland.ohealthconnect.xiaomi.MiHomeBridgeClient
 import java.io.File
 import java.io.FileOutputStream
 import java.lang.ref.WeakReference
+import java.lang.reflect.InvocationTargetException
+import java.lang.reflect.Proxy
 import java.util.Collections
 import java.util.LinkedList
 import java.util.Locale
@@ -288,9 +290,10 @@ object FtmsTreadmillBridgeHook {
         val managerClass = XposedApi.findClass(cl, OppoHostContract.TREADMILL_MANAGER)
         val runningActivityClass = XposedApi.findClass(cl, OppoHostContract.TREADMILL_RUNNING_ACTIVITY)
         val connectionActivityClass = XposedApi.findClass(cl, OppoHostContract.SPORT_DEVICE_CONNECTION_ACTIVITY)
-        val connectCallbackClass = XposedApi.findClass(cl, OppoHostContract.TREADMILL_CONNECT_CALLBACK)
         val bleClientClass = XposedApi.findClass(cl, OppoHostContract.BLE_CLIENT)
         val gattChannelClass = XposedApi.findClass(cl, OppoHostContract.BLE_GATT_CHANNEL)
+        val bleActionCallbackClass = XposedApi.findClass(cl, OppoHostContract.BLE_ACTION_CALLBACK)
+        val bleActionCallbackMethod = OppoHostContract.BLE_ACTION_CALLBACK_METHOD
 
         val enableKeepRun = { activity: Any ->
             val mac = OppoReflect.readFieldString(activity, "k")
@@ -460,65 +463,85 @@ object FtmsTreadmillBridgeHook {
             }
         }
 
-        XposedApi.hookAll(connectCallbackClass, "b") { chain ->
-            val cb = chain.thisObject ?: return@hookAll chain.proceed()
-            val manager = OppoReflect.readField(cb, "j")
-            if (manager == null || manager.javaClass.name != OppoHostContract.TREADMILL_MANAGER) {
-                return@hookAll chain.proceed()
-            }
-            val result = chain.args.firstOrNull() ?: return@hookAll chain.proceed()
-            val code = (OppoReflect.readField(result, "a") as? Number)?.toInt()
-            if (code != 1) {
-                val currentMac = OppoReflect.readFieldString(manager, "e")
-                val hasActiveSession = OppoReflect.readField(manager, "i") != null
-                val fallbackTarget = if (!hasActiveSession) {
-                    FtmsSessionRuntime.consumeQrFallbackTarget(currentMac)
-                } else {
+        XposedApi.hookBefore(bleClientClass, "a") { chain ->
+            val request = chain.args.firstOrNull() ?: return@hookBefore
+            val opType = (OppoReflect.call(request, "b") as? Number)?.toInt() ?: return@hookBefore
+            if (opType != 1) return@hookBefore
+            val origCb = OppoReflect.readField(request, "c") ?: return@hookBefore
+            if (Proxy.isProxyClass(origCb.javaClass)) return@hookBefore
+            val manager = OppoReflect.readField(origCb, "j") ?: return@hookBefore
+            if (!managerClass.isInstance(manager)) return@hookBefore
+            val requestBleClient = OppoReflect.readField(request, "b")
+            val proxyCb = OppoReflect.newProxy(cl, bleActionCallbackClass) { method, args ->
+                if (method.name == bleActionCallbackMethod) {
+                    val result = args?.firstOrNull()
+                    if (shouldIgnoreStaleConnectCallback(manager, requestBleClient)) {
+                        return@newProxy null
+                    }
+                    if (handleNullConnectResult(manager, result)) {
+                        return@newProxy null
+                    }
+                    val code = (OppoReflect.readField(result!!, "a") as? Number)?.toInt()
+                    if (code != 1) {
+                        val currentMac = OppoReflect.readFieldString(manager, "e")
+                        val hasActiveSession = OppoReflect.readField(manager, "i") != null
+                        val fallbackTarget = if (!hasActiveSession) {
+                            FtmsSessionRuntime.consumeQrFallbackTarget(currentMac)
+                        } else {
+                            null
+                        }
+                        val ctx = OppoReflect.context()
+                        if (fallbackTarget != null && ctx != null) {
+                            BridgeLog.i("ftms qr direct connect failed for mac=${BridgeLog.maskedMac(currentMac.orEmpty())}; falling back to BLE name scan")
+                            cleanupBleClient(manager)
+                            FtmsSessionRuntime.scanAndConnectQrTarget(
+                                context = ctx,
+                                target = fallbackTarget,
+                                skipCache = true,
+                                excludeMac = currentMac,
+                                onFoundMac = { resolvedMac ->
+                                    if (OppoReflect.readField(manager, "g") == null) return@scanAndConnectQrTarget
+                                    BridgeLog.i("ftms qr scan fallback connecting mac=${BridgeLog.maskedMac(resolvedMac)}")
+                                    OppoReflect.set(manager, "c", 0)
+                                    OppoReflect.set(manager, "e", resolvedMac)
+                                    activeConnectionActivityRef?.get()?.let { OppoReflect.set(it, "k", resolvedMac) }
+                                    OppoReflect.call(manager, "b", resolvedMac, false)
+                                },
+                                onNotFound = {
+                                    OppoReflect.set(manager, "c", 0)
+                                    OppoReflect.readField(manager, "g")?.let { OppoReflect.call(it, "postValue", 0) }
+                                },
+                            )
+                            return@newProxy null
+                        }
+                        return@newProxy OppoReflect.call(origCb, bleActionCallbackMethod, result)
+                    }
+                    OppoReflect.set(manager, "c", 0)
+                    val bleClient = OppoReflect.readField(manager, "a")
+                    if (bleClient == null) {
+                        OppoReflect.readField(manager, "g")?.let { OppoReflect.call(it, "postValue", 0) }
+                        return@newProxy null
+                    }
+                    val bleMac = OppoReflect.readFieldString(bleClient, "i")
+                    if (!bleMac.isNullOrBlank()) {
+                        OppoReflect.set(manager, "e", bleMac)
+                    }
+                    val started = startDeferredHandshakeAndSubscribe(cl, manager, bleClient) {
+                        OppoReflect.readField(manager, "g")?.let { OppoReflect.call(it, "postValue", 1) }
+                    }
+                    if (!started) {
+                        OppoReflect.readField(manager, "g")?.let { OppoReflect.call(it, "postValue", 0) }
+                    }
                     null
+                } else {
+                    try {
+                        method.invoke(origCb, *(args ?: emptyArray()))
+                    } catch (e: InvocationTargetException) {
+                        throw e.targetException
+                    }
                 }
-                val ctx = OppoReflect.context()
-                if (fallbackTarget != null && ctx != null) {
-                    BridgeLog.i("ftms qr direct connect failed for mac=${BridgeLog.maskedMac(currentMac.orEmpty())}; falling back to BLE name scan")
-                    cleanupBleClient(manager)
-                    FtmsSessionRuntime.scanAndConnectQrTarget(
-                        context = ctx,
-                        target = fallbackTarget,
-                        skipCache = true,
-                        excludeMac = currentMac,
-                        onFoundMac = { resolvedMac ->
-                            if (OppoReflect.readField(manager, "g") == null) return@scanAndConnectQrTarget
-                            BridgeLog.i("ftms qr scan fallback connecting mac=${BridgeLog.maskedMac(resolvedMac)}")
-                            OppoReflect.set(manager, "c", 0)
-                            OppoReflect.set(manager, "e", resolvedMac)
-                            activeConnectionActivityRef?.get()?.let { OppoReflect.set(it, "k", resolvedMac) }
-                            OppoReflect.call(manager, "b", resolvedMac, false)
-                        },
-                        onNotFound = {
-                            OppoReflect.set(manager, "c", 0)
-                            OppoReflect.readField(manager, "g")?.let { OppoReflect.call(it, "postValue", 0) }
-                        },
-                    )
-                    return@hookAll null
-                }
-                return@hookAll chain.proceed()
             }
-            OppoReflect.set(manager, "c", 0)
-            val bleClient = OppoReflect.readField(manager, "a")
-            if (bleClient == null) {
-                OppoReflect.readField(manager, "g")?.let { OppoReflect.call(it, "postValue", 0) }
-                return@hookAll null
-            }
-            val bleMac = OppoReflect.readFieldString(bleClient, "i")
-            if (!bleMac.isNullOrBlank()) {
-                OppoReflect.set(manager, "e", bleMac)
-            }
-            val started = startDeferredHandshakeAndSubscribe(cl, manager, bleClient) {
-                OppoReflect.readField(manager, "g")?.let { OppoReflect.call(it, "postValue", 1) }
-            }
-            if (!started) {
-                OppoReflect.readField(manager, "g")?.let { OppoReflect.call(it, "postValue", 0) }
-            }
-            null
+            OppoReflect.set(request, "c", proxyCb)
         }
 
         XposedApi.hookAll(managerClass, "b") { chain ->
@@ -605,7 +628,7 @@ object FtmsTreadmillBridgeHook {
                             reqHandler.sendEmptyMessage(2)
                         }
                     }
-                    BridgeLog.i("ftms deferred cj.b op=$opType while handshake active")
+                    BridgeLog.i("ftms deferred bleClient op=$opType while handshake active")
                     return@hookAll null
                 }
             }
@@ -1539,8 +1562,8 @@ object FtmsTreadmillBridgeHook {
     }
 
     /**
-     * Instantiates `wr.d` (`TREADMILL_EXT_DATA`), whose 1-arg `(byte[])` constructor R8 may inline/strip
-     * into its superclass `ej.e(byte[])` (`a:[B`).
+     * Instantiates `pr.d` (`TREADMILL_EXT_DATA`), whose 1-arg `(byte[])` constructor R8 may inline/strip
+     * into its superclass `xi.e(byte[])` (`a:[B`).
      */
     internal fun createTreadmillExtData(dataCls: Class<*>, bytes: ByteArray): Any {
         val directCtor = runCatching {
@@ -1552,6 +1575,26 @@ object FtmsTreadmillBridgeHook {
         return OppoReflect.allocateInstance(dataCls).also { instance ->
             OppoReflect.set(instance, "a", bytes)
         }
+    }
+
+    /**
+     * Returns true when a connect callback belongs to a superseded `bleClient` instance
+     * (after `manager.b()` replaced `manager.a` while an older message was still queued).
+     */
+    internal fun shouldIgnoreStaleConnectCallback(manager: Any, requestBleClient: Any?): Boolean {
+        if (requestBleClient == null) return false
+        return OppoReflect.readField(manager, "a") !== requestBleClient
+    }
+
+    /**
+     * Handles a null connect result safely without forwarding null into the native callback
+     * (`com.heytap.device.data.a.b(bVar)` immediately dereferences `bVar.a`).
+     */
+    internal fun handleNullConnectResult(manager: Any, result: Any?): Boolean {
+        if (result != null) return false
+        OppoReflect.set(manager, "c", 0)
+        OppoReflect.readField(manager, "g")?.let { OppoReflect.call(it, "postValue", 0) }
+        return true
     }
 
     private fun dp(context: Context, value: Int): Int =

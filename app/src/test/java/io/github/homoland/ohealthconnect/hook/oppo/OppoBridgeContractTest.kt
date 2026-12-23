@@ -29,7 +29,7 @@ import org.junit.Before
 import org.junit.Test
 import java.lang.reflect.Proxy
 
-/** Fixtures reflect the inspected 6.13.2 signatures; this does not execute the proprietary algorithm. */
+/** Fixtures reflect the inspected 6.13.3 signatures; this does not execute the proprietary algorithm. */
 class OppoBridgeContractTest {
     class Manager {
         var manager: BHScaleManager? = null
@@ -59,17 +59,17 @@ class OppoBridgeContractTest {
     private val record = MeasurementRecord(1000, 61.05, 551)
 
     @Before fun reset() {
-        u0.b.p().ssoid = "fixture-account-A"
+        qg.a.h().ssoid = "fixture-account-A"
         z.skip = true
         g0.received = null
     }
 
     @After fun cleanup() {
-        u0.b.p().ssoid = "fixture-account-A"
+        qg.a.h().ssoid = "fixture-account-A"
     }
 
-    @Test fun targetVersionMatches6132() {
-        assertEquals("6.13.2_002f743_261208", BridgeConstants.TARGET_VERSION)
+    @Test fun targetVersionMatches6133() {
+        assertEquals("6.13.3_cca23a1_261221", BridgeConstants.TARGET_VERSION)
     }
 
     @Test fun firstUseInitializesWithContextAndRefreshesNullUserTag() {
@@ -110,7 +110,7 @@ class OppoBridgeContractTest {
     }
 
     @Test fun overlayDoesNotNeedExistingDeviceTemplate() {
-        val item = factory.createWeightDevice(mac, true) as oq.a
+        val item = factory.createWeightDevice(mac, true) as hq.a
         assertEquals(mac, item.id); assertEquals(mac, item.mac); assertEquals(100, item.deviceType)
         assertTrue(item.connectScale); assertTrue(item.m)
     }
@@ -134,10 +134,10 @@ class OppoBridgeContractTest {
     }
 
     @Test fun staleTicketIsInvalidAfterAccountSwitch() {
-        u0.b.p().ssoid = "fixture-account-A"
+        qg.a.h().ssoid = "fixture-account-A"
         val ticket = OppoAfuRuntime.Ticket(OppoAccount.key(loader))
         assertTrue(ticket.valid(loader))
-        u0.b.p().ssoid = "fixture-account-B"
+        qg.a.h().ssoid = "fixture-account-B"
         assertFalse(ticket.valid(loader)); assertFalse(ticket.active)
     }
 
@@ -228,7 +228,7 @@ class OppoBridgeContractTest {
         val bh = factory.createBhDevice(mac, XiaomiModels.MS3001) as BHDeviceModel
         assertEquals(BHScaleType.BHScaleType_eight_bodyFat, bh.deviceType)
         assertFalse(bh.isConnectScale)
-        val item = factory.createWeightDevice(mac, false, XiaomiModels.MS3001) as oq.a
+        val item = factory.createWeightDevice(mac, false, XiaomiModels.MS3001) as hq.a
         assertEquals(XiaomiModels.MS3001, item.model)
         assertEquals("小米", item.manufacturer)
         assertFalse(item.m)

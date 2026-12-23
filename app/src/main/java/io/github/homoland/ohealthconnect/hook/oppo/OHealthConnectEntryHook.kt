@@ -28,7 +28,7 @@ internal object OHealthConnectEntryHook {
                 (rawEntries as MutableList<Any?>).add(insertIdx, injected)
                 return rawEntries
             } catch (_: UnsupportedOperationException) {
-                // Fall back to a mutable copy when composable.k.c receives an unmodifiable List.
+                // Fall back to a mutable copy when composable.l.c receives an unmodifiable List.
             }
         }
         return ArrayList<Any?>(rawEntries.size + 1).apply {
@@ -94,7 +94,7 @@ internal object OHealthConnectEntryHook {
             if (newArgs != null) chain.proceed(newArgs) else chain.proceed()
         }
 
-        BridgeLog.i("OHealthConnectEntryHook installed (6.13.2)")
+        BridgeLog.i("OHealthConnectEntryHook installed (${OppoHostContract.current.profileId})")
     }
 
     private fun launchOHealthConnect() {

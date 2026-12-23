@@ -122,15 +122,18 @@ class AboutActivity : Activity() {
         bodyContainer.addView(BridgePageUi.sectionHeader(this, "运行环境", "", p, topMarginDp = 22))
         val envCard = BridgePageUi.cardContainer(this, p)
         val (hostBadge, hostTone) = when (hostInfo.status) {
-            HostCompatStatus.MATCHED -> "已适配" to BadgeTone.OK
-            HostCompatStatus.MINOR_DIFF -> "基本适配" to BadgeTone.OK
-            HostCompatStatus.MISMATCH -> "版本不同" to BadgeTone.WARN
+            HostCompatStatus.MATCHED -> "已验证" to BadgeTone.OK
+            HostCompatStatus.MINOR_DIFF -> "同系适配" to BadgeTone.OK
+            HostCompatStatus.MISMATCH -> "未验证" to BadgeTone.WARN
             HostCompatStatus.NOT_INSTALLED -> "未安装" to BadgeTone.WARN
         }
+        val installedLabel = hostInfo.installedVersionName?.trim()?.takeIf { it.isNotEmpty() } ?: "未安装"
+        val verifiedSummary = ModuleMetadata.formatVerifiedSummary(hostInfo.verifiedVersions)
+            .ifEmpty { hostInfo.targetVersion.ifBlank { "无" } }
         val hostSubtitle = buildString {
-            append("已安装：${hostInfo.installedVersionName ?: "未安装"}")
+            append("已安装：$installedLabel")
             append('\n')
-            append("适配基线：${hostInfo.targetVersion}")
+            append("已验证：$verifiedSummary")
         }
         envCard.addView(
             BridgePageUi.settingRow(

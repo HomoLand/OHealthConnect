@@ -61,14 +61,14 @@ class BooheeKeepAliveTest {
 
     @Before fun reset() {
         OppoAfuRuntime.stopAll()
-        u0.b.p().ssoid = "keep-alive-account"
+        qg.a.h().ssoid = "keep-alive-account"
         z.skip = true
         g0.received = null
     }
 
     @After fun cleanup() {
         OppoAfuRuntime.stopAll()
-        u0.b.p().ssoid = "fixture-account-A"
+        qg.a.h().ssoid = "fixture-account-A"
     }
 
     private fun start(driver: DeviceDriver, account: String = OppoAccount.key(loader)) =
@@ -149,7 +149,7 @@ class BooheeKeepAliveTest {
         assertNull(g0.received)
         start(driver)
         val switched = OppoAfuRuntime.background!!
-        u0.b.p().ssoid = "other-account"
+        qg.a.h().ssoid = "other-account"
         driver.history(record); driver.state(true)
         assertFalse(switched.active); assertTrue(states.isEmpty())
         assertNull(g0.received)
@@ -157,7 +157,7 @@ class BooheeKeepAliveTest {
 
     @Test fun queuedRequestFromOldAccountCannotReplaceCurrentTicket() {
         val oldAccount = OppoAccount.key(loader)
-        u0.b.p().ssoid = "other-account"
+        qg.a.h().ssoid = "other-account"
         val current = OppoAfuRuntime.Ticket(OppoAccount.key(loader))
         OppoAfuRuntime.background = current
         val driver = HistoryDriver(XiaomiModels.V2)
