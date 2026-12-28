@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify actual DEX declarations used by multi-version (6.13.2 / 6.13.3) bridge profiles, without executing the APK."""
+"""Verify actual DEX declarations used by multi-version (6.13.2-6.13.4) bridge profiles, without executing the APK."""
 import argparse
 import struct
 import zipfile
@@ -999,12 +999,13 @@ def build_profile_6132():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('apk')
-    parser.add_argument('--profile', choices=['auto', '6.13.3', '6.13.2'], default='auto')
+    parser.add_argument('--profile', choices=['auto', '6.13.4', '6.13.3', '6.13.2'], default='auto')
     args = parser.parse_args()
     classes = {}
     all_fields = {}
     all_superclasses = {}
     with zipfile.ZipFile(args.apk) as apk:
+        manifest_bytes = apk.read('AndroidManifest.xml') if 'AndroidManifest.xml' in apk.namelist() else b''
         for name in apk.namelist():
             if name.endswith('.dex'):
                 methods_map, fields_map, super_map = declarations(apk.read(name))
@@ -1016,7 +1017,12 @@ def main():
     profile = args.profile
     if profile == 'auto':
         if 'BODY_FAT_MODELS_BOOHEE:[Ljava/lang/String;' in all_fields.get('gq.a', set()):
-            profile = '6.13.3'
+            if '6.13.4'.encode('utf-16le') in manifest_bytes or b'6.13.4' in manifest_bytes:
+                profile = '6.13.4'
+            elif '6.13.3'.encode('utf-16le') in manifest_bytes or b'6.13.3' in manifest_bytes:
+                profile = '6.13.3'
+            else:
+                profile = '6.13.4'
         elif 'BODY_FAT_MODELS_BOOHEE:[Ljava/lang/String;' in all_fields.get('nq.a', set()):
             profile = '6.13.2'
         else:

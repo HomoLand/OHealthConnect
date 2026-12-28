@@ -2,8 +2,9 @@ package io.github.homoland.ohealthconnect
 
 object BridgeConstants {
     const val TARGET_PACKAGE = "com.heytap.health"
-    const val TARGET_VERSION = "6.13.3_cca23a1_261221"
+    const val TARGET_VERSION = "6.13.4_39b2b02_261224"
     val VERIFIED_VERSIONS = listOf(
+        "6.13.4_39b2b02_261224",
         "6.13.3_cca23a1_261221",
         "6.13.2_002f743_261208",
     )

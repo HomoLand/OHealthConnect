@@ -29,7 +29,7 @@ import org.junit.Before
 import org.junit.Test
 import java.lang.reflect.Proxy
 
-/** Fixtures reflect the inspected 6.13.3 signatures; this does not execute the proprietary algorithm. */
+/** Fixtures reflect the inspected 6.13.4 / 6.13.3 signatures; this does not execute the proprietary algorithm. */
 class OppoBridgeContractTest {
     class Manager {
         var manager: BHScaleManager? = null
@@ -68,8 +68,16 @@ class OppoBridgeContractTest {
         qg.a.h().ssoid = "fixture-account-A"
     }
 
-    @Test fun targetVersionMatches6133() {
-        assertEquals("6.13.3_cca23a1_261221", BridgeConstants.TARGET_VERSION)
+    @Test fun targetVersionMatches6134() {
+        assertEquals("6.13.4_39b2b02_261224", BridgeConstants.TARGET_VERSION)
+        assertEquals(
+            listOf(
+                "6.13.4_39b2b02_261224",
+                "6.13.3_cca23a1_261221",
+                "6.13.2_002f743_261208",
+            ),
+            BridgeConstants.VERIFIED_VERSIONS,
+        )
     }
 
     @Test fun firstUseInitializesWithContextAndRefreshesNullUserTag() {

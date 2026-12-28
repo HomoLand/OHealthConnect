@@ -19,7 +19,7 @@ internal data class HostContractSnapshot(
     val resolutionSource: HostResolutionSource,
     val matchedSymbols: Set<String> = emptySet(),
     val missingSymbols: Set<String> = emptySet(),
-    // Dynamic class names (defaulting to verified 6.13.3 values)
+    // Dynamic class names (defaulting to verified 6.13.4 / 6.13.3 values)
     val bhDeviceManager: String = "com.heytap.device.ui.weight.scale.boohee.h",
     val booheeScaleBinder: String = "com.heytap.device.ui.weight.scale.boohee.y",
     val booheeCapability: String = "com.heytap.device.ui.weight.scale.boohee.z",
@@ -50,7 +50,7 @@ internal data class HostContractSnapshot(
     val bleActionCallback: String = "wi.a",
     val bleActionResult: String = "wi.b",
     val bleNotifyListener: String = "wi.d",
-    // Dynamic method names (defaulting to verified 6.13.3 values)
+    // Dynamic method names (defaulting to verified 6.13.4 / 6.13.3 values)
     val accountGatewayMethod: String = "h",
     val accountAddListenerMethod: String = "f",
     val booheeBinderBindMethod: String = "d",
@@ -70,6 +70,11 @@ internal data class HostContractSnapshot(
 
 internal object HostProfiles {
     const val CACHE_SCHEMA_VERSION = 2
+
+    val PROFILE_6_13_4 = HostContractSnapshot(
+        profileId = "6.13.4_39b2b02_261224",
+        resolutionSource = HostResolutionSource.VERIFIED_PROFILE,
+    )
 
     val PROFILE_6_13_3 = HostContractSnapshot(
         profileId = "6.13.3_cca23a1_261221",
@@ -128,11 +133,12 @@ internal object HostProfiles {
 
     /** Newest verified profile first so exact matches prefer the latest baseline. */
     val VERIFIED: List<HostContractSnapshot> = listOf(
+        PROFILE_6_13_4,
         PROFILE_6_13_3,
         PROFILE_6_13_2,
     )
 
-    val DEFAULT: HostContractSnapshot = PROFILE_6_13_3
+    val DEFAULT: HostContractSnapshot = PROFILE_6_13_4
 
     fun toCacheJson(snapshot: HostContractSnapshot, apkFingerprint: String): String {
         val json = JSONObject()

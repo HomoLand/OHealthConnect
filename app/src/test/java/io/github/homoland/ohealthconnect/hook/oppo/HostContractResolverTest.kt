@@ -517,6 +517,45 @@ class HostContractResolverTest {
     }
 
     @Test
+    fun verifiedProfilesDefaultTo6134InDescendingOrder() {
+        assertEquals(HostProfiles.PROFILE_6_13_4, HostProfiles.DEFAULT)
+        assertEquals(
+            listOf(
+                HostProfiles.PROFILE_6_13_4,
+                HostProfiles.PROFILE_6_13_3,
+                HostProfiles.PROFILE_6_13_2,
+            ),
+            HostProfiles.VERIFIED,
+        )
+    }
+
+    private fun assertScanMatchesProfile(expected: HostContractSnapshot, scan: HostDexScanner.DexScanResult) {
+        assertEquals(expected.accountGateway, scan.classes["accountGateway"])
+        assertEquals(expected.accountGatewayMethod, scan.methods["accountGatewayMethod"])
+        assertEquals(expected.accountAddListenerMethod, scan.methods["accountAddListenerMethod"])
+        assertEquals(expected.scaleModelKeys, scan.classes["scaleModelKeys"])
+        assertEquals(expected.couiPreferenceSection, scan.classes["couiPreferenceSection"])
+        assertEquals(expected.couiPreferenceEntry, scan.classes["couiPreferenceEntry"])
+        assertEquals(expected.phoneSportCastNotificationHelper, scan.classes["phoneSportCastNotificationHelper"])
+        assertEquals(expected.permHelper, scan.classes["permHelper"])
+        assertEquals(expected.permCallbackInterface, scan.classes["permCallbackInterface"])
+        assertEquals(expected.permCallbackDeniedMethod, scan.methods["permCallbackDeniedMethod"])
+        assertEquals(expected.bhDeviceManager, scan.classes["bhDeviceManager"])
+        assertEquals(expected.booheeScaleBinder, scan.classes["booheeScaleBinder"])
+        assertEquals(expected.booheeBinderCancelBindMethod, scan.methods["booheeBinderCancelBindMethod"])
+        assertEquals(expected.booheeBinderEndSearchMethod, scan.methods["booheeBinderEndSearchMethod"])
+        assertEquals(expected.booheeCapability, scan.classes["booheeCapability"])
+        assertEquals(expected.booheeUnclaimedImporter, scan.classes["booheeUnclaimedImporter"])
+        assertEquals(expected.booheeWeightMapper, scan.classes["booheeWeightMapper"])
+        assertEquals(expected.booheeUnclaimedImportCallback, scan.classes["booheeUnclaimedImportCallback"])
+        assertEquals(expected.booheeDeviceConverter, scan.classes["booheeDeviceConverter"])
+        assertEquals(expected.booheeMeasureErrorMethod, scan.methods["booheeMeasureErrorMethod"])
+        assertEquals(expected.keepAliveCoordinator, scan.classes["keepAliveCoordinator"])
+        assertEquals(expected.weightSelectedProfile, scan.classes["weightSelectedProfile"])
+        assertEquals(expected.pairDeviceInfo, scan.classes["pairDeviceInfo"])
+    }
+
+    @Test
     fun realApksMatchVerifiedProfilesViaDexScannerWhenPresentLocally() {
         val apk6132 = File(
             """C:\Users\cxxzo\.gemini\antigravity\brain\27f390a1-9824-4e9f-8130-d673986760b6\scratch\artifacts\ohealth_6.13.2.apk""",
@@ -524,59 +563,14 @@ class HostContractResolverTest {
         val apk6133 = File(
             """C:\Users\cxxzo\.gemini\antigravity\brain\27f390a1-9824-4e9f-8130-d673986760b6\scratch\ohealth_6133\base.apk""",
         )
-        assumeTrue("Local APKs not available in CI", apk6132.isFile && apk6133.isFile)
+        val apk6134 = File(
+            """C:\Users\cxxzo\.gemini\antigravity\brain\27f390a1-9824-4e9f-8130-d673986760b6\scratch\ohealth_6134\base.apk""",
+        )
+        assumeTrue("Local APKs not available in CI", apk6132.isFile && apk6133.isFile && apk6134.isFile)
 
-        val scan6132 = HostDexScanner.scanApk(apk6132.absolutePath)
-        val expected6132 = HostProfiles.PROFILE_6_13_2
-        assertEquals(expected6132.accountGateway, scan6132.classes["accountGateway"])
-        assertEquals(expected6132.accountGatewayMethod, scan6132.methods["accountGatewayMethod"])
-        assertEquals(expected6132.accountAddListenerMethod, scan6132.methods["accountAddListenerMethod"])
-        assertEquals(expected6132.scaleModelKeys, scan6132.classes["scaleModelKeys"])
-        assertEquals(expected6132.couiPreferenceSection, scan6132.classes["couiPreferenceSection"])
-        assertEquals(expected6132.couiPreferenceEntry, scan6132.classes["couiPreferenceEntry"])
-        assertEquals(expected6132.phoneSportCastNotificationHelper, scan6132.classes["phoneSportCastNotificationHelper"])
-        assertEquals(expected6132.permHelper, scan6132.classes["permHelper"])
-        assertEquals(expected6132.permCallbackInterface, scan6132.classes["permCallbackInterface"])
-        assertEquals(expected6132.permCallbackDeniedMethod, scan6132.methods["permCallbackDeniedMethod"])
-        assertEquals(expected6132.bhDeviceManager, scan6132.classes["bhDeviceManager"])
-        assertEquals(expected6132.booheeScaleBinder, scan6132.classes["booheeScaleBinder"])
-        assertEquals(expected6132.booheeBinderCancelBindMethod, scan6132.methods["booheeBinderCancelBindMethod"])
-        assertEquals(expected6132.booheeBinderEndSearchMethod, scan6132.methods["booheeBinderEndSearchMethod"])
-        assertEquals(expected6132.booheeCapability, scan6132.classes["booheeCapability"])
-        assertEquals(expected6132.booheeUnclaimedImporter, scan6132.classes["booheeUnclaimedImporter"])
-        assertEquals(expected6132.booheeWeightMapper, scan6132.classes["booheeWeightMapper"])
-        assertEquals(expected6132.booheeUnclaimedImportCallback, scan6132.classes["booheeUnclaimedImportCallback"])
-        assertEquals(expected6132.booheeDeviceConverter, scan6132.classes["booheeDeviceConverter"])
-        assertEquals(expected6132.booheeMeasureErrorMethod, scan6132.methods["booheeMeasureErrorMethod"])
-        assertEquals(expected6132.keepAliveCoordinator, scan6132.classes["keepAliveCoordinator"])
-        assertEquals(expected6132.weightSelectedProfile, scan6132.classes["weightSelectedProfile"])
-        assertEquals(expected6132.pairDeviceInfo, scan6132.classes["pairDeviceInfo"])
-
-        val scan6133 = HostDexScanner.scanApk(apk6133.absolutePath)
-        val expected6133 = HostProfiles.PROFILE_6_13_3
-        assertEquals(expected6133.accountGateway, scan6133.classes["accountGateway"])
-        assertEquals(expected6133.accountGatewayMethod, scan6133.methods["accountGatewayMethod"])
-        assertEquals(expected6133.accountAddListenerMethod, scan6133.methods["accountAddListenerMethod"])
-        assertEquals(expected6133.scaleModelKeys, scan6133.classes["scaleModelKeys"])
-        assertEquals(expected6133.couiPreferenceSection, scan6133.classes["couiPreferenceSection"])
-        assertEquals(expected6133.couiPreferenceEntry, scan6133.classes["couiPreferenceEntry"])
-        assertEquals(expected6133.phoneSportCastNotificationHelper, scan6133.classes["phoneSportCastNotificationHelper"])
-        assertEquals(expected6133.permHelper, scan6133.classes["permHelper"])
-        assertEquals(expected6133.permCallbackInterface, scan6133.classes["permCallbackInterface"])
-        assertEquals(expected6133.permCallbackDeniedMethod, scan6133.methods["permCallbackDeniedMethod"])
-        assertEquals(expected6133.bhDeviceManager, scan6133.classes["bhDeviceManager"])
-        assertEquals(expected6133.booheeScaleBinder, scan6133.classes["booheeScaleBinder"])
-        assertEquals(expected6133.booheeBinderCancelBindMethod, scan6133.methods["booheeBinderCancelBindMethod"])
-        assertEquals(expected6133.booheeBinderEndSearchMethod, scan6133.methods["booheeBinderEndSearchMethod"])
-        assertEquals(expected6133.booheeCapability, scan6133.classes["booheeCapability"])
-        assertEquals(expected6133.booheeUnclaimedImporter, scan6133.classes["booheeUnclaimedImporter"])
-        assertEquals(expected6133.booheeWeightMapper, scan6133.classes["booheeWeightMapper"])
-        assertEquals(expected6133.booheeUnclaimedImportCallback, scan6133.classes["booheeUnclaimedImportCallback"])
-        assertEquals(expected6133.booheeDeviceConverter, scan6133.classes["booheeDeviceConverter"])
-        assertEquals(expected6133.booheeMeasureErrorMethod, scan6133.methods["booheeMeasureErrorMethod"])
-        assertEquals(expected6133.keepAliveCoordinator, scan6133.classes["keepAliveCoordinator"])
-        assertEquals(expected6133.weightSelectedProfile, scan6133.classes["weightSelectedProfile"])
-        assertEquals(expected6133.pairDeviceInfo, scan6133.classes["pairDeviceInfo"])
+        assertScanMatchesProfile(HostProfiles.PROFILE_6_13_2, HostDexScanner.scanApk(apk6132.absolutePath))
+        assertScanMatchesProfile(HostProfiles.PROFILE_6_13_3, HostDexScanner.scanApk(apk6133.absolutePath))
+        assertScanMatchesProfile(HostProfiles.PROFILE_6_13_4, HostDexScanner.scanApk(apk6134.absolutePath))
     }
 
     private class MockAdapter {

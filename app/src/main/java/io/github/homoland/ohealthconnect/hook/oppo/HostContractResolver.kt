@@ -16,7 +16,7 @@ import java.util.UUID
 
 /**
  * 3-layer host contract resolver:
- * 1) Verified profiles (`6.13.3`, `6.13.2`) checked via lightweight reflection probes.
+ * 1) Verified profiles (`6.13.2-6.13.4`) checked via lightweight reflection probes.
  * 2) Pure-Kotlin DEX header + minimal code-ref fallback (cached per APK fingerprint) for unseen versions.
  * 3) Structural reflection derivation from R8-kept anchor classes (always runs to verify/resolve 1–2 hop symbols).
  */

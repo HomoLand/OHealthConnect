@@ -58,12 +58,58 @@ internal object ModuleMetadata {
         }
     }
 
-    fun formatVerifiedSummary(verifiedVersions: List<String> = BridgeConstants.VERIFIED_VERSIONS): String =
-        verifiedVersions
+    fun formatVerifiedSummary(verifiedVersions: List<String> = BridgeConstants.VERIFIED_VERSIONS): String {
+        val unique = verifiedVersions
             .map { it.substringBefore('_').trim() }
             .filter { it.isNotEmpty() }
             .distinct()
-            .joinToString(" / ")
+        if (unique.isEmpty()) return ""
+
+        data class SemVer3(val major: Int, val minor: Int, val patch: Int)
+        data class PatchRange(val major: Int, val minor: Int, val startPatch: Int, val endPatch: Int)
+
+        val parsed = ArrayList<SemVer3>(unique.size)
+        val fallback = ArrayList<String>()
+        for (entry in unique) {
+            val parts = entry.split('.')
+            val ver = if (parts.size == 3) {
+                val maj = parts[0].toIntOrNull()
+                val min = parts[1].toIntOrNull()
+                val pat = parts[2].toIntOrNull()
+                if (maj != null && min != null && pat != null &&
+                    parts.all { p -> p.isNotEmpty() && p.all(Char::isDigit) }
+                ) {
+                    SemVer3(maj, min, pat)
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+            if (ver != null) parsed.add(ver) else fallback.add(entry)
+        }
+
+        val runs = ArrayList<PatchRange>()
+        for (curr in parsed.sortedWith(compareBy(SemVer3::major, SemVer3::minor, SemVer3::patch))) {
+            val last = runs.lastOrNull()
+            if (last != null && curr.major == last.major && curr.minor == last.minor && curr.patch == last.endPatch + 1) {
+                runs[runs.lastIndex] = last.copy(endPatch = curr.patch)
+            } else {
+                runs.add(PatchRange(curr.major, curr.minor, curr.patch, curr.patch))
+            }
+        }
+
+        val formattedRuns = runs
+            .sortedWith(compareByDescending<PatchRange> { it.major }.thenByDescending { it.minor }.thenByDescending { it.endPatch })
+            .map { run ->
+                if (run.startPatch == run.endPatch) {
+                    "${run.major}.${run.minor}.${run.startPatch}"
+                } else {
+                    "${run.major}.${run.minor}.${run.startPatch}-${run.major}.${run.minor}.${run.endPatch}"
+                }
+            }
+        return (formattedRuns + fallback).joinToString(" / ")
+    }
 
     fun readHostVersionInfo(context: Context): HostVersionInfo {
         val pkgInfo = runCatching {
