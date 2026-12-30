@@ -11,6 +11,7 @@ import java.util.concurrent.ConcurrentHashMap
 internal object OppoAfuRuntime {
     class Ticket(val account: String, val mac: String? = null, val model: String = BridgeConstants.AFU_MODEL) {
         @Volatile var active = true
+        @Volatile var preparing = false
         @Volatile var cancelScan: (() -> Unit)? = null
         @Volatile var gaveUp = false
         fun valid(cl: ClassLoader): Boolean {
@@ -46,6 +47,7 @@ internal object OppoAfuRuntime {
 
     fun pruneStaleMeasure() {
         val current = measure ?: return
+        if (current.preparing) return
         val hasSession = current.mac?.let { DeviceRegistry.byModel(current.model)?.hasSession(it) } == true
         if (!hasSession) {
             current.active = false

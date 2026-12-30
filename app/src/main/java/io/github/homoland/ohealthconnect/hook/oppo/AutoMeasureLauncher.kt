@@ -10,7 +10,10 @@ import io.github.homoland.ohealthconnect.BridgeConstants
 import io.github.homoland.ohealthconnect.BridgeLog
 import io.github.homoland.ohealthconnect.device.DeviceRegistry
 import io.github.homoland.ohealthconnect.hook.XposedApi
+import io.github.homoland.ohealthconnect.hook.ftms.FtmsSessionRuntime
 import java.lang.ref.WeakReference
+import java.util.Collections
+import java.util.WeakHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -26,6 +29,11 @@ internal object AutoMeasureLauncher {
     private const val WEIGHT_ACTIVITY = OppoHostContract.BODY_FAT_MEASURE_ACTIVITY
     private const val BIND_ACTIVITY = OppoHostContract.BODY_FAT_SCALE_BIND_ACTIVITY
     private const val PAIR_GUIDE_ACTIVITY = OppoHostContract.BODY_FAT_SCALE_PAIR_GUIDE_ACTIVITY
+    private const val TREADMILL_CONNECTION_ACTIVITY = OppoHostContract.SPORT_DEVICE_CONNECTION_ACTIVITY
+    private const val TREADMILL_RUNNING_ACTIVITY = OppoHostContract.TREADMILL_RUNNING_ACTIVITY
+    private const val TREADMILL_GUIDE_ACTIVITY = OppoHostContract.TREADMILL_GUIDE_ACTIVITY
+    private const val DEVICE_LIST_ACTIVITY = OppoHostContract.DEVICE_LIST_ACTIVITY
+    private const val CAPTURE_ACTIVITY = OppoHostContract.CAPTURE_ACTIVITY
 
     private val installed = AtomicBoolean(false)
     private val main = Handler(Looper.getMainLooper())
@@ -35,6 +43,8 @@ internal object AutoMeasureLauncher {
     @Volatile private var measureVisible = false
     @Volatile private var bindVisible = false
     @Volatile private var pairGuideVisible = false
+    private val resumedFtmsActivities: MutableSet<Activity> =
+        Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap()))
     @Volatile private var lastMeasureClosedAtMs = 0L
     @Volatile private var lastAutoLaunchAtMs = 0L
     @Volatile private var lastSkipLogAtMs = 0L
@@ -108,6 +118,22 @@ internal object AutoMeasureLauncher {
     fun isScaleFlowScreenVisible(): Boolean =
         measureVisible || bindVisible || pairGuideVisible
 
+    internal fun shouldSkipScaleKeepAlive(
+        activityClassName: String,
+        hasActiveFtmsSession: Boolean,
+    ): Boolean =
+        hasActiveFtmsSession ||
+            activityClassName == TREADMILL_CONNECTION_ACTIVITY ||
+            activityClassName == TREADMILL_RUNNING_ACTIVITY ||
+            activityClassName == TREADMILL_GUIDE_ACTIVITY ||
+            activityClassName == DEVICE_LIST_ACTIVITY ||
+            activityClassName == CAPTURE_ACTIVITY
+
+    fun isFtmsFlowActive(): Boolean =
+        synchronized(resumedFtmsActivities) {
+            resumedFtmsActivities.any { !it.isFinishing && !it.isDestroyed }
+        } || FtmsSessionRuntime.currentAggregator() != null
+
     internal fun onHostActivityCreated(
         activity: Activity,
         activityClassName: String = activity.javaClass.name,
@@ -133,13 +159,24 @@ internal object AutoMeasureLauncher {
                 bindActivityRef = WeakReference(activity)
             }
             PAIR_GUIDE_ACTIVITY -> pairGuideVisible = true
+            TREADMILL_CONNECTION_ACTIVITY, TREADMILL_RUNNING_ACTIVITY, TREADMILL_GUIDE_ACTIVITY -> {
+                resumedFtmsActivities.add(activity)
+                pendingKeepAliveTask?.let(main::removeCallbacks)
+                pendingKeepAliveTask = null
+                BooheeKeepAliveHook.cancelPendingRetry()
+            }
             else -> {
                 pendingKeepAliveTask?.let(main::removeCallbacks)
+                pendingKeepAliveTask = null
+                if (shouldSkipScaleKeepAlive(activityClassName, FtmsSessionRuntime.currentAggregator() != null)) {
+                    BooheeKeepAliveHook.cancelPendingRetry()
+                    return
+                }
                 val appContext = activity.applicationContext
                 val cl = hostClassLoader ?: fallbackCl
                 val task = Runnable {
                     pendingKeepAliveTask = null
-                    if (isAppInForeground() && !isScaleFlowScreenVisible()) {
+                    if (isAppInForeground() && !isScaleFlowScreenVisible() && !isFtmsFlowActive()) {
                         BooheeKeepAliveHook.ensureForegroundKeepAlive(cl, appContext)
                     }
                 }
@@ -168,6 +205,7 @@ internal object AutoMeasureLauncher {
                 pairGuideVisible = false
             }
         }
+        resumedFtmsActivities.remove(activity)
         if (resumedActivity?.get() === activity) {
             resumedActivity = null
             pendingKeepAliveTask?.let(main::removeCallbacks)
@@ -193,6 +231,7 @@ internal object AutoMeasureLauncher {
             bindVisible = false
             bindActivityRef = null
         }
+        resumedFtmsActivities.remove(activity)
         if (resumedActivity?.get() === activity) {
             resumedActivity = null
         }
@@ -204,6 +243,14 @@ internal object AutoMeasureLauncher {
         measureVisible = false
         bindVisible = false
         pairGuideVisible = false
+        resumedFtmsActivities.clear()
+        pendingKeepAliveTask?.let(main::removeCallbacks)
+        pendingKeepAliveTask = null
+        pendingBgStopTask?.let(main::removeCallbacks)
+        pendingBgStopTask = null
+        lastMeasureClosedAtMs = 0L
+        lastAutoLaunchAtMs = 0L
+        lastSkipLogAtMs = 0L
     }
 
     fun triggerIfForeground(context: Context, mac: String, model: String): Boolean {
@@ -211,6 +258,7 @@ internal object AutoMeasureLauncher {
         val host = resumedActivity?.get()?.takeUnless { it.isFinishing || it.isDestroyed }
         val activeRuntime = OppoAfuRuntime.hasActiveForegroundFlow()
         val visible = isScaleFlowScreenVisible()
+        val activeFtms = isFtmsFlowActive()
         val now = SystemClock.elapsedRealtime()
         if (!shouldAutoLaunch(
                 hasForegroundActivity = host != null,
@@ -219,6 +267,7 @@ internal object AutoMeasureLauncher {
                 nowMs = now,
                 lastAutoLaunchAtMs = lastAutoLaunchAtMs,
                 lastMeasureClosedAtMs = lastMeasureClosedAtMs,
+                ftmsFlowActive = activeFtms,
             )
         ) {
             if (now - lastSkipLogAtMs >= SKIP_LOG_THROTTLE_MS) {
@@ -227,6 +276,7 @@ internal object AutoMeasureLauncher {
                     host == null -> "no foreground activity"
                     visible -> "measure/bind screen visible"
                     activeRuntime -> "active runtime session"
+                    activeFtms -> "ftms flow active"
                     else -> "cooldown"
                 }
                 BridgeLog.i("AutoMeasureLauncher skipped for $model: $reason")
@@ -311,8 +361,9 @@ internal object AutoMeasureLauncher {
         nowMs: Long,
         lastAutoLaunchAtMs: Long,
         lastMeasureClosedAtMs: Long,
+        ftmsFlowActive: Boolean = false,
     ): Boolean {
-        if (!hasForegroundActivity || measureOrBindVisible || hasActiveRuntimeSession) return false
+        if (!hasForegroundActivity || measureOrBindVisible || hasActiveRuntimeSession || ftmsFlowActive) return false
         if (lastAutoLaunchAtMs > 0L && nowMs - lastAutoLaunchAtMs < AUTO_LAUNCH_COOLDOWN_MS) return false
         if (lastMeasureClosedAtMs > 0L && nowMs - lastMeasureClosedAtMs < MEASURE_CLOSED_COOLDOWN_MS) return false
         return true

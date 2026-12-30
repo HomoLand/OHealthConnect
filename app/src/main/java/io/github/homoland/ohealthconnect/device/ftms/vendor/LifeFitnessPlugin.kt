@@ -168,6 +168,7 @@ class LifeFitnessLoginStateMachine(
     }
 
     private var hasControl: Boolean = false
+    private var consoleNotifyCccdOk: Boolean = false
     private val cancelled = AtomicBoolean(false)
 
     @Volatile
@@ -202,6 +203,7 @@ class LifeFitnessLoginStateMachine(
 
     fun start() {
         if (cancelled.get() || state != State.IDLE) return
+        consoleNotifyCccdOk = false
         hasControl = transport.hasControlService()
         userDataQueue = buildUserDataQueue(profile, includePresetSummary = hasControl)
         val afterMtu = {
@@ -272,6 +274,8 @@ class LifeFitnessLoginStateMachine(
         cancelTimer()
         if (status != 0) {
             transport.log("ftms life-fitness cccd write uuid=${expectedDescriptorUuid?.toString()?.take(8)} status=$status")
+        } else if (charUuid == FtmsUuids.LF_CONSOLE_NOTIFICATION) {
+            consoleNotifyCccdOk = true
         }
         expectedDescriptorUuid = null
         sendNextNotificationCccd()
@@ -477,8 +481,8 @@ class LifeFitnessLoginStateMachine(
         state = State.WAITING_LOGIN_CONFIRM
         armTimeout(NOTIFY_TIMEOUT_MS) {
             if (!cancelled.get() && state == State.WAITING_LOGIN_CONFIRM) {
-                transport.log("ftms life-fitness login-confirm timeout; continuing")
-                beginUserDataStage()
+                transport.log("ftms life-fitness login-confirm timeout (notifyCccdOk=$consoleNotifyCccdOk); skipping user-data writes")
+                finish()
             }
         }
     }
@@ -711,7 +715,7 @@ class LifeFitnessLoginStateMachine(
         const val CCCD_WRITE_TIMEOUT_MS = 1000L
         const val CONTROL_WRITE_TIMEOUT_MS = 1500L
         const val USER_DATA_WRITE_TIMEOUT_MS = 1200L
-        const val NOTIFY_TIMEOUT_MS = 2500L
+        const val NOTIFY_TIMEOUT_MS = 3000L
         const val SHORT_STEP_MS = 50L
         const val MTU_RETRY_DELAY_MS = 150L
         const val MAX_MTU_RETRIES = 2

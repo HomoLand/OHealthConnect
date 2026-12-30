@@ -89,7 +89,10 @@ internal object OppoAfuLifecycleHook {
                             val listener = Proxy.newProxyInstance(cl, arrayOf(listenerType)) { proxy, method, args ->
                                 when (method.name) {
                                     "onLoginSuccess", "onLogout" -> {
-                                        OppoReflect.postMain { OppoAfuRuntime.stopAll() }
+                                        OppoReflect.postMain {
+                                            BooheeMeasureHook.clearLastPreparedProfile()
+                                            OppoAfuRuntime.stopAll()
+                                        }
                                         null
                                     }
                                     "hashCode" -> System.identityHashCode(proxy)

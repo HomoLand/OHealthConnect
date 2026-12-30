@@ -11,6 +11,8 @@ import io.github.homoland.ohealthconnect.device.HistoryDeviceDriver
 import io.github.homoland.ohealthconnect.device.xiaomi.XiaomiModels
 import io.github.homoland.ohealthconnect.hook.XposedApi
 import io.github.homoland.ohealthconnect.store.BridgeBindingStore
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 internal object BooheeKeepAliveHook {
     @Volatile
@@ -33,8 +35,35 @@ internal object BooheeKeepAliveHook {
             }
             val target = checkNotNull(chain.thisObject)
             val callback = chain.args.getOrNull(1)
-            OppoReflect.postMain {
-                startHistory(cl, context, target, account, mac, driver, callback, stopExisting = false)
+            val body = OppoBodyComposition(cl, OppoObjectFactory(cl))
+            body.prepareAsync(target, null, forceRefreshProfile = false) { result ->
+                fun reportFalse() {
+                    runCatching {
+                        callback?.let { OppoReflect.callFirst(it, listOf("invoke"), false) }
+                    }
+                }
+                if (!AutoMeasureLauncher.isAppInForeground() ||
+                    AutoMeasureLauncher.isScaleFlowScreenVisible() ||
+                    AutoMeasureLauncher.isFtmsFlowActive() ||
+                    OppoAfuRuntime.hasActiveForegroundFlow()
+                ) {
+                    reportFalse()
+                    return@prepareAsync
+                }
+                if (!runCatching { OppoAccount.key(cl) == account }.getOrDefault(false)) {
+                    reportFalse()
+                    return@prepareAsync
+                }
+                if (result.isFailure) {
+                    if (body.hasHydratedUserProfile(target)) {
+                        BridgeLog.i("Bridge keep-alive async prepare failed (${result.exceptionOrNull()?.message}); continuing with hydrated profile")
+                    } else {
+                        BridgeLog.e("Bridge keep-alive async preparation failed", result.exceptionOrNull())
+                        reportFalse()
+                        return@prepareAsync
+                    }
+                }
+                startHistory(cl, context, target, account, mac, driver, callback, stopExisting = false, skipPrepare = true)
             }
             null
         }
@@ -46,6 +75,7 @@ internal object BooheeKeepAliveHook {
                 if (name == "f" &&
                     AutoMeasureLauncher.isAppInForeground() &&
                     !AutoMeasureLauncher.isScaleFlowScreenVisible() &&
+                    !AutoMeasureLauncher.isFtmsFlowActive() &&
                     !OppoAfuRuntime.hasActiveForegroundFlow()
                 ) {
                     return@hookBefore
@@ -59,6 +89,7 @@ internal object BooheeKeepAliveHook {
                         if (name == "f" &&
                             AutoMeasureLauncher.isAppInForeground() &&
                             !AutoMeasureLauncher.isScaleFlowScreenVisible() &&
+                            !AutoMeasureLauncher.isFtmsFlowActive() &&
                             !OppoAfuRuntime.hasActiveForegroundFlow()
                         ) {
                             return@postMain
@@ -89,9 +120,14 @@ internal object BooheeKeepAliveHook {
     private const val PROFILE_RETRY_DELAY_MS = 2_000L
     private const val MAX_PROFILE_RETRIES = 3
     private val retryHandler = Handler(Looper.getMainLooper())
+    private val keepAliveGen = AtomicLong(0L)
+    private val prepareInFlight = AtomicBoolean(false)
+    private val retriggerAfterPrepare = AtomicBoolean(false)
     private var pendingProfileRetry: Runnable? = null
 
     internal fun cancelPendingRetry() {
+        keepAliveGen.incrementAndGet()
+        retriggerAfterPrepare.set(false)
         pendingProfileRetry?.let(retryHandler::removeCallbacks)
         pendingProfileRetry = null
     }
@@ -101,10 +137,16 @@ internal object BooheeKeepAliveHook {
             OppoReflect.postMain { ensureForegroundKeepAlive(cl, context, retryAttempt) }
             return
         }
-        cancelPendingRetry()
-        if (OppoAfuRuntime.hasActiveForegroundFlow() || AutoMeasureLauncher.isScaleFlowScreenVisible()) {
+        pendingProfileRetry?.let(retryHandler::removeCallbacks)
+        pendingProfileRetry = null
+        if (OppoAfuRuntime.hasActiveForegroundFlow() ||
+            AutoMeasureLauncher.isScaleFlowScreenVisible() ||
+            AutoMeasureLauncher.isFtmsFlowActive()
+        ) {
+            cancelPendingRetry()
             return
         }
+        val gen = keepAliveGen.get()
         fun scheduleRetry(reason: String): Boolean {
             if (retryAttempt >= MAX_PROFILE_RETRIES) {
                 BridgeLog.i("Bridge keep-alive retry budget exhausted: $reason (attempt=$retryAttempt/$MAX_PROFILE_RETRIES)")
@@ -115,6 +157,7 @@ internal object BooheeKeepAliveHook {
                 pendingProfileRetry = null
                 if (AutoMeasureLauncher.isAppInForeground() &&
                     !AutoMeasureLauncher.isScaleFlowScreenVisible() &&
+                    !AutoMeasureLauncher.isFtmsFlowActive() &&
                     !OppoAfuRuntime.hasActiveForegroundFlow()
                 ) {
                     ensureForegroundKeepAlive(cl, context, retryAttempt + 1)
@@ -154,33 +197,82 @@ internal object BooheeKeepAliveHook {
             return
         }
         val body = OppoBodyComposition(cl, OppoObjectFactory(cl))
-        val prepared = runCatching { body.prepare(bhManager, null); true }.getOrDefault(false)
-        if (!prepared) {
-            scheduleRetry("host user profile preparation failed")
+        fun finishAfterPrepare(prepared: Boolean) {
+            if (keepAliveGen.get() != gen) return
+            if (!AutoMeasureLauncher.isAppInForeground() ||
+                AutoMeasureLauncher.isScaleFlowScreenVisible() ||
+                AutoMeasureLauncher.isFtmsFlowActive() ||
+                OppoAfuRuntime.hasActiveForegroundFlow()
+            ) {
+                return
+            }
+            if (runCatching { OppoAccount.key(cl) == account }.getOrDefault(false).not()) return
+            if (!prepared) {
+                scheduleRetry("host user profile preparation failed")
+                return
+            }
+            if (!body.hasHydratedUserProfile(bhManager)) {
+                if (scheduleRetry("host user profile not hydrated yet")) return
+                BridgeLog.i("Bridge keep-alive proceeding with fallback user profile after retries exhausted")
+            }
+            val currentMissing = candidates.filter { (mac, model, driver) ->
+                val existing = OppoAfuRuntime.backgroundTicket(mac)
+                !(existing?.active == true &&
+                    existing.account == account &&
+                    existing.model == model &&
+                    existing.mac.equals(mac, ignoreCase = true) &&
+                    driver.hasSession(mac))
+            }
+            if (currentMissing.isEmpty()) return
+            val hadActiveBackground = candidates.any { (mac, model, driver) ->
+                val existing = OppoAfuRuntime.backgroundTicket(mac)
+                existing?.active == true &&
+                    existing.account == account &&
+                    existing.model == model &&
+                    existing.mac.equals(mac, ignoreCase = true) &&
+                    driver.hasSession(mac)
+            }
+            currentMissing.forEachIndexed { index, (mac, _, driver) ->
+                startHistory(
+                    cl = cl,
+                    context = context,
+                    manager = bhManager,
+                    account = account,
+                    mac = mac,
+                    driver = driver,
+                    onState = null,
+                    stopExisting = !hadActiveBackground && index == 0,
+                    skipPrepare = true,
+                )
+            }
+        }
+        if (body.hasHydratedUserProfile(bhManager)) {
+            finishAfterPrepare(true)
             return
         }
-        if (!body.hasHydratedUserProfile(bhManager)) {
-            if (scheduleRetry("host user profile not hydrated yet")) return
-            BridgeLog.i("Bridge keep-alive proceeding with fallback user profile after retries exhausted")
+        if (!prepareInFlight.compareAndSet(false, true)) {
+            retriggerAfterPrepare.set(true)
+            BridgeLog.i("Bridge keep-alive prepare already in flight; scheduling retrigger")
+            return
         }
-        val hadActiveBackground = candidates.any { (mac, model, driver) ->
-            val existing = OppoAfuRuntime.backgroundTicket(mac)
-            existing?.active == true &&
-                existing.account == account &&
-                existing.model == model &&
-                driver.hasSession(mac)
-        }
-        missingCandidates.forEachIndexed { index, (mac, model, driver) ->
-            startHistory(
-                cl = cl,
-                context = context,
-                manager = bhManager,
-                account = account,
-                mac = mac,
-                driver = driver,
-                onState = null,
-                stopExisting = !hadActiveBackground && index == 0,
-            )
+        body.prepareAsync(bhManager, null, forceRefreshProfile = false) { result ->
+            val prepared = try {
+                if (result.isFailure) {
+                    BridgeLog.e("Bridge keep-alive async prepare failed", result.exceptionOrNull())
+                }
+                result.isSuccess
+            } finally {
+                prepareInFlight.set(false)
+            }
+            finishAfterPrepare(prepared)
+            if (retriggerAfterPrepare.getAndSet(false) &&
+                AutoMeasureLauncher.isAppInForeground() &&
+                !AutoMeasureLauncher.isScaleFlowScreenVisible() &&
+                !AutoMeasureLauncher.isFtmsFlowActive() &&
+                !OppoAfuRuntime.hasActiveForegroundFlow()
+            ) {
+                ensureForegroundKeepAlive(cl, context, retryAttempt = 0)
+            }
         }
     }
 
@@ -193,6 +285,7 @@ internal object BooheeKeepAliveHook {
         driver: DeviceDriver,
         onState: Any?,
         stopExisting: Boolean = true,
+        skipPrepare: Boolean = false,
     ) {
         if (try { OppoAccount.key(cl) != account } catch (_: Exception) { true }) return
         fun reportCurrent() {
@@ -250,7 +343,9 @@ internal object BooheeKeepAliveHook {
                 OppoAfuRuntime.background = ticket
             }
             val body = OppoBodyComposition(cl, OppoObjectFactory(cl))
-            body.prepare(manager, null)
+            if (!skipPrepare) {
+                body.prepare(manager, null)
+            }
             driver.receiveHistory(
                 context,
                 mac,

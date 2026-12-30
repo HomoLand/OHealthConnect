@@ -71,28 +71,64 @@ internal class XiaomiMs3001Driver : DeviceDriver, HistoryDeviceDriver {
     private val measureSessions = ConcurrentHashMap<String, MeasureSession>()
     private val historySessions = ConcurrentHashMap<String, HistorySession>()
     private val pendingHandoff = ConcurrentHashMap<String, Ms3001GattSession>()
+    private val handoffExpiryTasks = ConcurrentHashMap<String, Runnable>()
+    private val handoffHandler = Handler(Looper.getMainLooper())
     private val lastCloudSyncMs = ConcurrentHashMap<String, Long>()
     private val lastImportedSec = ConcurrentHashMap<String, Long>()
     private val lastDeliveredSec = ConcurrentHashMap<String, Long>()
 
     private fun norm(mac: String) = BridgeFormat.normalizeMacKey(mac)
 
+    private fun cancelHandoffExpiryLocked(key: String) {
+        handoffExpiryTasks.remove(key)?.let(handoffHandler::removeCallbacks)
+    }
+
+    private fun scheduleHandoffExpiryLocked(key: String, session: Ms3001GattSession) {
+        cancelHandoffExpiryLocked(key)
+        val expiry = object : Runnable {
+            override fun run() {
+                val shouldDisconnect = synchronized(pendingHandoff) {
+                    handoffExpiryTasks.remove(key, this)
+                    pendingHandoff.remove(key, session)
+                }
+                if (shouldDisconnect) {
+                    session.disconnect()
+                }
+            }
+        }
+        handoffExpiryTasks[key] = expiry
+        handoffHandler.postDelayed(expiry, HANDOFF_EXPIRE_MS)
+    }
+
     override fun prepareHandoffToMeasure(mac: String): Boolean {
         val key = norm(mac)
-        if (pendingHandoff[key]?.connected == true) return true
-        val hs = historySessions[key] ?: return false
-        val gs = hs.gattSession ?: return false
-        if (!gs.connected) return false
-        hs.gattSession = null
-        gs.enterHandoff()
-        pendingHandoff.put(key, gs)?.disconnect()
-        Handler(Looper.getMainLooper()).postDelayed({
-            if (pendingHandoff.remove(key, gs)) {
-                gs.disconnect()
+        val replaced: Ms3001GattSession?
+        synchronized(pendingHandoff) {
+            val existing = pendingHandoff[key]
+            if (existing?.connected == true) {
+                scheduleHandoffExpiryLocked(key, existing)
+                return true
             }
-        }, HANDOFF_EXPIRE_MS)
+            val hs = historySessions[key] ?: return false
+            val gs = hs.gattSession ?: return false
+            if (!gs.connected) return false
+            hs.gattSession = null
+            gs.enterHandoff()
+            replaced = pendingHandoff.put(key, gs)
+            scheduleHandoffExpiryLocked(key, gs)
+        }
+        replaced?.disconnect()
         BridgeLog.i("MS3001 prepared keep-alive GATT handoff for measurement")
         return true
+    }
+
+    override fun releasePendingHandoff(mac: String) {
+        val key = norm(mac)
+        val removed = synchronized(pendingHandoff) {
+            cancelHandoffExpiryLocked(key)
+            pendingHandoff.remove(key)
+        }
+        removed?.disconnect()
     }
 
     override fun hasPendingHandoff(mac: String): Boolean = pendingHandoff[norm(mac)]?.connected == true
@@ -301,7 +337,10 @@ internal class XiaomiMs3001Driver : DeviceDriver, HistoryDeviceDriver {
         }
 
         fun adoptHandoff(): Boolean {
-            val handedOff = pendingHandoff.remove(key) ?: return false
+            val handedOff = synchronized(pendingHandoff) {
+                cancelHandoffExpiryLocked(key)
+                pendingHandoff.remove(key)
+            } ?: return false
             if (!handedOff.connected) {
                 handedOff.disconnect()
                 return false

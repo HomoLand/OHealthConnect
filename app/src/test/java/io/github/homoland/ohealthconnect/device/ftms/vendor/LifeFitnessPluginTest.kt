@@ -285,7 +285,7 @@ class LifeFitnessPluginTest {
     }
 
     @Test
-    fun loginStateMachine_advancesViaTimeoutsWithoutStalling() {
+    fun loginStateMachine_skipsUserDataWhenLoginConfirmTimesOut() {
         val transport = FakeTransport()
         val profile = UserProfile(age = 30, male = false, targetKg = 60.0, heightCm = 165.0)
         val machine = LifeFitnessLoginStateMachine(transport, profile)
@@ -296,6 +296,30 @@ class LifeFitnessPluginTest {
         }
 
         assertFalse(machine.gotConfirm)
+        assertFalse(machine.gotComplete)
+        assertEquals(1, transport.completedCount)
+        assertEquals(1, transport.writes.size)
+        assertEquals(FtmsUuids.LF_CLIENT_MESSAGE, transport.writes.single().charUuid)
+        assertArrayEquals(byteArrayOf(0x01), transport.writes.single().payload)
+        assertTrue(transport.logs.any { "skipping user-data writes" in it })
+    }
+
+    @Test
+    fun loginStateMachine_advancesUserDataViaTimeoutsAfterConfirmWithoutStalling() {
+        val transport = FakeTransport()
+        val profile = UserProfile(age = 30, male = false, targetKg = 60.0, heightCm = 165.0)
+        val machine = LifeFitnessLoginStateMachine(transport, profile)
+
+        machine.start()
+        while (machine.state != LifeFitnessLoginStateMachine.State.WAITING_LOGIN_CONFIRM) {
+            transport.triggerNextTimeout()
+        }
+        machine.onCharacteristicChanged(FtmsUuids.LF_CONSOLE_NOTIFICATION, byteArrayOf(0x07))
+        while (machine.state != LifeFitnessLoginStateMachine.State.COMPLETED) {
+            transport.triggerNextTimeout()
+        }
+
+        assertTrue(machine.gotConfirm)
         assertFalse(machine.gotComplete)
         assertEquals(1, transport.completedCount)
         assertTrue(transport.writes.any { it.charUuid == FtmsUuids.USER_AGE && it.payload.contentEquals(byteArrayOf(30, 0x00)) })
@@ -395,5 +419,113 @@ class LifeFitnessPluginTest {
 
         machine.onMtuChanged(512, 0)
         assertEquals(LifeFitnessLoginStateMachine.State.ENABLING_NOTIFICATIONS, machine.state)
+    }
+
+    @Test
+    fun loginStateMachine_ignoresLateConfirmAfterWaitingConfirmTimeout() {
+        val transport = FakeTransport(notifyUuids = listOf(FtmsUuids.LF_CONSOLE_NOTIFICATION))
+        val profile = UserProfile(age = 28, male = true, targetKg = 70.0, heightCm = 175.0)
+        val machine = LifeFitnessLoginStateMachine(transport, profile, Locale.US)
+
+        machine.start()
+        machine.onMtuChanged(512, 0)
+        machine.onDescriptorWrite(FtmsUuids.LF_CONSOLE_NOTIFICATION, 0)
+        machine.onCharacteristicWrite(FtmsUuids.LF_CLIENT_MESSAGE, 0)
+        assertEquals(LifeFitnessLoginStateMachine.State.WAITING_LOGIN_CONFIRM, machine.state)
+
+        transport.triggerNextTimeout()
+        assertEquals(LifeFitnessLoginStateMachine.State.COMPLETED, machine.state)
+        assertFalse(machine.gotConfirm)
+        assertEquals(1, transport.writes.size)
+        assertEquals(1, transport.completedCount)
+        assertTrue(transport.logs.any { "notifyCccdOk=true" in it })
+
+        // Late 0x07 after finish must be ignored completely.
+        machine.onCharacteristicChanged(FtmsUuids.LF_CONSOLE_NOTIFICATION, byteArrayOf(0x07))
+        assertFalse(machine.gotConfirm)
+        assertEquals(1, transport.writes.size)
+        assertEquals(1, transport.completedCount)
+        assertEquals(LifeFitnessLoginStateMachine.State.COMPLETED, machine.state)
+    }
+
+    @Test
+    fun loginStateMachine_advancesStraightToUserDataWhenConfirmArrivesDuringLoginStart() {
+        val transport = FakeTransport(notifyUuids = listOf(FtmsUuids.LF_CONSOLE_NOTIFICATION))
+        val profile = UserProfile(age = 28, male = true, targetKg = 70.0, heightCm = 175.0)
+        val machine = LifeFitnessLoginStateMachine(transport, profile, Locale.US)
+
+        machine.start()
+        machine.onMtuChanged(512, 0)
+        machine.onDescriptorWrite(FtmsUuids.LF_CONSOLE_NOTIFICATION, 0)
+        assertEquals(LifeFitnessLoginStateMachine.State.SENDING_LOGIN_START, machine.state)
+
+        // 0x07 arrives before onCharacteristicWrite callback for 0x01.
+        machine.onCharacteristicChanged(FtmsUuids.LF_CONSOLE_NOTIFICATION, byteArrayOf(0x07))
+        assertTrue(machine.gotConfirm)
+        assertEquals(LifeFitnessLoginStateMachine.State.SENDING_LOGIN_START, machine.state)
+        assertEquals(1, transport.writes.size)
+
+        machine.onCharacteristicWrite(FtmsUuids.LF_CLIENT_MESSAGE, 0)
+        assertEquals(LifeFitnessLoginStateMachine.State.SENDING_USER_DATA, machine.state)
+        assertEquals(FtmsUuids.USER_FIRST_NAME, transport.writes.last().charUuid)
+    }
+
+    @Test
+    fun loginStateMachine_keepsInFlightWriteAfterLoginStartAndConfirmTimeoutsUntilSettlingCallback() {
+        val transport = FakeTransport(notifyUuids = listOf(FtmsUuids.LF_CONSOLE_NOTIFICATION))
+        val profile = UserProfile(age = 28, male = true, targetKg = 70.0, heightCm = 175.0)
+        val machine = LifeFitnessLoginStateMachine(transport, profile, Locale.US)
+
+        machine.start()
+        machine.onMtuChanged(512, 0)
+        machine.onDescriptorWrite(FtmsUuids.LF_CONSOLE_NOTIFICATION, 0)
+        assertEquals(LifeFitnessLoginStateMachine.State.SENDING_LOGIN_START, machine.state)
+        assertTrue(machine.hasInFlightGattOp())
+
+        // Login-start timeout moves to WAITING_LOGIN_CONFIRM without clearing CHAR_WRITE.
+        transport.triggerNextTimeout()
+        assertEquals(LifeFitnessLoginStateMachine.State.WAITING_LOGIN_CONFIRM, machine.state)
+        assertTrue(machine.hasInFlightGattOp())
+
+        // Confirm timeout finishes handshake while CHAR_WRITE is still unsettled.
+        transport.triggerNextTimeout()
+        assertEquals(LifeFitnessLoginStateMachine.State.COMPLETED, machine.state)
+        assertEquals(1, transport.completedCount)
+        assertTrue(machine.hasInFlightGattOp())
+
+        machine.onSettlingGattCallback(isWrite = true)
+        assertFalse(machine.hasInFlightGattOp())
+    }
+
+    @Test
+    fun loginStateMachine_logsNotifyCccdOkFalseAndSkipsUserDataWhenConsoleCccdExhaustsBusyRetries() {
+        val busySequence = ArrayDeque(List(LifeFitnessLoginStateMachine.MAX_BUSY_RETRIES + 1) { 201 })
+        val transport = FakeTransport(
+            notifyUuids = listOf(FtmsUuids.LF_CONSOLE_NOTIFICATION),
+            cccdReturnCodes = mutableMapOf(FtmsUuids.LF_CONSOLE_NOTIFICATION to busySequence),
+        )
+        val profile = UserProfile(age = 28, male = true, targetKg = 70.0, heightCm = 175.0)
+        val machine = LifeFitnessLoginStateMachine(transport, profile, Locale.US)
+
+        machine.start()
+        machine.onMtuChanged(512, 0)
+        assertEquals(LifeFitnessLoginStateMachine.State.ENABLING_NOTIFICATIONS, machine.state)
+
+        repeat(LifeFitnessLoginStateMachine.MAX_BUSY_RETRIES + 1) {
+            transport.triggerNextTimeout()
+        }
+        assertTrue(transport.descriptorWrites.isEmpty())
+        assertEquals(LifeFitnessLoginStateMachine.State.SENDING_LOGIN_START, machine.state)
+
+        machine.onCharacteristicWrite(FtmsUuids.LF_CLIENT_MESSAGE, 0)
+        assertEquals(LifeFitnessLoginStateMachine.State.WAITING_LOGIN_CONFIRM, machine.state)
+        transport.triggerNextTimeout()
+
+        assertEquals(LifeFitnessLoginStateMachine.State.COMPLETED, machine.state)
+        assertFalse(machine.gotConfirm)
+        assertEquals(1, transport.writes.size)
+        assertEquals(1, transport.completedCount)
+        assertTrue(transport.logs.any { "required control cccd exhausted" in it })
+        assertTrue(transport.logs.any { "notifyCccdOk=false" in it && "skipping user-data writes" in it })
     }
 }

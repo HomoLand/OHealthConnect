@@ -12,8 +12,32 @@ import java.lang.ref.WeakReference
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.lang.reflect.Proxy
+import java.util.concurrent.atomic.AtomicLong
 
 object BooheeMeasureHook {
+    private val measureStartGen = AtomicLong(0L)
+    @Volatile private var lastPreparedAccount: String? = null
+    @Volatile private var lastPreparedUserTag: String? = null
+    internal fun clearLastPreparedProfile() {
+        lastPreparedAccount = null
+        lastPreparedUserTag = null
+    }
+
+    internal fun canUseHydratedFallback(
+        hasHydratedProfile: Boolean,
+        account: String,
+        userTag: String?,
+        lastAccount: String?,
+        lastUserTag: String?,
+    ): Boolean = hasHydratedProfile &&
+        lastAccount == account &&
+        (lastUserTag == userTag || (userTag.isNullOrBlank() && lastUserTag.isNullOrBlank()))
+
+    internal fun shouldResetHostStateOnMeasureAbort(
+        isCurrentGen: Boolean,
+        hasActiveForegroundFlow: Boolean,
+    ): Boolean = isCurrentGen && !hasActiveForegroundFlow
+
     internal fun isPermDeniedMethodResolved(
         snapshot: HostContractSnapshot = OppoHostContract.current,
     ): Boolean = "permCallbackDeniedMethod" !in snapshot.missingSymbols &&
@@ -60,6 +84,7 @@ object BooheeMeasureHook {
                         val matchedModel = matchedMac?.let { BridgeBindingStore.model(context, account, it) }
                         val matchedDriver = matchedModel?.let(DeviceRegistry::byModel)
                         if (matchedMac != null) {
+                            measureStartGen.incrementAndGet()
                             matchedDriver?.prepareHandoffToMeasure(matchedMac)
                         }
                     }
@@ -128,6 +153,26 @@ object BooheeMeasureHook {
         return null
     }
 
+    private fun cleanupAbortedMeasure(
+        bhManager: Any,
+        measureCtrl: Any,
+        driver: DeviceDriver,
+        mac: String,
+        ticket: OppoAfuRuntime.Ticket,
+        gen: Long,
+    ) {
+        ticket.preparing = false
+        ticket.active = false
+        if (OppoAfuRuntime.measure === ticket) {
+            OppoAfuRuntime.measure = null
+        }
+        if (shouldResetHostStateOnMeasureAbort(measureStartGen.get() == gen, OppoAfuRuntime.hasActiveForegroundFlow())) {
+            runCatching { OppoReflect.set(measureCtrl, "b", false) }
+            runCatching { OppoReflect.call(bhManager, "g", false) }
+            runCatching { driver.releasePendingHandoff(mac) }
+        }
+    }
+
     private fun startBridgeMeasure(
         cl: ClassLoader,
         context: Context,
@@ -142,11 +187,17 @@ object BooheeMeasureHook {
         val activity = activityRef.get()
         if (activity == null || activity.isFinishing || activity.isDestroyed) return
         var listener: Any? = null
+        var resolvedBhManager: Any? = null
+        var resolvedMeasureCtrl: Any? = null
+        var installedTicket: OppoAfuRuntime.Ticket? = null
+        var installedGen = 0L
         try {
             vmRef.get()?.let(::disposeMeasureTimeout)
             val bhManager = OppoAfuRuntime.resolveBhDeviceManager(cl)
                 ?: error("Boohee device manager missing")
+            resolvedBhManager = bhManager
             val measureCtrl = checkNotNull(OppoReflect.readField(bhManager, "v")) { "Boohee measure controller missing" }
+            resolvedMeasureCtrl = measureCtrl
             // Cancel delayed native scan/connect timers while keeping native listener & target MAC intact.
             OppoReflect.call(measureCtrl, "a")
             listener = OppoReflect.readField(measureCtrl, "e")
@@ -162,70 +213,135 @@ object BooheeMeasureHook {
             OppoReflect.set(measureCtrl, "b", true)
             if (listener != null) OppoReflect.set(measureCtrl, "e", listener)
 
+            val gen = measureStartGen.incrementAndGet()
+            installedGen = gen
+            val ticket = OppoAfuRuntime.Ticket(account, mac, model).apply { preparing = true }
+            installedTicket = ticket
+            OppoAfuRuntime.measure = ticket
+            driver.prepareHandoffToMeasure(mac)
+
             val factory = OppoObjectFactory(cl)
             val body = OppoBodyComposition(cl, factory)
-            body.prepare(bhManager, userTag)
-            val bhDevice = factory.createBhDevice(mac, model)
-            val ticket = OppoAfuRuntime.Ticket(account, mac, model)
-            OppoAfuRuntime.measure = ticket
+            if (!canUseHydratedFallback(true, account, userTag, lastPreparedAccount, lastPreparedUserTag)) {
+                clearLastPreparedProfile()
+            }
+            body.prepareAsync(bhManager, userTag, forceRefreshProfile = true) { result ->
+                if (measureStartGen.get() != gen) {
+                    ticket.preparing = false
+                    ticket.active = false
+                    return@prepareAsync
+                }
+                if (OppoAfuRuntime.measure !== ticket || !ticket.valid(cl)) {
+                    cleanupAbortedMeasure(bhManager, measureCtrl, driver, mac, ticket, gen)
+                    return@prepareAsync
+                }
+                val currentActivity = activityRef.get()
+                if (currentActivity == null || currentActivity.isFinishing || currentActivity.isDestroyed) {
+                    cleanupAbortedMeasure(bhManager, measureCtrl, driver, mac, ticket, gen)
+                    return@prepareAsync
+                }
+                if (result.isSuccess) {
+                    lastPreparedAccount = account
+                    lastPreparedUserTag = userTag
+                } else {
+                    val err = result.exceptionOrNull()
+                    val useHydratedFallback = canUseHydratedFallback(
+                        hasHydratedProfile = body.hasHydratedUserProfile(bhManager),
+                        account = account,
+                        userTag = userTag,
+                        lastAccount = lastPreparedAccount,
+                        lastUserTag = lastPreparedUserTag,
+                    )
+                    if (useHydratedFallback) {
+                        BridgeLog.i("bridge measure prepare failed (${err?.message}); continuing with hydrated profile")
+                    } else {
+                        BridgeLog.e("bridge measure preparation failed", err)
+                        cleanupAbortedMeasure(bhManager, measureCtrl, driver, mac, ticket, gen)
+                        runCatching {
+                            listener?.let { OppoReflect.callFirst(it, listOf(OppoHostContract.BOOHEE_MEASURE_ERROR_METHOD), err?.message ?: "measure failed") }
+                        }
+                        return@prepareAsync
+                    }
+                }
+                try {
+                    val bhDevice = factory.createBhDevice(mac, model)
+                    ticket.preparing = false
+                    if (driver.hasPendingHandoff(mac)) {
+                        driver.prepareHandoffToMeasure(mac)
+                    }
 
-            driver.measure(
-                context,
-                mac,
-                body.currentUserProfile(bhManager),
-                { kg ->
-                    if (ticket.valid(cl)) {
-                        OppoReflect.postMain { vmRef.get()?.let(::disposeMeasureTimeout) }
-                        runCatching {
-                            val processScale = factory.createProcessScaleModel(bhDevice, kg)
-                            OppoReflect.call(dataCallback, "monitorProcessData", bhDevice, processScale)
-                        }.onFailure { err ->
-                            BridgeLog.e("bridge measure live callback failed", err)
-                        }
-                    }
-                },
-                { record ->
-                    if (ticket.valid(cl)) {
-                        try {
-                            val scale = body.buildScaleModel(bhManager, mac, record, history = false, deviceModel = model)
-                            OppoReflect.set(bhManager, "n", true)
-                            OppoReflect.set(measureCtrl, "b", true)
-                            OppoReflect.call(dataCallback, "monitorLockData", bhDevice, scale)
-                        } catch (err: Exception) {
-                            BridgeLog.e("bridge measure final callback failed", err)
-                            runCatching {
-                                listener?.let { OppoReflect.callFirst(it, listOf(OppoHostContract.BOOHEE_MEASURE_ERROR_METHOD), err.message ?: "measure failed") }
+                    driver.measure(
+                        context,
+                        mac,
+                        body.currentUserProfile(bhManager),
+                        { kg ->
+                            if (ticket.valid(cl)) {
+                                OppoReflect.postMain { vmRef.get()?.let(::disposeMeasureTimeout) }
+                                runCatching {
+                                    val processScale = factory.createProcessScaleModel(bhDevice, kg)
+                                    OppoReflect.call(dataCallback, "monitorProcessData", bhDevice, processScale)
+                                }.onFailure { err ->
+                                    BridgeLog.e("bridge measure live callback failed", err)
+                                }
                             }
-                        } finally {
-                            ticket.active = false
-                            if (OppoAfuRuntime.measure === ticket) OppoAfuRuntime.measure = null
-                        }
+                        },
+                        { record ->
+                            if (ticket.valid(cl)) {
+                                try {
+                                    val scale = body.buildScaleModel(bhManager, mac, record, history = false, deviceModel = model)
+                                    OppoReflect.set(bhManager, "n", true)
+                                    OppoReflect.set(measureCtrl, "b", true)
+                                    OppoReflect.call(dataCallback, "monitorLockData", bhDevice, scale)
+                                } catch (err: Exception) {
+                                    BridgeLog.e("bridge measure final callback failed", err)
+                                    runCatching {
+                                        listener?.let { OppoReflect.callFirst(it, listOf(OppoHostContract.BOOHEE_MEASURE_ERROR_METHOD), err.message ?: "measure failed") }
+                                    }
+                                } finally {
+                                    ticket.active = false
+                                    if (OppoAfuRuntime.measure === ticket) OppoAfuRuntime.measure = null
+                                }
+                            }
+                        },
+                        { record ->
+                            if (ticket.valid(cl)) {
+                                runCatching {
+                                    body.importHistory(bhManager, mac, record, deviceModel = model)
+                                }.onFailure { err ->
+                                    BridgeLog.e("bridge measure history callback failed", err)
+                                }
+                            }
+                        },
+                        { error ->
+                            if (ticket.valid(cl)) {
+                                try {
+                                    listener?.let { OppoReflect.callFirst(it, listOf(OppoHostContract.BOOHEE_MEASURE_ERROR_METHOD), error.message ?: "measure failed") }
+                                } catch (err: Exception) {
+                                    BridgeLog.e("bridge measure error callback failed", err)
+                                } finally {
+                                    ticket.active = false
+                                    if (OppoAfuRuntime.measure === ticket) OppoAfuRuntime.measure = null
+                                }
+                            }
+                        },
+                    )
+                } catch (error: Exception) {
+                    cleanupAbortedMeasure(bhManager, measureCtrl, driver, mac, ticket, gen)
+                    BridgeLog.e("bridge measure preparation failed", error)
+                    runCatching {
+                        listener?.let { OppoReflect.callFirst(it, listOf(OppoHostContract.BOOHEE_MEASURE_ERROR_METHOD), error.message ?: "measure failed") }
                     }
-                },
-                { record ->
-                    if (ticket.valid(cl)) {
-                        runCatching {
-                            body.importHistory(bhManager, mac, record, deviceModel = model)
-                        }.onFailure { err ->
-                            BridgeLog.e("bridge measure history callback failed", err)
-                        }
-                    }
-                },
-                { error ->
-                    if (ticket.valid(cl)) {
-                        try {
-                            listener?.let { OppoReflect.callFirst(it, listOf(OppoHostContract.BOOHEE_MEASURE_ERROR_METHOD), error.message ?: "measure failed") }
-                        } catch (err: Exception) {
-                            BridgeLog.e("bridge measure error callback failed", err)
-                        } finally {
-                            ticket.active = false
-                            if (OppoAfuRuntime.measure === ticket) OppoAfuRuntime.measure = null
-                        }
-                    }
-                },
-            )
+                }
+            }
         } catch (error: Exception) {
-            OppoAfuRuntime.stopMeasure()
+            val ticket = installedTicket
+            val bhManager = resolvedBhManager
+            val measureCtrl = resolvedMeasureCtrl
+            if (ticket != null && bhManager != null && measureCtrl != null) {
+                cleanupAbortedMeasure(bhManager, measureCtrl, driver, mac, ticket, installedGen)
+            } else {
+                OppoAfuRuntime.stopMeasure()
+            }
             BridgeLog.e("bridge measure preparation failed", error)
             runCatching {
                 listener?.let { OppoReflect.callFirst(it, listOf(OppoHostContract.BOOHEE_MEASURE_ERROR_METHOD), error.message ?: "measure failed") }

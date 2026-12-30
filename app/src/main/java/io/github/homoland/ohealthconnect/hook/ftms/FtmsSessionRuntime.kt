@@ -28,6 +28,8 @@ import java.util.Collections
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -44,6 +46,10 @@ object FtmsSessionRuntime {
     private const val PENDING_QR_PREFIX = "QR_SCAN_"
     private const val TREADMILL_MODE_PREF = "ohealthconnect_ftms_prefs"
     private const val KEY_TREADMILL_MODE = "treadmill_sport_mode"
+    internal const val RECOVERY_SESSION_TTL_MS = 4 * 60 * 60_000L
+    private const val KEY_ACTIVE_FTMS_MAC = "active_ftms_mac"
+    private const val KEY_ACTIVE_FTMS_TYPE = "active_ftms_type"
+    private const val KEY_ACTIVE_FTMS_STARTED_MS = "active_ftms_started_ms"
 
     interface QrScanHandle {
         fun cancel()
@@ -53,6 +59,7 @@ object FtmsSessionRuntime {
     private data class DiscoveryStamp(val seenAtMs: Long, val seq: Long)
     private data class PendingQrEntry(val target: FtmsQrTarget, val createdAtMs: Long, val seq: Long)
     private data class QrTargetEntry(val target: FtmsQrTarget, val createdAtMs: Long, val seq: Long)
+    private data class PersistedRecovery(val mac: String, val type: FtmsMachineType, val startedAtMs: Long)
 
     private val entrySequence = AtomicLong(0L)
     private val discovered = ConcurrentHashMap<String, FtmsAdvertInfo>()
@@ -63,10 +70,33 @@ object FtmsSessionRuntime {
     private val pendingQrTargets = ConcurrentHashMap<String, PendingQrEntry>()
     private val consumedQrFallbackMacs = Collections.synchronizedSet(mutableSetOf<String>())
     private val completedSnapshots = ConcurrentHashMap<String, SnapshotEntry>()
+    private val freshUserSelectedMacs = ConcurrentHashMap<String, Long>()
     private val activeQrScanHandle = AtomicReference<QrScanHandle?>(null)
+    private val prefsExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "OHB-FTMS-Prefs").apply { isDaemon = true }
+    }
+    private val persistedShadowLock = Any()
+
+    @Volatile
+    internal var prefsExecutorOverride: Executor? = null
+
+    @Volatile
+    private var persistedShadow: PersistedRecovery? = null
+
+    @Volatile
+    private var persistedShadowValid: Boolean = false
 
     @Volatile
     private var activeAggregator: FtmsSampleAggregator? = null
+
+    @Volatile
+    private var currentSessionIsRecoveryAttempt: Boolean = false
+
+    @Volatile
+    private var currentSessionEnteredRunning: Boolean = false
+
+    @Volatile
+    private var persistedConfirmedMac: String? = null
 
     @Volatile
     private var preferredTreadmillMode: FtmsTreadmillMode = FtmsTreadmillMode.INDOOR_RUN
@@ -128,6 +158,7 @@ object FtmsSessionRuntime {
     fun selectDevice(mac: String, info: FtmsAdvertInfo) {
         val norm = FtmsAdvertParser.normalizeMac(mac) ?: return
         val now = System.currentTimeMillis()
+        freshUserSelectedMacs[norm] = now
         discovered[norm] = info
         discoveredAtMs[norm] = DiscoveryStamp(now, entrySequence.incrementAndGet())
         if (info.machineType != FtmsMachineType.UNKNOWN) {
@@ -140,6 +171,7 @@ object FtmsSessionRuntime {
         val rawMac = target.mac ?: return
         val norm = FtmsAdvertParser.normalizeMac(rawMac) ?: rawMac.uppercase(Locale.US)
         val now = System.currentTimeMillis()
+        freshUserSelectedMacs[norm] = now
         qrSelectedMacs.add(norm)
         qrTargetsByMac[norm] = QrTargetEntry(target, now, entrySequence.incrementAndGet())
         consumedQrFallbackMacs.remove(norm)
@@ -367,6 +399,108 @@ object FtmsSessionRuntime {
     fun machineTypeHint(mac: String?): FtmsMachineType? =
         FtmsAdvertParser.normalizeMac(mac)?.let { selectedTypes[it] }
 
+    private fun isFreshUserSelected(norm: String, nowMs: Long): Boolean {
+        val selectedAt = freshUserSelectedMacs[norm] ?: return false
+        if (nowMs - selectedAt > DISCOVERY_TTL_MS) {
+            freshUserSelectedMacs.remove(norm, selectedAt)
+            return false
+        }
+        return true
+    }
+
+    private fun readPersistedRecovery(context: Context?): PersistedRecovery? {
+        synchronized(persistedShadowLock) {
+            if (persistedShadowValid) {
+                return persistedShadow
+            }
+        }
+        val prefs = context?.let {
+            runCatching { it.getSharedPreferences(TREADMILL_MODE_PREF, Context.MODE_PRIVATE) }.getOrNull()
+        } ?: return null
+        val savedMac = prefs.getString(KEY_ACTIVE_FTMS_MAC, null) ?: return null
+        val normSaved = FtmsAdvertParser.normalizeMac(savedMac) ?: return null
+        val startedMs = prefs.getLong(KEY_ACTIVE_FTMS_STARTED_MS, 0L)
+        if (startedMs <= 0L) return null
+        val typeName = prefs.getString(KEY_ACTIVE_FTMS_TYPE, null)
+        val type = typeName?.let { runCatching { FtmsMachineType.valueOf(it) }.getOrNull() } ?: FtmsMachineType.UNKNOWN
+        return PersistedRecovery(normSaved, type, startedMs)
+    }
+
+    internal fun persistActiveSession(
+        context: Context?,
+        mac: String,
+        type: FtmsMachineType,
+        startedAtMs: Long = System.currentTimeMillis(),
+    ) {
+        val norm = FtmsAdvertParser.normalizeMac(mac) ?: return
+        synchronized(persistedShadowLock) {
+            persistedShadow = PersistedRecovery(norm, type, startedAtMs)
+            persistedShadowValid = true
+        }
+        val targetCtx = context ?: return
+        val appCtx = runCatching { targetCtx.applicationContext }.getOrNull() ?: targetCtx
+        val executor = prefsExecutorOverride ?: prefsExecutor
+        executor.execute {
+            runCatching {
+                appCtx.getSharedPreferences(TREADMILL_MODE_PREF, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_ACTIVE_FTMS_MAC, norm)
+                    .putString(KEY_ACTIVE_FTMS_TYPE, type.name)
+                    .putLong(KEY_ACTIVE_FTMS_STARTED_MS, startedAtMs)
+                    .commit()
+            }
+        }
+    }
+
+    internal fun clearPersistedActiveSession(context: Context?) {
+        synchronized(persistedShadowLock) {
+            persistedShadow = null
+            persistedShadowValid = true
+        }
+        val targetCtx = context ?: return
+        val appCtx = runCatching { targetCtx.applicationContext }.getOrNull() ?: targetCtx
+        val executor = prefsExecutorOverride ?: prefsExecutor
+        executor.execute {
+            runCatching {
+                appCtx.getSharedPreferences(TREADMILL_MODE_PREF, Context.MODE_PRIVATE)
+                    .edit()
+                    .remove(KEY_ACTIVE_FTMS_MAC)
+                    .remove(KEY_ACTIVE_FTMS_TYPE)
+                    .remove(KEY_ACTIVE_FTMS_STARTED_MS)
+                    .commit()
+            }
+        }
+    }
+
+    fun isRecoveryReconnect(
+        context: Context?,
+        mac: String?,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        val norm = FtmsAdvertParser.normalizeMac(mac) ?: return false
+        if (isFreshUserSelected(norm, nowMs)) return false
+        val saved = readPersistedRecovery(context) ?: return false
+        if (saved.startedAtMs <= 0L || nowMs < saved.startedAtMs || nowMs - saved.startedAtMs > RECOVERY_SESSION_TTL_MS) {
+            return false
+        }
+        return saved.mac.equals(norm, ignoreCase = true)
+    }
+
+    fun persistedMachineTypeHint(
+        context: Context?,
+        mac: String?,
+        nowMs: Long = System.currentTimeMillis(),
+    ): FtmsMachineType? {
+        val norm = FtmsAdvertParser.normalizeMac(mac) ?: return null
+        if (isFreshUserSelected(norm, nowMs)) return null
+        val saved = readPersistedRecovery(context) ?: return null
+        if (saved.startedAtMs <= 0L || nowMs < saved.startedAtMs || nowMs - saved.startedAtMs > RECOVERY_SESSION_TTL_MS) {
+            return null
+        }
+        if (!saved.mac.equals(norm, ignoreCase = true)) return null
+        return saved.type.takeIf { it != FtmsMachineType.UNKNOWN }
+    }
+
     fun isKnownOrActiveFtms(mac: String?): Boolean {
         if (isPendingQrToken(mac) || hasPendingQrTarget(mac)) return true
         val norm = FtmsAdvertParser.normalizeMac(mac) ?: return false
@@ -376,23 +510,86 @@ object FtmsSessionRuntime {
             activeAggregator?.mac == norm
     }
 
+    fun isKnownOrRecoverableFtms(context: Context?, mac: String?): Boolean =
+        isKnownOrActiveFtms(mac) || isRecoveryReconnect(context, mac)
+
     @Synchronized
-    fun startSession(mac: String, resolvedType: FtmsMachineType): FtmsSampleAggregator {
+    fun startSession(
+        mac: String,
+        resolvedType: FtmsMachineType,
+        isRecoveryAttempt: Boolean = false,
+    ): FtmsSampleAggregator {
         val norm = FtmsAdvertParser.normalizeMac(mac) ?: mac.uppercase(Locale.US)
         val effectiveType = if (resolvedType != FtmsMachineType.UNKNOWN) {
             resolvedType
         } else {
             selectedTypes[norm] ?: FtmsMachineType.TREADMILL
         }
+        val ctx = OppoReflect.context()
         val initialMode = if (effectiveType == FtmsMachineType.TREADMILL) {
-            loadPreferredTreadmillMode(OppoReflect.context())
+            loadPreferredTreadmillMode(ctx)
         } else {
             null
         }
         val aggregator = FtmsSampleAggregator(norm, effectiveType, initialTreadmillMode = initialMode)
         activeAggregator = aggregator
-        BridgeLog.i("ftms session started: type=${effectiveType.name} mode=${aggregator.effectiveSportMode()} mac=${BridgeLog.maskedMac(norm)}")
+        currentSessionIsRecoveryAttempt = isRecoveryAttempt
+        currentSessionEnteredRunning = false
+        persistedConfirmedMac = null
+        BridgeLog.i(
+            "ftms session started: type=${effectiveType.name} mode=${aggregator.effectiveSportMode()} " +
+                "recovery=$isRecoveryAttempt mac=${BridgeLog.maskedMac(norm)}",
+        )
         return aggregator
+    }
+
+    @Synchronized
+    fun markSessionEnteredRunning(mac: String?) {
+        val current = activeAggregator ?: return
+        if (!mac.isNullOrBlank()) {
+            val norm = FtmsAdvertParser.normalizeMac(mac) ?: mac.uppercase(Locale.US)
+            if (current.mac != norm) return
+        }
+        currentSessionEnteredRunning = true
+    }
+
+    @Synchronized
+    fun markWorkoutConfirmed(
+        context: Context?,
+        mac: String,
+        type: FtmsMachineType,
+        nowMs: Long = System.currentTimeMillis(),
+        preserveExistingStartTime: Boolean = true,
+    ) {
+        val norm = FtmsAdvertParser.normalizeMac(mac) ?: return
+        freshUserSelectedMacs.remove(norm)
+        if (persistedConfirmedMac == norm) return
+        val existing = if (preserveExistingStartTime && currentSessionIsRecoveryAttempt) {
+            readPersistedRecovery(context)?.takeIf {
+                it.mac.equals(norm, ignoreCase = true) &&
+                    it.startedAtMs > 0L &&
+                    nowMs >= it.startedAtMs &&
+                    nowMs - it.startedAtMs <= RECOVERY_SESSION_TTL_MS
+            }
+        } else {
+            null
+        }
+        val effectiveStartedMs = existing?.startedAtMs ?: nowMs
+        persistActiveSession(context, norm, type, effectiveStartedMs)
+        persistedConfirmedMac = norm
+    }
+
+    @Synchronized
+    fun shouldClearPersistedRecoveryOnStop(mac: String?, hasActiveHostRunSession: Boolean): Boolean {
+        val current = activeAggregator
+        if (current != null && !mac.isNullOrBlank()) {
+            val norm = FtmsAdvertParser.normalizeMac(mac) ?: mac.uppercase(Locale.US)
+            if (current.mac != norm) return true
+        }
+        if (current != null && currentSessionIsRecoveryAttempt && !currentSessionEnteredRunning && !hasActiveHostRunSession) {
+            return false
+        }
+        return true
     }
 
     fun currentAggregator(mac: String? = null): FtmsSampleAggregator? {
@@ -403,7 +600,11 @@ object FtmsSessionRuntime {
     }
 
     @Synchronized
-    fun finishAndSnapshot(mac: String?): FtmsSessionSummary? {
+    fun finishAndSnapshot(
+        mac: String?,
+        context: Context? = OppoReflect.context(),
+        clearPersistedRecovery: Boolean = true,
+    ): FtmsSessionSummary? {
         val current = activeAggregator ?: return null
         if (!mac.isNullOrBlank()) {
             val norm = FtmsAdvertParser.normalizeMac(mac) ?: mac.uppercase(Locale.US)
@@ -414,11 +615,49 @@ object FtmsSessionRuntime {
         }
         val summary = current.snapshotSummary()
         activeAggregator = null
+        currentSessionIsRecoveryAttempt = false
+        currentSessionEnteredRunning = false
+        persistedConfirmedMac = null
+        freshUserSelectedMacs.remove(summary.mac)
+        if (clearPersistedRecovery) {
+            clearPersistedActiveSession(context)
+        }
         val entry = SnapshotEntry(summary, System.currentTimeMillis())
         completedSnapshots[summary.mac] = entry
         completedSnapshots[md5Hex(summary.mac)] = entry
         pruneExpired(entry.createdAtMs)
         return summary
+    }
+
+    internal fun resetForTesting(context: Context? = null) {
+        activeAggregator = null
+        currentSessionIsRecoveryAttempt = false
+        currentSessionEnteredRunning = false
+        persistedConfirmedMac = null
+        synchronized(persistedShadowLock) {
+            persistedShadow = null
+            persistedShadowValid = false
+        }
+        discovered.clear()
+        discoveredAtMs.clear()
+        selectedTypes.clear()
+        qrSelectedMacs.clear()
+        qrTargetsByMac.clear()
+        pendingQrTargets.clear()
+        consumedQrFallbackMacs.clear()
+        completedSnapshots.clear()
+        freshUserSelectedMacs.clear()
+        context?.let { ctx ->
+            val appCtx = runCatching { ctx.applicationContext }.getOrNull() ?: ctx
+            runCatching {
+                appCtx.getSharedPreferences(TREADMILL_MODE_PREF, Context.MODE_PRIVATE)
+                    .edit()
+                    .remove(KEY_ACTIVE_FTMS_MAC)
+                    .remove(KEY_ACTIVE_FTMS_TYPE)
+                    .remove(KEY_ACTIVE_FTMS_STARTED_MS)
+                    .commit()
+            }
+        }
     }
 
     fun findSnapshot(deviceUniqueIdOrMac: String?): FtmsSessionSummary? {
@@ -454,7 +693,9 @@ object FtmsSessionRuntime {
             val norm = if (isPendingQrToken(mac) || hasPendingQrTarget(mac)) {
                 mac.trim()
             } else {
-                FtmsAdvertParser.normalizeMac(mac) ?: mac.uppercase(Locale.US)
+                val resolved = FtmsAdvertParser.normalizeMac(mac) ?: mac.uppercase(Locale.US)
+                FtmsAdvertParser.normalizeMac(resolved)?.let { freshUserSelectedMacs[it] = System.currentTimeMillis() }
+                resolved
             }
             val cl = context.classLoader
             val targetClass = cl.loadClass(OppoHostContract.SPORT_DEVICE_CONNECTION_ACTIVITY)
@@ -577,6 +818,14 @@ object FtmsSessionRuntime {
             consumedQrFallbackMacs.remove(oldest)
             if (!discovered.containsKey(oldest)) {
                 selectedTypes.remove(oldest)
+            }
+        }
+
+        val freshIt = freshUserSelectedMacs.entries.iterator()
+        while (freshIt.hasNext()) {
+            val entry = freshIt.next()
+            if (entry.key != activeMac && nowMs - entry.value > DISCOVERY_TTL_MS) {
+                freshIt.remove()
             }
         }
     }

@@ -297,7 +297,7 @@ object FtmsTreadmillBridgeHook {
 
         val enableKeepRun = { activity: Any ->
             val mac = OppoReflect.readFieldString(activity, "k")
-            if (FtmsSessionRuntime.isKnownOrActiveFtms(mac)) {
+            if (FtmsSessionRuntime.isKnownOrRecoverableFtms(OppoReflect.context(), mac)) {
                 OppoReflect.set(activity, "o", true)
             }
         }
@@ -337,6 +337,7 @@ object FtmsTreadmillBridgeHook {
             val effectiveMac = FtmsSessionRuntime.resolveEffectiveMac(currentK, managerMac)
             if (effectiveMac != null && effectiveMac != currentK) {
                 OppoReflect.set(activity, "k", effectiveMac)
+                enableKeepRun(activity)
             }
         }
 
@@ -653,12 +654,14 @@ object FtmsTreadmillBridgeHook {
             if (manager != null) {
                 FtmsSessionRuntime.cancelActiveQrScan()
                 val mac = OppoReflect.readFieldString(manager, "e")
+                val hasActiveHostSession = OppoReflect.readField(manager, "i") != null
+                val clearRecovery = FtmsSessionRuntime.shouldClearPersistedRecoveryOnStop(mac, hasActiveHostSession)
                 val gatt = gattOf(manager)
                 if (gatt != null) {
                     directNotifyHandlers.remove(gatt)
                 }
                 FtmsHandshakeCoordinator.cancel(gatt)
-                FtmsSessionRuntime.finishAndSnapshot(mac)
+                FtmsSessionRuntime.finishAndSnapshot(mac, clearPersistedRecovery = clearRecovery)
                 WatchHrBridge.setSessionActive(false)
                 stopBleHrs()
             }
@@ -691,6 +694,16 @@ object FtmsTreadmillBridgeHook {
                         if (it is VirtualMachineError) throw it
                         BridgeLog.e("ftms restore duplicate TreadmillRunningActivity failed", it)
                     }
+                }
+                val mac = OppoReflect.readFieldString(activity, "I")
+                FtmsSessionRuntime.markSessionEnteredRunning(mac)
+                FtmsSessionRuntime.currentAggregator()?.let { agg ->
+                    FtmsSessionRuntime.markWorkoutConfirmed(
+                        OppoReflect.context(),
+                        agg.mac,
+                        agg.machineType,
+                        preserveExistingStartTime = true,
+                    )
                 }
             }
             result
@@ -906,12 +919,30 @@ object FtmsTreadmillBridgeHook {
         val hasActiveRunSession = OppoReflect.readField(manager, "i") != null
         val existingAgg = FtmsSessionRuntime.currentAggregator(mac)
         val isReconnect = hasActiveRunSession && existingAgg != null
+        val isRecoveryReconnect = !isReconnect && FtmsSessionRuntime.isRecoveryReconnect(OppoReflect.context(), mac)
         val effectiveType = if (isReconnect) {
             existingAgg!!.onReconnected()
             BridgeLog.i("ftms session resumed after reconnect: type=${existingAgg.machineType.name} mac=${BridgeLog.maskedMac(mac)}")
             existingAgg.machineType
         } else {
-            FtmsSessionRuntime.startSession(mac, resolvedType).machineType
+            if (isRecoveryReconnect) {
+                BridgeLog.i("ftms recovery reconnect detected (skipping vendor login): type=${resolvedType.name} mac=${BridgeLog.maskedMac(mac)}")
+                val normMac = FtmsAdvertParser.normalizeMac(mac)
+                mainHandler.post {
+                    runCatching {
+                        activeConnectionActivityRef?.get()?.let { actObj ->
+                            if (!isActivityAlive(actObj as? Activity)) return@let
+                            val actMac = OppoReflect.readFieldString(actObj, "k")
+                            if (actMac.isNullOrBlank() ||
+                                (normMac != null && FtmsAdvertParser.normalizeMac(actMac).equals(normMac, ignoreCase = true))
+                            ) {
+                                OppoReflect.set(actObj, "o", true)
+                            }
+                        }
+                    }
+                }
+            }
+            FtmsSessionRuntime.startSession(mac, resolvedType, isRecoveryAttempt = isRecoveryReconnect).machineType
         }
         WatchHrBridge.setSessionActive(true)
         mainHandler.post {
@@ -926,7 +957,7 @@ object FtmsTreadmillBridgeHook {
                 isGattAlive = {
                     !disconnectedGatts.contains(gatt) && OppoReflect.readField(gattChannel, "b") === gatt
                 },
-                skipVendorLogin = isReconnect,
+                skipVendorLogin = isReconnect || isRecoveryReconnect,
             ) {
                 finishFtmsSubscriptions(cl, manager, bleClient, gatt, mac, effectiveType)
                 onReady?.invoke()
@@ -1133,9 +1164,10 @@ object FtmsTreadmillBridgeHook {
     }
 
     private fun detectMachineType(gatt: BluetoothGatt, mac: String): FtmsMachineType {
+        val hint = FtmsSessionRuntime.machineTypeHint(mac)
+            ?: FtmsSessionRuntime.persistedMachineTypeHint(OppoReflect.context(), mac)
         val ftms = gatt.getService(FtmsUuids.FTMS_SERVICE)
         if (ftms != null) {
-            val hint = FtmsSessionRuntime.machineTypeHint(mac)
             if (hint != null && hint != FtmsMachineType.UNKNOWN &&
                 hint.dataCharUuid?.let { ftms.getCharacteristic(it) != null } == true
             ) {
@@ -1148,7 +1180,7 @@ object FtmsTreadmillBridgeHook {
         if (gatt.getService(FtmsUuids.CYCLING_POWER_SERVICE) != null || gatt.getService(FtmsUuids.CSC_SERVICE) != null) {
             return FtmsMachineType.INDOOR_BIKE
         }
-        return FtmsSessionRuntime.machineTypeHint(mac) ?: FtmsMachineType.TREADMILL
+        return hint ?: FtmsMachineType.TREADMILL
     }
 
     private fun applyFtmsSample(
@@ -1202,8 +1234,17 @@ object FtmsTreadmillBridgeHook {
 
         synchronized(manager) {
             OppoReflect.set(manager, "k", runData)
+            val hasHostRunSession = OppoReflect.readField(manager, "i") != null
+            if (snap.isActivelyMoving || hasHostRunSession) {
+                FtmsSessionRuntime.markWorkoutConfirmed(
+                    OppoReflect.context(),
+                    aggregator.mac,
+                    aggregator.machineType,
+                    preserveExistingStartTime = true,
+                )
+            }
             if (snap.isActivelyMoving) {
-                val allowed = if (OppoReflect.readField(manager, "i") == null) setOf(0, 2, 3) else setOf(0, 2)
+                val allowed = if (!hasHostRunSession) setOf(0, 2, 3) else setOf(0, 2)
                 updateHostStatus(manager, targetStatus = 1, allowedCurrentStates = allowed)
             }
             OppoReflect.readField(manager, "i")?.let { session ->
@@ -1370,13 +1411,15 @@ object FtmsTreadmillBridgeHook {
 
     private fun shouldShowTreadmillModeSelectorForConnection(activity: Any): Boolean {
         val mac = OppoReflect.readFieldString(activity, "k")
+        val ctx = OppoReflect.context()
         val activeAgg = if (!mac.isNullOrBlank()) FtmsSessionRuntime.currentAggregator(mac) else null
         return shouldShowTreadmillModeSelector(
             mac = mac,
             activeAggMac = activeAgg?.mac,
             activeAggType = activeAgg?.machineType,
-            isKnownOrActiveFtms = FtmsSessionRuntime.isKnownOrActiveFtms(mac),
-            hint = FtmsSessionRuntime.machineTypeHint(mac),
+            isKnownOrActiveFtms = FtmsSessionRuntime.isKnownOrRecoverableFtms(ctx, mac),
+            hint = FtmsSessionRuntime.machineTypeHint(mac)
+                ?: FtmsSessionRuntime.persistedMachineTypeHint(ctx, mac),
         )
     }
 

@@ -1,7 +1,20 @@
 package io.github.homoland.ohealthconnect.hook.oppo
 
+import android.os.Handler
+import android.os.Looper
 import io.github.homoland.ohealthconnect.BridgeConstants
 import io.github.homoland.ohealthconnect.device.*
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class OppoBodyComposition(private val classLoader: ClassLoader, private val factory: OppoObjectFactory) {
     fun prepare(manager: Any, userTag: String?) {
@@ -9,6 +22,81 @@ class OppoBodyComposition(private val classLoader: ClassLoader, private val fact
         check(ok) { "Boohee SDK initialization failed" }
         OppoReflect.callStatic(manager.javaClass, "n", userTag)
         checkNotNull(findUserModel(manager)) { "Boohee user profile unavailable" }
+    }
+
+    fun prepareIfNeeded(manager: Any, userTag: String?, forceRefreshProfile: Boolean = true) {
+        if (!forceRefreshProfile && hasHydratedUserProfile(manager)) return
+        prepare(manager, userTag)
+    }
+
+    internal fun prepareAsync(
+        manager: Any,
+        userTag: String?,
+        forceRefreshProfile: Boolean = true,
+        timeoutMs: Long = DEFAULT_PREPARE_TIMEOUT_MS,
+        onResult: (Result<Unit>) -> Unit,
+    ) {
+        val dispatch: (() -> Unit) -> Unit = mainDispatcherOverride ?: { action ->
+            mainHandler.post(action)
+        }
+        val alreadyHydrated = !forceRefreshProfile &&
+            runCatching { hasHydratedUserProfile(manager) }.getOrDefault(false)
+        if (alreadyHydrated) {
+            dispatch { onResult(Result.success(Unit)) }
+            return
+        }
+        val delivered = AtomicBoolean(false)
+        val timedOut = AtomicBoolean(false)
+        val executor = prepareExecutorOverride ?: prepareExecutor
+        val taskRef = AtomicReference<Future<*>?>(null)
+        val timeoutFutureRef = AtomicReference<ScheduledFuture<*>?>(null)
+        fun deliver(result: Result<Unit>): Boolean {
+            timeoutFutureRef.getAndSet(null)?.cancel(false)
+            val won = delivered.compareAndSet(false, true)
+            if (won) {
+                dispatch { onResult(result) }
+            }
+            return won
+        }
+        try {
+            val future = executor.submit {
+                try {
+                    prepareIfNeeded(manager, userTag, forceRefreshProfile)
+                    deliver(Result.success(Unit))
+                } catch (err: VirtualMachineError) {
+                    deliver(Result.failure(err))
+                    throw err
+                } catch (err: Throwable) {
+                    deliver(Result.failure(err))
+                }
+            }
+            taskRef.set(future)
+            if (timedOut.get()) {
+                future.cancel(true)
+                return
+            }
+            if (delivered.get()) {
+                future.cancel(false)
+                return
+            }
+            val effectiveTimeoutMs = timeoutMs.coerceAtLeast(1L)
+            val timeoutFuture = prepareWatchdog.schedule(
+                {
+                    timedOut.set(true)
+                    if (deliver(Result.failure(TimeoutException("Boohee SDK preparation timed out after ${effectiveTimeoutMs}ms")))) {
+                        taskRef.get()?.cancel(true)
+                    }
+                },
+                effectiveTimeoutMs,
+                TimeUnit.MILLISECONDS,
+            )
+            timeoutFutureRef.set(timeoutFuture)
+            if (delivered.get()) {
+                timeoutFutureRef.getAndSet(null)?.cancel(false)
+            }
+        } catch (err: RejectedExecutionException) {
+            deliver(Result.failure(err))
+        }
     }
 
     fun hasHydratedUserProfile(manager: Any): Boolean {
@@ -179,5 +267,28 @@ class OppoBodyComposition(private val classLoader: ClassLoader, private val fact
 
     companion object {
         val CAPABILITY: String get() = OppoHostContract.BOOHEE_CAPABILITY
+        const val DEFAULT_PREPARE_TIMEOUT_MS = 4_000L
+
+        private val prepareExecutor = ThreadPoolExecutor(
+            2,
+            2,
+            30L,
+            TimeUnit.SECONDS,
+            ArrayBlockingQueue(8),
+        ) { r ->
+            Thread(r, "OHB-Scale-Prepare").apply { isDaemon = true }
+        }.apply { allowCoreThreadTimeOut(true) }
+        private val prepareWatchdog by lazy {
+            Executors.newSingleThreadScheduledExecutor { r ->
+                Thread(r, "OHB-Scale-Prepare-Watchdog").apply { isDaemon = true }
+            }
+        }
+        private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+
+        @Volatile
+        internal var prepareExecutorOverride: ExecutorService? = null
+
+        @Volatile
+        internal var mainDispatcherOverride: ((() -> Unit) -> Unit)? = null
     }
 }

@@ -81,6 +81,7 @@ interface DeviceDriver {
     fun isConnected(mac: String): Boolean = false
     fun prepareHandoffToMeasure(mac: String): Boolean = false
     fun hasPendingHandoff(mac: String): Boolean = false
+    fun releasePendingHandoff(mac: String) {}
 
     fun scan(
         context: Context,

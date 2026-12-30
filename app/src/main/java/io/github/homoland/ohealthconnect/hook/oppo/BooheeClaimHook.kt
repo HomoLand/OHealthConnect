@@ -18,6 +18,8 @@ import java.util.Collections
 import java.util.Locale
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -34,6 +36,9 @@ internal object BooheeClaimHook {
     private val pendingClaimHeightByItem: MutableMap<Any, String> =
         Collections.synchronizedMap(WeakHashMap())
     private val pendingImportCompletion = ConcurrentHashMap<String, PendingImportBatch>()
+    private val claimImportExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "OHB-Scale-ClaimImport").apply { isDaemon = true }
+    }
 
     private class PendingImportBatch(
         val cacheKey: String,
@@ -135,10 +140,7 @@ internal object BooheeClaimHook {
                     if (timestampSec > batch.maxInsertedSec) {
                         batch.maxInsertedSec = timestampSec
                     }
-                    val prev = lastSyncedSec[batch.cacheKey] ?: 0L
-                    if (timestampSec > prev) {
-                        lastSyncedSec[batch.cacheKey] = timestampSec
-                    }
+                    lastSyncedSec.merge(batch.cacheKey, timestampSec, ::maxOf)
                 }
                 if (batch.expectedTimestamps.isEmpty()) {
                     pendingImportCompletion.remove(key, batch)
@@ -163,7 +165,10 @@ internal object BooheeClaimHook {
         account: String,
         count: Int,
     ) {
-        if (OppoAfuRuntime.hasActiveForegroundFlow() || AutoMeasureLauncher.isScaleFlowScreenVisible()) {
+        if (OppoAfuRuntime.hasActiveForegroundFlow() ||
+            AutoMeasureLauncher.isScaleFlowScreenVisible() ||
+            AutoMeasureLauncher.isFtmsFlowActive()
+        ) {
             return
         }
         val now = System.currentTimeMillis()
@@ -180,6 +185,7 @@ internal object BooheeClaimHook {
         val vmRef = WeakReference(vm)
         val remaining = AtomicInteger(targets.size)
         val importedCount = AtomicInteger(0)
+        val submittedBatches = Collections.synchronizedList(mutableListOf<Pair<String, PendingImportBatch>>())
 
         fun onQuerySettled() {
             if (remaining.decrementAndGet() != 0) return
@@ -190,8 +196,9 @@ internal object BooheeClaimHook {
             // Fallback refresh in case host deduplication skipped h0.d callback for all items.
             Handler(Looper.getMainLooper()).postDelayed({
                 var hadPending = false
-                for ((key, batch) in pendingImportCompletion.entries) {
-                    if (batch.account == account && pendingImportCompletion.remove(key, batch)) {
+                val snapshot = synchronized(submittedBatches) { submittedBatches.toList() }
+                for ((key, batch) in snapshot) {
+                    if (pendingImportCompletion.remove(key, batch)) {
                         hadPending = true
                     }
                 }
@@ -229,32 +236,117 @@ internal object BooheeClaimHook {
                             .filter { it.timestampEpochSeconds > sinceSec }
                             .sortedBy { it.timestampEpochSeconds }
                         if (fresh.isNotEmpty()) {
-                            if (OppoAfuRuntime.hasActiveForegroundFlow() || AutoMeasureLauncher.isScaleFlowScreenVisible()) {
+                            if (OppoAfuRuntime.hasActiveForegroundFlow() ||
+                                AutoMeasureLauncher.isScaleFlowScreenVisible() ||
+                                AutoMeasureLauncher.isFtmsFlowActive()
+                            ) {
                                 onQuerySettled()
                                 return@scaleHistory
                             }
-                            runCatching {
-                                val bhManager = OppoAfuRuntime.resolveBhDeviceManager(cl)!!
-                                val factory = OppoObjectFactory(cl)
-                                val body = OppoBodyComposition(cl, factory)
-                                body.prepare(bhManager, null)
-                                val normMac = mac.trim().uppercase(Locale.ROOT)
-                                val batchKey = "$account|$normMac"
-                                val batch = PendingImportBatch(
-                                    cacheKey = cacheKey,
-                                    account = account,
-                                    count = count,
-                                    vmRef = vmRef,
-                                    expectedTimestamps = fresh.mapTo(HashSet()) { it.timestampEpochSeconds },
+                            val bhManager = runCatching { OppoAfuRuntime.resolveBhDeviceManager(cl) }.getOrNull()
+                            if (bhManager == null) {
+                                BridgeLog.e(
+                                    "BooheeClaimHook failed to import unclaimed cloud record",
+                                    IllegalStateException("Boohee device manager missing"),
                                 )
-                                pendingImportCompletion[batchKey] = batch
-                                for (rec in fresh) {
-                                    body.importHistory(bhManager, mac, rec, deviceModel = model)
-                                    importedCount.incrementAndGet()
-                                }
-                            }.onFailure { err ->
-                                BridgeLog.e("BooheeClaimHook failed to import unclaimed cloud record", err)
+                                onQuerySettled()
+                                return@scaleHistory
                             }
+                            val factory = OppoObjectFactory(cl)
+                            val body = OppoBodyComposition(cl, factory)
+                            body.prepareAsync(bhManager, null, forceRefreshProfile = false) { result ->
+                                var offloaded = false
+                                try {
+                                    if (OppoAfuRuntime.hasActiveForegroundFlow() ||
+                                        AutoMeasureLauncher.isScaleFlowScreenVisible() ||
+                                        AutoMeasureLauncher.isFtmsFlowActive()
+                                    ) {
+                                        return@prepareAsync
+                                    }
+                                    if (!runCatching { OppoAccount.key(cl) == account }.getOrDefault(false)) {
+                                        return@prepareAsync
+                                    }
+                                    if (result.isFailure && !body.hasHydratedUserProfile(bhManager)) {
+                                        BridgeLog.e("BooheeClaimHook async prepare failed", result.exceptionOrNull())
+                                        return@prepareAsync
+                                    }
+                                    if (result.isFailure) {
+                                        BridgeLog.i("BooheeClaimHook async prepare failed (${result.exceptionOrNull()?.message}); continuing with hydrated profile")
+                                    }
+                                    val normMac = mac.trim().uppercase(Locale.ROOT)
+                                    val batchKey = "$account|$normMac"
+                                    val batch = PendingImportBatch(
+                                        cacheKey = cacheKey,
+                                        account = account,
+                                        count = count,
+                                        vmRef = vmRef,
+                                        expectedTimestamps = fresh.mapTo(HashSet()) { it.timestampEpochSeconds },
+                                    )
+                                    try {
+                                        claimImportExecutor.execute {
+                                            val submittedTimestamps = HashSet<Long>()
+                                            try {
+                                                if (OppoAfuRuntime.hasActiveForegroundFlow() ||
+                                                    AutoMeasureLauncher.isScaleFlowScreenVisible() ||
+                                                    AutoMeasureLauncher.isFtmsFlowActive() ||
+                                                    !runCatching { OppoAccount.key(cl) == account }.getOrDefault(false)
+                                                ) {
+                                                    return@execute
+                                                }
+                                                synchronized(batch) {
+                                                    pendingImportCompletion[batchKey] = batch
+                                                }
+                                                submittedBatches.add(batchKey to batch)
+                                                for (rec in fresh) {
+                                                    if (OppoAfuRuntime.hasActiveForegroundFlow() ||
+                                                        AutoMeasureLauncher.isScaleFlowScreenVisible() ||
+                                                        AutoMeasureLauncher.isFtmsFlowActive() ||
+                                                        !runCatching { OppoAccount.key(cl) == account }.getOrDefault(false)
+                                                    ) {
+                                                        break
+                                                    }
+                                                    body.importHistory(bhManager, mac, rec, deviceModel = model)
+                                                    submittedTimestamps.add(rec.timestampEpochSeconds)
+                                                    importedCount.incrementAndGet()
+                                                }
+                                            } catch (err: Exception) {
+                                                BridgeLog.e("BooheeClaimHook failed to import unclaimed cloud record", err)
+                                            } finally {
+                                                var refreshNow = false
+                                                val removeBatch = synchronized(batch) {
+                                                    batch.expectedTimestamps.retainAll(submittedTimestamps)
+                                                    if (submittedTimestamps.isEmpty() || batch.expectedTimestamps.isEmpty()) {
+                                                        refreshNow = batch.anyInserted
+                                                        true
+                                                    } else {
+                                                        false
+                                                    }
+                                                }
+                                                if (removeBatch) {
+                                                    val removed = pendingImportCompletion.remove(batchKey, batch)
+                                                    if (removed && refreshNow && runCatching { OppoAccount.key(cl) == batch.account }.getOrDefault(false)) {
+                                                        Handler(Looper.getMainLooper()).post {
+                                                            val targetVm = batch.vmRef.get() ?: return@post
+                                                            if (runCatching { OppoAccount.key(cl) == batch.account }.getOrDefault(false)) {
+                                                                runCatching { OppoReflect.call(targetVm, "t", batch.count, Long.MAX_VALUE) }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                onQuerySettled()
+                                            }
+                                        }
+                                        offloaded = true
+                                    } catch (err: RejectedExecutionException) {
+                                        BridgeLog.e("BooheeClaimHook claim import executor rejected task", err)
+                                    }
+                                } finally {
+                                    if (!offloaded) {
+                                        onQuerySettled()
+                                    }
+                                }
+                            }
+                            return@scaleHistory
                         }
                         onQuerySettled()
                     },
